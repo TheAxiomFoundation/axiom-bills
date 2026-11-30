@@ -37,7 +37,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .citation_scope import normalize_citation
+from .citation_scope import RELATED_CITATIONS_SQL, normalize_citation
 from .corpus_client import _parent_paths, citation_to_path
 from .db import DEFAULT_DB
 from .reencoder_llm import DEFAULT_MODEL
@@ -356,15 +356,11 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     if not c:
         return "No citation given."
     enc_rows = conn.execute(
-        """
+        f"""
         SELECT id, repo, citation, file_path
           FROM axiom_encodings
-         WHERE citation = ? OR file_path = ?
-            OR ? LIKE citation || '(%'
-            OR ? LIKE citation || '.%'
-            OR citation LIKE ? || '(%'
-            OR citation LIKE ? || '.%'
-        """, (c, c, c, c, c, c),
+         WHERE file_path = :target OR {RELATED_CITATIONS_SQL}
+        """, {"target": c},
     ).fetchall()
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '

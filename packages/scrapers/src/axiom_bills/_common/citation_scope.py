@@ -25,11 +25,25 @@ import re
 
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
 
-_USC_DOTTED = re.compile(r"\bU\.\s*S\.\s*C\.")
-_CFR_DOTTED = re.compile(r"\bC\.\s*F\.\s*R\.")
-# 'IRC section 63(c)(5)' / 'IRC § 24(h)' — the Internal Revenue Code is
-# codified verbatim as Title 26, so this act-name form maps exactly.
-_IRC_SECTION = re.compile(r"\bIRC\s+(?:section\s+|§\s*)?(?=\d)")
+_NUMBERED_CITATION = re.compile(
+    r"^(\d+) *(U\.? *S\.? *C\.?|C\.? *F\.? *R\.?) *"
+    r"(\d+(?:\.\d+)*[A-Za-z]?)((?: *\( *[0-9A-Za-z]+ *\))*)",
+    re.IGNORECASE,
+)
+# The Internal Revenue Code is codified verbatim as Title 26.
+_IRC_SECTION = re.compile(r"^IRC +(?:section +)?(?=\d)", re.IGNORECASE)
+
+# SQLite candidate searches use the same literal, case-sensitive boundaries
+# as is_ancestor, in both directions and with equality.
+RELATED_CITATIONS_SQL = """(
+    citation = :target
+    OR (citation <> '' AND (
+        instr(:target, citation || '(') = 1 OR instr(:target, citation || '.') = 1
+    ))
+    OR (:target <> '' AND (
+        instr(citation, :target || '(') = 1 OR instr(citation, :target || '.') = 1
+    ))
+)"""
 
 
 def normalize_citation(citation: str) -> str:
@@ -42,17 +56,26 @@ def normalize_citation(citation: str) -> str:
     """
     if not citation:
         return citation
-    out = _USC_DOTTED.sub("USC", citation)
-    out = _CFR_DOTTED.sub("CFR", out)
+    out = re.sub(r"\s+", " ", citation.replace("§", " ")).strip()
     out = _IRC_SECTION.sub("26 USC ", out)
-    out = out.replace("§", " ")
-    return re.sub(r"\s+", " ", out).strip()
+    match = _NUMBERED_CITATION.match(out)
+    if not match:
+        return out
+
+    title, spelling, section, subdivisions = match.groups()
+    code = spelling.replace(".", "").replace(" ", "").upper()
+    suffix = out[match.end():]
+    if suffix.strip() in (".", ",", ";", ":"):
+        suffix = ""
+    return f"{title} {code} {section}{subdivisions.replace(' ', '')}{suffix}"
 
 
 def is_ancestor(ancestor: str, descendant: str) -> bool:
     """True if `descendant` is strictly nested inside `ancestor`.
 
-    Mirrors the SQL predicate used to find candidates:
+    The SQL candidate lookup uses this boundary in both directions and also
+    accepts exact matches. Compare canonical citations here.
+
     '26 USC 32' is an ancestor of '26 USC 32(a)(1)';
     '7 CFR 273' of '7 CFR 273.3'.
     """
@@ -71,10 +94,10 @@ def op_affects_encoding(encoding_citation: str, op_target: str,
     can never silently fail a comparison even if a caller passes a raw
     string.
     """
-    if not encoding_citation or not op_target:
-        return False
     encoding_citation = normalize_citation(encoding_citation)
     op_target = normalize_citation(op_target)
+    if not encoding_citation or not op_target:
+        return False
     if encoding_citation == op_target:
         return True
     # File encodes a scope containing the target: any edit inside it

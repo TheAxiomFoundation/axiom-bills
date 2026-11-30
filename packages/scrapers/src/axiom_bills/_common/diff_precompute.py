@@ -17,9 +17,8 @@ import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
-from typing import Any
 
-from .citation_scope import is_ancestor, op_affects_encoding
+from .citation_scope import RELATED_CITATIONS_SQL, is_ancestor, op_affects_encoding
 from .corpus_client import fetch as fetch_corpus
 from .effective_date import extract_effective_date
 from .section_preservation import touch_flags
@@ -81,16 +80,12 @@ def _encoding_for(conn: sqlite3.Connection, citation: str,
     deepest affected descendant.
     """
     rows = conn.execute(
-        """
+        f"""
         SELECT jurisdiction, repo, kind, citation, file_path
         FROM axiom_encodings
-        WHERE citation = ?
-           OR ? LIKE citation || '(%'
-           OR ? LIKE citation || '.%'
-           OR citation LIKE ? || '(%'
-           OR citation LIKE ? || '.%'
+        WHERE {RELATED_CITATIONS_SQL}
         """,
-        (citation, citation, citation, citation, citation),
+        {"target": citation},
     ).fetchall()
     if not rows:
         return None
@@ -141,16 +136,12 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
     — an encoder-backlog signal, distinct from 'unencoded territory'.
     """
     return conn.execute(
-        """
+        f"""
         SELECT 1 FROM axiom_encodings
-        WHERE citation = ?
-           OR ? LIKE citation || '(%'
-           OR ? LIKE citation || '.%'
-           OR citation LIKE ? || '(%'
-           OR citation LIKE ? || '.%'
+        WHERE {RELATED_CITATIONS_SQL}
         LIMIT 1
         """,
-        (citation, citation, citation, citation, citation),
+        {"target": citation},
     ).fetchone() is not None
 
 
