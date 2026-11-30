@@ -95,10 +95,14 @@ def test_status_matches_model_for_any_action_order(migrated_db, streaming, rows,
     shuffled = make_bill("2", data.draw(st.permutations(actions)))
     with fresh_db(migrated_db) as path:
         persist(path, streaming, original, shuffled)
-        expected = original.derived_status()[0]
-        assert shuffled.derived_status()[0] == expected
-        assert stored_status(path, original)[0] == expected.value
-        assert stored_status(path, shuffled)[0] == expected.value
+        expected_status = original.derived_status()[0]
+        for bill in (original, shuffled):
+            status, when = bill.derived_status()
+            assert status == expected_status
+            assert stored_status(path, bill) == (
+                status.value,
+                when.isoformat() if when is not None else None,
+            )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
