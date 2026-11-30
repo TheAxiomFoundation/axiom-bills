@@ -99,7 +99,10 @@ are precomputed and stored in `bills.bills.diffs` (JSONB).
 
 ```bash
 # 1. Create a Supabase project (call it axiom-bills). Apply migrations:
-#    Studio → SQL Editor → paste supabase/migrations/*.sql, run.
+#    Studio → SQL Editor → run supabase/migrations/*.sql in filename order.
+#    Run SET search_path TO bills, public; in the same SQL Editor execution
+#    as each file from 20260602033000 through 20260602055000.
+#    For separate psql connections, set PGOPTIONS='-c search_path=bills,public'.
 #    Then in API settings, add `bills` to "Exposed schemas".
 
 # 2. From the project's Settings → API page, grab:

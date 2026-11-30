@@ -4,10 +4,7 @@ DB := db/axiom_bills.sqlite
 
 migrate:
 	mkdir -p db
-	@for f in db/migrations/*.sql; do \
-	  echo "Applying $$f"; \
-	  sqlite3 $(DB) < $$f; \
-	done
+	@python3 db/migrate.py "$(DB)"
 	@echo "Migrated $(DB)"
 
 reset-db:
