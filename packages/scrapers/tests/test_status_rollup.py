@@ -1,0 +1,146 @@
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import datetime
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+
+import pytest
+from hypothesis import given, strategies as st
+
+from axiom_bills._common.db import write, write_streaming
+from axiom_bills._common.models import (
+    STATUS_ORDER,
+    Bill,
+    BillAction,
+    Chamber,
+    NormalizedStatus,
+    ScrapeResult,
+    Session,
+)
+
+SCHEMA = Path(__file__).resolve().parents[3] / "db" / "migrations" / "001_init.sql"
+SESSION = Session(name="test session")
+UNKNOWN = NormalizedStatus.UNKNOWN
+ACTION_LISTS = st.lists(
+    st.tuples(
+        st.none() | st.sampled_from(NormalizedStatus),
+        st.integers(1, 28),
+        st.none() | st.sampled_from(Chamber),
+    ),
+    max_size=12,
+)
+
+
+@pytest.fixture(scope="module")
+def migrated_db(tmp_path_factory):
+    path = tmp_path_factory.mktemp("status_rollup") / "schema.sqlite"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(SCHEMA.read_text())
+    return path
+
+
+@contextmanager
+def fresh_db(migrated_db):
+    with TemporaryDirectory() as directory:
+        yield copyfile(migrated_db, Path(directory) / "bills.sqlite")
+
+
+def make_actions(rows):
+    # Distinct action text lets equal statuses and dates coexist in storage.
+    return [
+        BillAction(
+            action_text=f"Action {index}",
+            occurred_at=datetime(2026, 1, day),
+            normalized_status=status,
+            chamber=chamber,
+        )
+        for index, (status, day, chamber) in enumerate(rows)
+    ]
+
+
+def make_bill(number, actions):
+    return Bill(
+        jurisdiction="us",
+        session_name=SESSION.name,
+        chamber=Chamber.LOWER,
+        source_url="https://example.test/bills",
+        number=number,
+        actions=actions,
+    )
+
+
+def persist(path, streaming, *bills):
+    if streaming:
+        write_streaming("us", SESSION, iter(bills), db_path=path)
+    else:
+        write(
+            ScrapeResult(jurisdiction="us", session=SESSION, bills=bills), db_path=path
+        )
+
+
+def stored_status(path, bill):
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute(
+            "SELECT current_status, current_status_at FROM bills WHERE number = ?",
+            (bill.number,),
+        ).fetchone()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@given(rows=ACTION_LISTS, data=st.data())
+def test_status_matches_model_for_any_action_order(migrated_db, streaming, rows, data):
+    actions = make_actions(rows)
+    original = make_bill("1", actions)
+    shuffled = make_bill("2", data.draw(st.permutations(actions)))
+    with fresh_db(migrated_db) as path:
+        persist(path, streaming, original, shuffled)
+        expected = original.derived_status()[0]
+        assert shuffled.derived_status()[0] == expected
+        assert stored_status(path, original)[0] == expected.value
+        assert stored_status(path, shuffled)[0] == expected.value
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@given(initial=ACTION_LISTS, added=ACTION_LISTS)
+def test_appending_actions_never_lowers_status(migrated_db, streaming, initial, added):
+    actions = make_actions(initial + added)
+    bill = make_bill("1", actions[: len(initial)])
+    with fresh_db(migrated_db) as path:
+        persist(path, streaming, bill)
+        before = NormalizedStatus(stored_status(path, bill)[0])
+        persist(path, streaming, make_bill(bill.number, actions[len(initial) :]))
+        after = NormalizedStatus(stored_status(path, bill)[0])
+        assert STATUS_ORDER[after] >= STATUS_ORDER[before]
+        assert after == make_bill(bill.number, actions).derived_status()[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@given(days=st.lists(st.integers(1, 28), min_size=2, max_size=2, unique=True))
+def test_timestamp_comes_from_first_stored_winner(migrated_db, streaming, days):
+    early, late = sorted(days)
+    status = NormalizedStatus.PASSED_CHAMBER
+    lower, upper = make_actions(
+        [(status, early, Chamber.LOWER), (status, late, Chamber.UPPER)]
+    )
+    lower_first = make_bill("1", [lower, upper])
+    upper_first = make_bill("2", [upper, lower])
+    with fresh_db(migrated_db) as path:
+        persist(path, streaming, lower_first, make_bill("2", [upper]))
+        persist(path, streaming, make_bill("2", [lower]))
+        for bill in (lower_first, upper_first):
+            winner, when = bill.derived_status()
+            expected = (winner.value, when.isoformat())
+            assert stored_status(path, bill) == expected
+            persist(path, streaming, make_bill(bill.number, bill.actions[::-1]))
+            assert stored_status(path, bill) == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@given(statuses=st.lists(st.none() | st.just(UNKNOWN), max_size=12))
+def test_unknown_status_has_no_timestamp(migrated_db, streaming, statuses):
+    bill = make_bill("1", make_actions((status, 1, None) for status in statuses))
+    assert bill.derived_status() == (UNKNOWN, None)
+    with fresh_db(migrated_db) as path:
+        persist(path, streaming, bill)
+        assert stored_status(path, bill) == (UNKNOWN.value, None)
