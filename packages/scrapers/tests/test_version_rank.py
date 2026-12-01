@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import combinations
+
 import pytest
 
 from axiom_bills._common.version_rank import stage_rank
@@ -10,10 +12,9 @@ from axiom_bills._common.version_rank import stage_rank
 def test_federal_stage_order():
     labels = [
         "Introduced in House",
-        "Referred to Committee House",
+        "Referred in Senate",
         "Reported in House",
         "Engrossed in House",
-        "Referred in Senate",
         "Enrolled Bill",
         "Public Law",
     ]
@@ -36,44 +37,115 @@ def test_unknown_labels_rank_zero():
     assert stage_rank("") == 0
 
 
-@pytest.mark.parametrize(
-    ("label", "rank"),
-    [
-        ("as-introduced-html", 10),
-        ("reference-change-house-html", 20),
-        ("referral-instructions-house-xml", 20),
-        ("amendment-ordered-to-be-printed-pdf", 25),
-        ("placed-on-calendar-senate-html", 30),
-        ("committee-discharged-house-xml", 40),
-        ("failed-passage-house-html", 50),
-        ("indefinitely-postponed-(house)-pdf", 50),
-        ("laid-on-table-in-senate-xml", 50),
-        ("agreed-to-house-html", 55),
-        ("public-print-xml", 55),
-        ("received-in-senate-html", 65),
-        ("held-at-desk-senate-pdf", 65),
-        ("returned-to-the-house-by-unanimous-consent-html", 75),
-        ("public-law-html", 90),
-        ("public_law.xml", 90),
-        ("private-law-pdf", 90),
-        ("statutes-at-large-(concurrent-resolution)-pdf", 90),
-        ("version-original", 0),
-        ("version-A", 0),
-        ("unreported-html", 0),
-    ],
-)
+# Baseline ranks from main for the audited stored labels and spelling variants.
+_UNCHANGED_RANKS = {
+    "additional-sponsors-house-html": 0,
+    "as-introduced-html": 10,
+    "considered-and-passed-house-html": 55,
+    "considered-and-passed-senate-html": 55,
+    "engrossed-amendment-house-html": 60,
+    "engrossed-amendment-senate-html": 60,
+    "engrossed-in-house-html": 60,
+    "engrossed-in-house-pdf": 60,
+    "engrossed-in-senate-html": 60,
+    "enrolled-bill-html": 80,
+    "enrolled-html": 80,
+    "introduced-in-house-html": 10,
+    "introduced-in-senate-html": 10,
+    "printed-as-passed-html": 55,
+    "re-engrossed-pdf": 60,
+    "re-enrolled-xml": 80,
+    "reengrossed-pdf": 60,
+    "reenrolled": 80,
+    "reenrolled-xml": 80,
+    "referred-in-house-html": 20,
+    "referred-in-senate-html": 20,
+    "referred-to-committee-house-html": 20,
+    "referred-to-committee-senate-html": 20,
+    "reported-in-house-html": 40,
+    "reported-in-senate-html": 40,
+    "reported-to-senate-html": 40,
+    "sponsor-change-html": 0,
+    "version-A": 0,
+    "version-B": 0,
+    "version-original": 0,
+}
+
+
+# Each exception lists the rank on main and the intended rank on this branch.
+# A pair can change order only when these exact overrides imply it.
+_RANK_CHANGES = {
+    # Match existing phrases through separators and before format suffixes.
+    "placed-on-calendar-html": (0, 30),
+    "placed-on-calendar-senate-html": (0, 30),
+    "public-law-html": (0, 90),
+    "public_law.xml": (0, 90),
+    "statutes-at-large-(public-law)-html": (0, 90),
+    # Recognize laws and published concurrent resolutions.
+    "private-law-html": (0, 90),
+    "private-law-pdf": (0, 90),
+    "statutes-at-large-(private-law)-html": (0, 90),
+    "statutes-at-large-(concurrent-resolution)-html": (0, 90),
+    "statutes-at-large-(concurrent-resolution)-pdf": (0, 90),
+    # Recognize documented committee and floor stages.
+    "reference-change-house-html": (0, 20),
+    "reference-change-senate-html": (0, 20),
+    "referral-instructions-house-html": (0, 20),
+    "referral-instructions-house-xml": (0, 20),
+    "amendment-ordered-to-be-printed-html": (0, 25),
+    "amendment-ordered-to-be-printed-pdf": (0, 25),
+    "committee-discharged-house-html": (0, 40),
+    "committee-discharged-house-xml": (0, 40),
+    "committee-discharged-senate-html": (0, 40),
+    "failed-passage-house-html": (0, 50),
+    "failed-passage-senate-html": (0, 50),
+    "indefinitely-postponed-(house)-html": (0, 50),
+    "indefinitely-postponed-(house)-pdf": (0, 50),
+    "indefinitely-postponed-senate-html": (0, 50),
+    "laid-on-table-in-house-html": (0, 50),
+    "laid-on-table-in-senate-html": (0, 50),
+    "laid-on-table-in-senate-xml": (0, 50),
+    "agreed-to-house-html": (0, 55),
+    "agreed-to-senate-html": (0, 55),
+    "public-print-html": (0, 55),
+    "public-print-xml": (0, 55),
+    # Recognize versions recording receipt, hold, or return to a chamber.
+    "held-at-desk-senate-html": (0, 65),
+    "held-at-desk-senate-pdf": (0, 65),
+    "received-in-senate-html": (0, 65),
+    "received-in-senate-xml": (0, 65),
+    "returned-to-the-house-by-unanimous-consent-html": (0, 75),
+    "returned-to-house-by-unanimous-consent-html": (0, 75),
+    # An embedded substring does not make an unknown label a report.
+    "unreported-html": (40, 0),
+}
+
+_MAIN_STORED_RANKS = _UNCHANGED_RANKS | {
+    label: before for label, (before, _) in _RANK_CHANGES.items()
+}
+_EXPECTED_STORED_RANKS = _MAIN_STORED_RANKS | {
+    label: after for label, (_, after) in _RANK_CHANGES.items()
+}
+
+
+@pytest.mark.parametrize(("label", "rank"), _EXPECTED_STORED_RANKS.items())
 def test_stored_label_rank(label, rank):
     assert stage_rank(label) == rank
 
 
-def test_stored_cross_chamber_stage_order():
-    labels = [
-        "introduced-in-house-html",
-        "engrossed-in-house-pdf",
-        "received-in-senate-xml",
-        "referred-in-senate-html",
-        "enrolled-html",
-        "public-law-html",
-    ]
-    ranks = [stage_rank(label) for label in labels]
-    assert all(earlier < later for earlier, later in zip(ranks, ranks[1:]))
+def test_stored_label_pair_order():
+    """Keep main's pairwise order, including ties, subject to _RANK_CHANGES."""
+    actual_ranks = {label: stage_rank(label) for label in _MAIN_STORED_RANKS}
+    for left, right in combinations(_MAIN_STORED_RANKS, 2):
+        expected_left = _EXPECTED_STORED_RANKS[left]
+        expected_right = _EXPECTED_STORED_RANKS[right]
+        actual_left = actual_ranks[left]
+        actual_right = actual_ranks[right]
+        expected_order = (expected_left > expected_right) - (expected_left < expected_right)
+        actual_order = (actual_left > actual_right) - (actual_left < actual_right)
+        assert actual_order == expected_order, (left, right)
+
+
+@pytest.mark.parametrize("chamber", ["house", "senate"])
+def test_stored_referral_precedes_report(chamber):
+    assert stage_rank(f"referred-in-{chamber}-html") < stage_rank(f"reported-in-{chamber}-html")

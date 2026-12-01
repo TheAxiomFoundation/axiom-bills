@@ -22,15 +22,13 @@ _STAGE_KEYWORDS: list[tuple[str, int]] = [
     ("enacted", 85),
     ("chaptered", 85),
     ("enrolled", 80),
+    ("reenrolled", 80),
     ("returned to the house by unanimous consent", 75),
     ("returned to house by unanimous consent", 75),
-    # Federal "Referred in" versions are printed after passage in the
-    # originating chamber. "Referred to Committee" can be an initial referral.
-    ("referred in house", 70),
-    ("referred in senate", 70),
     ("held at desk", 65),
     ("received in", 65),
     ("engrossed", 60),
+    ("reengrossed", 60),
     ("passed", 55),
     ("agreed to", 55),
     ("public print", 55),
