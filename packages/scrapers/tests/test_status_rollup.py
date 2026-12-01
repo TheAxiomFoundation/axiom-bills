@@ -6,8 +6,10 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import pytest
+from click.testing import CliRunner
 from hypothesis import given, strategies as st
 
+from axiom_bills import cli
 from axiom_bills._common.db import write, write_streaming
 from axiom_bills._common.models import (
     STATUS_ORDER,
@@ -18,6 +20,7 @@ from axiom_bills._common.models import (
     ScrapeResult,
     Session,
 )
+from axiom_bills._common.status import compile_patterns
 
 SCHEMA = Path(__file__).resolve().parents[3] / "db" / "migrations" / "001_init.sql"
 SESSION = Session(name="test session")
@@ -147,4 +150,49 @@ def test_unknown_status_has_no_timestamp(migrated_db, streaming, statuses):
     assert bill.derived_status() == (UNKNOWN, None)
     with fresh_db(migrated_db) as path:
         persist(path, streaming, bill)
+        assert stored_status(path, bill) == (UNKNOWN.value, None)
+
+
+def test_reclassify_keeps_first_stored_winning_timestamp(migrated_db, monkeypatch):
+    status = NormalizedStatus.PASSED_CHAMBER
+    house, senate = make_actions([(status, 1, Chamber.LOWER), (None, 2, Chamber.UPPER)])
+    house.action_text = "Passed/agreed to in House"
+    senate.action_text = "Passed/agreed to in Senate"
+    bill = make_bill("1", [house, senate])
+    expected = (status.value, house.occurred_at.isoformat())
+
+    with fresh_db(migrated_db) as path:
+        persist(path, False, bill)
+        assert stored_status(path, bill) == expected
+        monkeypatch.setattr(cli, "DEFAULT_DB", path)
+
+        result = CliRunner().invoke(cli.main, ["reclassify", "--jurisdiction", "us"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output == "Reclassified 1 actions across 1 bills in us.\n"
+        assert stored_status(path, bill) == expected
+
+
+def test_reclassify_clears_timestamp_for_all_unknown_actions(migrated_db, monkeypatch):
+    status = NormalizedStatus.INTRODUCED
+    actions = make_actions([(status, 1, Chamber.LOWER), (status, 2, Chamber.LOWER)])
+    bill = make_bill("1", actions)
+
+    with fresh_db(migrated_db) as path:
+        persist(path, False, bill)
+        assert stored_status(path, bill) == (
+            status.value,
+            actions[0].occurred_at.isoformat(),
+        )
+        monkeypatch.setattr(cli, "DEFAULT_DB", path)
+        monkeypatch.setitem(
+            cli.PATTERNS_BY_JURISDICTION,
+            "us",
+            compile_patterns([(r"^Action \d+$", UNKNOWN)]),
+        )
+
+        result = CliRunner().invoke(cli.main, ["reclassify", "--jurisdiction", "us"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output == "Reclassified 2 actions across 1 bills in us.\n"
         assert stored_status(path, bill) == (UNKNOWN.value, None)
