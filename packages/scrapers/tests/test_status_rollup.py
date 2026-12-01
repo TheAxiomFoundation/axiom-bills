@@ -153,24 +153,77 @@ def test_unknown_status_has_no_timestamp(migrated_db, streaming, statuses):
         assert stored_status(path, bill) == (UNKNOWN.value, None)
 
 
-def test_reclassify_keeps_first_stored_winning_timestamp(migrated_db, monkeypatch):
+@pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@pytest.mark.parametrize("rows", [[], [(None, 1, None)]], ids=["empty", "all-null"])
+def test_refresh_clears_stale_rollup_without_classified_actions(
+    migrated_db, streaming, rows
+):
+    bill = make_bill("1", make_actions(rows))
+    with fresh_db(migrated_db) as path:
+        persist(path, streaming, make_bill(bill.number, []))
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "UPDATE bills SET current_status = ?, current_status_at = ? WHERE number = ?",
+                ("signed", "2026-01-01T00:00:00", bill.number),
+            )
+
+        persist(path, streaming, bill)
+
+        assert stored_status(path, bill) == (UNKNOWN.value, None)
+
+
+@pytest.mark.parametrize("initial_winner", [0, 1], ids=["later-joins", "earlier-joins"])
+def test_reclassify_uses_first_stored_winning_timestamp(
+    migrated_db, monkeypatch, initial_winner
+):
     status = NormalizedStatus.PASSED_CHAMBER
-    house, senate = make_actions([(status, 1, Chamber.LOWER), (None, 2, Chamber.UPPER)])
+    actions = make_actions([(None, 1, Chamber.LOWER), (None, 2, Chamber.UPPER)])
+    house, senate = actions
     house.action_text = "Passed/agreed to in House"
     senate.action_text = "Passed/agreed to in Senate"
-    bill = make_bill("1", [house, senate])
-    expected = (status.value, house.occurred_at.isoformat())
+    actions[initial_winner].normalized_status = status
+    bill = make_bill("1", actions)
 
     with fresh_db(migrated_db) as path:
         persist(path, False, bill)
-        assert stored_status(path, bill) == expected
+        assert stored_status(path, bill) == (
+            status.value,
+            actions[initial_winner].occurred_at.isoformat(),
+        )
         monkeypatch.setattr(cli, "DEFAULT_DB", path)
 
         result = CliRunner().invoke(cli.main, ["reclassify", "--jurisdiction", "us"])
 
         assert result.exit_code == 0, result.output
         assert result.output == "Reclassified 1 actions across 1 bills in us.\n"
-        assert stored_status(path, bill) == expected
+        assert stored_status(path, bill) == (
+            status.value,
+            house.occurred_at.isoformat(),
+        )
+
+
+def test_reclassify_clears_rollup_when_no_classifications_remain(
+    migrated_db, monkeypatch
+):
+    status = NormalizedStatus.SIGNED
+    actions = make_actions(
+        [(status, 1, None), (NormalizedStatus.PASSED_CHAMBER, 2, None)]
+    )
+    bill = make_bill("1", actions)
+
+    with fresh_db(migrated_db) as path:
+        persist(path, False, bill)
+        assert stored_status(path, bill) == (
+            status.value,
+            actions[0].occurred_at.isoformat(),
+        )
+        monkeypatch.setattr(cli, "DEFAULT_DB", path)
+
+        result = CliRunner().invoke(cli.main, ["reclassify", "--jurisdiction", "us"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output == "Reclassified 2 actions across 1 bills in us.\n"
+        assert stored_status(path, bill) == (UNKNOWN.value, None)
 
 
 def test_reclassify_clears_timestamp_for_all_unknown_actions(migrated_db, monkeypatch):
