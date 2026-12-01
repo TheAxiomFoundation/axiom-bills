@@ -20,6 +20,7 @@ _STAGE_KEYWORDS: list[tuple[str, int]] = [
     ("private law", 90),
     ("statutes at large concurrent resolution", 90),
     ("enacted", 85),
+    ("signedenacted", 85),
     ("chaptered", 85),
     ("enrolled", 80),
     ("reenrolled", 80),

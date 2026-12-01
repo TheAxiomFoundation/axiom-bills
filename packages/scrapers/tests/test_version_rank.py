@@ -39,6 +39,7 @@ def test_unknown_labels_rank_zero():
 
 # Baseline ranks from main for the audited stored labels and spelling variants.
 _UNCHANGED_RANKS = {
+    "SignedEnacted": 85,  # D.C. scraper history fixture
     "additional-sponsors-house-html": 0,
     "as-introduced-html": 10,
     "considered-and-passed-house-html": 55,
