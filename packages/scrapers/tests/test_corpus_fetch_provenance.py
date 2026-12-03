@@ -7,13 +7,19 @@ reuse text it never re-checked.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from axiom_bills._common import corpus_client
+import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
+from axiom_bills._common import corpus_client, diff_precompute
 from axiom_bills._common.corpus_client import CorpusProvision, _iso_utc, fetch
 from axiom_bills._common.diff_precompute import _op_dict, _section_payload
+from axiom_bills._common.reconcile_llm import _resolve_provision
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
 
@@ -139,3 +145,100 @@ def test_op_dict_serializes_at_end():
 
     assert _op_dict(op)["at_end"] is True
     assert _op_dict(SimpleNamespace(kind="strike"))["at_end"] is False
+
+
+def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatch):
+    bill_id = "hr1-119"
+    codified_citation = "42 USC 1396u–1"
+    bill_text = (
+        "Section 4 of the Example Assistance Act (42 U.S.C. 1396u–1 note) "
+        "is amended by striking ``eligibility'' and inserting ``coverage''."
+    )
+    codified_provision = _provision(
+        citation_path="us/statute/42/1396u–1",
+        citation=codified_citation,
+        body="The eligibility requirement applies.",
+    )
+
+    def fetch(citation, *, db_path):
+        return codified_provision if citation == codified_citation else None
+
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", fetch)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript((MIGRATIONS / "004_encodings_and_citations.sql").read_text())
+        conn.execute(
+            """INSERT INTO bill_texts (
+                id, bill_id, version_label, source_url, format, text, text_sha256
+            ) VALUES ('t1', ?, 'introduced-txt', 'u', 'txt', ?, 'sha')""",
+            (bill_id, bill_text),
+        )
+        conn.execute(
+            """INSERT INTO axiom_encodings (
+                id, jurisdiction, repo, kind, citation, file_path
+            ) VALUES ('e1', 'us', 'rulespec-us', 'statute', ?, 'statutes/42/1396u–1.yaml')""",
+            (codified_citation,),
+        )
+        (section,) = diff_precompute.compute_one_bill(conn, bill_id)["sections"]
+
+    assert section["applied_ops"] == []
+    assert section["has_rulespec"] is False
+    assert section["current_text"] is None
+    assert section["applied_text"] is None
+    assert section["citation"] == f"{codified_citation} note"
+    (op,) = section["unapplied_ops"]
+    assert op["target"] == section["citation"]
+
+
+@pytest.mark.parametrize(
+    "fetch_stamp",
+    ("datetime('now')", "'2026-07-02T13:58:48+00:00'", "'2026-07-02T13:58:48Z'"),
+    ids=("sqlite-loader", "iso-offset", "iso-z"),
+)
+@given(
+    title=st.integers(min_value=1, max_value=54),
+    section=st.sampled_from(("32", "168a", "300hh-14", "1396u–1")),
+    labels=st.lists(st.sampled_from(("a", "1", "A", "ii")), max_size=3),
+    note_parent=st.sampled_from(("", "(b)")),
+)
+@example(title=26, section="32", labels=["a"], note_parent="")
+@settings(deadline=None)
+def test_reconciliation_recovers_old_loader_codified_body(
+    fetch_stamp, title, section, labels, note_parent,
+):
+    citation = f"{title} USC {section}" + "".join(f"({label})" for label in labels)
+    path = "/".join(("us", "statute", str(title), section, *labels))
+    note = f"{citation}{note_parent}(note)"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript((MIGRATIONS / "005_corpus_provisions.sql").read_text())
+        # 178dd8a's fetch() wrote SQLite's datetime('now') here when it
+        # found a codified parent for the requested note citation.
+        conn.execute(
+            f"""
+            INSERT OR REPLACE INTO corpus_provisions
+            (citation_path, citation, jurisdiction, doc_type, heading,
+             body, effective_date, source_url, has_rulespec, fetched_at)
+            VALUES (?, ?, 'us', 'statute', 'Codified provision',
+                    'Codified subsection body', NULL, NULL, 0, {fetch_stamp})
+            """,
+            (path, note),
+        )
+        for query in (citation, f"{citation}(2)", path):
+            result = _resolve_provision(conn, query)
+            assert result.startswith(f"{citation} — ")
+            assert "Codified subsection body" in result
+        assert _resolve_provision(conn, note).startswith("No provision matching")
+
+        note_path = f"{path}{'/b' if note_parent else ''}/note"
+        conn.execute(
+            """
+            INSERT INTO corpus_provisions
+            (citation_path, citation, jurisdiction, doc_type, body, fetched_at)
+            VALUES (?, ?, 'us', 'statute', 'Session law body',
+                    '2026-07-02T13:58:48+00:00')
+            """,
+            (note_path, note),
+        )
+        assert "Session law body" in _resolve_provision(conn, note)
+        assert _resolve_provision(conn, note_path).startswith("No provision matching")

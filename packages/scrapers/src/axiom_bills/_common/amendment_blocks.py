@@ -42,7 +42,16 @@ Design choices:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+
+from .citation_scope import (
+    USC_ABBREVIATION_PATTERN,
+    USC_NOTE_MARKER_PATTERN,
+    is_session_law_note,
+    normalize_citation,
+)
+from .citations import USC_SECTION_PATTERN
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -267,16 +276,18 @@ ACT_TO_TITLE: dict[str, str] = {
 
 # "Section 1533(a) of the Endangered Species Act of 1973 (16 U.S.C. 1533(a)) is amended"
 #
-# Section identifiers can carry hyphenated suffixes (300j-12, 285l-3,
-# 300hh-14) common in Title 42 health-related statutes. The trailing
-# optional " note" handles bills like "(42 U.S.C. 300j-12 note)" which
-# point at a session-law note rather than the codified section.
-_USC_PAREN_RE = re.compile(
-    r"\(\s*(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
-    r"(?:Sec\.?\s*|§\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
-    r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?)"
-    r"(?P<sub>(?:\s*\([^)]+\))*)"
-    r"(?:\s+note)?(?:\s+et\s+seq\.?)?\s*\)",
+# Match the citation at the start of an outer parenthetical. Subdivision
+# labels are single tokens. A note marker qualifies the citation, and a
+# semicolon or a separate parenthetical can introduce editorial text.
+_USC_SUBSCRIPT = r"\s*\((?!\s*note\s*\))\s*[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*\s*\)"
+_USC_TARGET_RE = re.compile(
+    rf"\s*(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
+    r"(?:Sec\.?\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
+    rf"(?P<sect>{USC_SECTION_PATTERN})"
+    # A qualifier cannot make the matcher backtrack over a subdivision.
+    rf"(?P<sub>(?:{_USC_SUBSCRIPT})*+)"
+    rf"(?:(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)"
+    r"|(?:\s+et\s+seq\.?)?(?=\s*(?:[;(]|$)))",
     re.IGNORECASE,
 )
 
@@ -312,6 +323,20 @@ def _normalize_subscripts(raw: str) -> str:
     if not raw:
         return ""
     return re.sub(r"\s*\(\s*", "(", re.sub(r"\s*\)\s*", ")", raw))
+
+
+def _outer_parentheticals(text: str) -> Iterator[str]:
+    """Yield the contents of each balanced, top-level parenthetical."""
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            if depth == 0:
+                start = index + 1
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+            if depth == 0:
+                yield text[start:index]
 
 
 # "of such title" / "of such Code" — chain-reference to the previously-
@@ -361,7 +386,7 @@ def _classify_non_usc(header_text: str, sect: str) -> str | None:
 _WHOLE_ACT_AMEND_RE = re.compile(
     r"(?P<header>"
     r"The\s+(?P<act>[A-Z][^.\n]{5,150}?(?:Act|Code))"
-    r"(?:[^.\n]*?\((?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?[^)]*\))?"
+    rf"(?:[^.\n]*?\((?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}[^)]*\))?"
     r"[^.\n]*?)"
     r"\s+is\s+amended\s+by\s+adding\s+at\s+the\s+end\s+the\s+following"
     r"\s+new\s+section\s*:",
@@ -375,7 +400,8 @@ def _resolve_target(header_text: str, section_with_subs: str,
     """Resolve a block header to a normalized USC citation.
 
     Priority order:
-      1. The USC parenthetical *closest to* "is amended" (rightmost).
+      1. The outer parenthetical starting with a USC citation closest to
+         "is amended" (rightmost).
       2. A "title N, United States Code" direct reference — bills
          amending uncodified titles (10, 40, 49, 54) often use this
          form instead of a parenthetical.
@@ -385,13 +411,10 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
-    matches = list(_USC_PAREN_RE.finditer(header_text))
-    if matches:
-        m = matches[-1]   # the parenthetical closest to "is amended"
-        title = m.group("title")
-        sect = m.group("sect")
-        sub = _normalize_subscripts(m.group("sub") or "")
-        return f"{title} USC {sect}{sub}"
+    for clause in reversed(list(_outer_parentheticals(header_text))):
+        if m := _USC_TARGET_RE.match(clause.replace("§", " ")):
+            target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
+            return normalize_citation(target + m["note"]) if m["note"] else target
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:
@@ -515,7 +538,7 @@ _SEP_RE = (
 _BLOCK_HEADER_RE = re.compile(
     r"(?P<header>"
     r"(?-i:Section|SECTION)\s+"
-    r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?(?:\([^)]+\))*)"
+    rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
     # Tempered gap: must not bridge across another "Section N" start.
     # Without this, the bill's own enumerator ("SECTION 1. EXTENSION OF
     # ...") swallowed the real header ("Section 48(c)(1)(E) of the
@@ -540,7 +563,7 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l2>[^)]+)\)\s+of\s+)?"
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l3>[^)]+)\)\s+of\s+)?"
     + r"(?-i:section|Section|SECTION)\s+"
-    + r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?(?:\([^)]+\))*)"
+    + rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
     # Same tempered gap as _BLOCK_HEADER_RE — never bridge a "Section N".
     + r"(?:(?!(?-i:Section|SECTION)\s+\d).){0,200}?"
     + r")"
@@ -1191,7 +1214,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
                                  chain_title=chain_title)
         if target and not target.startswith("unresolved"):
             mt = re.match(r"(\d+)\s+USC\b", target)
-            if mt:
+            if mt and not is_session_law_note(target):
                 chain_title = mt.group(1)
         else:
             target = _classify_non_usc(header, sect) or target
@@ -1210,7 +1233,6 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
 
         # If the header itself says "is amended to read as follows: ___",
         # the whole block is a single amend-to-read op.
-        atr = _AMEND_TO_READ_RE.search(bill_text[m.start():end])
         if "to read as follows" in m.group(0).lower():
             quoted = _take_quoted(body.lstrip(": \n"))
             if quoted:

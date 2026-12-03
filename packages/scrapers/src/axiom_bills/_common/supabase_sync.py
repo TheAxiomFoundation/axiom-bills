@@ -989,16 +989,15 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
     CI runs start from an empty SQLite, so proposals from earlier runs
     live only in Supabase. Run this after ``precompute-variants`` and
     before ``propose-llm-variants``: any remote proposal whose
-    source_ops_fingerprint still matches the freshly computed local row
-    is copied down, so the LLM is only called for genuinely new or
-    changed variants — and the following ``sync-supabase`` pushes the
-    hydrated values back instead of overwriting them with NULL.
+    source_ops_fingerprint matches the freshly computed local inputs is
+    copied down. This includes v2 proposals for the same inputs with a
+    historical note spelling. The following ``sync-supabase`` pushes
+    the hydrated proposal back with the current fingerprint.
 
     A remote proposal whose inputs changed is not copied, and the local
     row is stamped superseded so the encode queue sees it. A remote
-    fingerprint from an older scheme is compared under its own
-    definition (variants.inputs_changed): if only the definition moved,
-    the row is left for redrafting with no stamp.
+    fingerprint from before v2 omits verbatim bill text, so that scheme
+    still requires a redraft. Stamp it only if comparable inputs changed.
     """
     counts = {"candidates": 0, "hydrated": 0, "stale_remote": 0,
               "older_scheme": 0}
@@ -1015,6 +1014,7 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
              WHERE v.patched_yaml IS NULL
                AND v.tier IN ('list', 'structural')
                AND v.source_ops_fingerprint IS NOT NULL
+             ORDER BY v.bill_id
         """)]
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "no such column" in str(exc):
@@ -1060,9 +1060,15 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
         from .variants import (
             SUPERSEDED_MARKER,
             fingerprint_is_current_scheme,
+            fingerprint_is_v2,
             inputs_changed,
+            variant_v2_fingerprints,
         )
 
+        # Pending rows are grouped by bill. Reconstruct the inputs once
+        # per bill with v2 proposals and keep only that bill's aliases.
+        previous_bill = None
+        v2_fingerprints = {}
         for row in pending:
             remote = remote_by_key.get(
                 (bill_id_map[row["bill_id"]], row["file_path"])
@@ -1071,18 +1077,26 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                 continue
             remote_fp = remote["source_ops_fingerprint"]
             local_fp = row["source_ops_fingerprint"]
-            if remote_fp != local_fp and not (
-                fingerprint_is_current_scheme(local_fp)
-                and inputs_changed(remote_fp, local_fp,
-                                   row.get("legacy_ops_fingerprint"))
+            local_is_current = fingerprint_is_current_scheme(local_fp)
+            v2_matches = None
+            if local_is_current and fingerprint_is_v2(remote_fp):
+                if row["bill_id"] != previous_bill:
+                    previous_bill = row["bill_id"]
+                    v2_fingerprints = variant_v2_fingerprints(local, previous_bill)
+                aliases = v2_fingerprints.get((row["id"], local_fp))
+                if aliases is not None:
+                    v2_matches = remote_fp in aliases
+            matches = remote_fp == local_fp or v2_matches
+            if not matches and not (
+                local_is_current and inputs_changed(
+                    remote_fp, local_fp, row.get("legacy_ops_fingerprint"),
+                    v2_matches=v2_matches,
+                )
             ):
-                # Only the fingerprint's definition moved (or this local
-                # database predates the current scheme, so the two cannot
-                # be compared). Leave the row for propose-llm-variants and
-                # raise no stale signal.
+                # Leave older, unverifiable proposals for redrafting.
                 counts["older_scheme"] += 1
                 continue
-            if remote_fp != local_fp:
+            if not matches:
                 # A prior LLM proposal exists remotely but the bill's
                 # inputs changed. Stamp the local row so the encode
                 # queue's stale_variant scan can see the supersede on a
@@ -1101,22 +1115,24 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                              ELSE note || '; ' || ?
                            END
                      WHERE id = ?
+                       AND source_ops_fingerprint = ? AND patched_yaml IS NULL
                        AND (note IS NULL OR note NOT LIKE ?)
                     """,
-                    (stale, stale, row["id"], f"%{SUPERSEDED_MARKER}%"),
+                    (stale, stale, row["id"], local_fp, f"%{SUPERSEDED_MARKER}%"),
                 )
                 counts["stale_remote"] += 1
                 continue
-            local.execute(
+            result = local.execute(
                 """
                 UPDATE rule_variants
                    SET patched_yaml = ?, proposed_by = 'llm',
                        proposed_model = ?, note = NULL
                  WHERE id = ?
+                   AND source_ops_fingerprint = ? AND patched_yaml IS NULL
                 """,
-                (remote["patched_yaml"], remote["proposed_model"], row["id"]),
+                (remote["patched_yaml"], remote["proposed_model"], row["id"], local_fp),
             )
-            counts["hydrated"] += 1
+            counts["hydrated"] += result.rowcount
         local.commit()
     local.close()
     return counts

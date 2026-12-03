@@ -7,6 +7,7 @@ from axiom_bills._common.corpus_client import _parent_paths, citation_to_path
 @pytest.mark.parametrize("citation, path", [
     ("26 USC 213", "us/statute/26/213"),
     ("26 USC 213(a)(1)", "us/statute/26/213/a/1"),
+    ("26 USC 213(note)", None),
     ("42 USC 300hh-14", "us/statute/42/300hh-14"),
     # The corpus stores a CFR part and section as separate segments.
     ("7 CFR 273.9", "us/regulation/7/273/9"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from textwrap import dedent
 
+import pytest
 import yaml
 
 from axiom_bills._common.reencoder import (
@@ -69,6 +70,42 @@ def test_section_level_op_patches_all_rules_in_section():
         effective_from=date(2027, 1, 1),
     )
     assert result.patched_rules == ["cap_a", "cap_b"]
+
+
+@pytest.mark.parametrize(
+    ("op_target", "rule_source"),
+    [
+        ("26 USC 32", "26 U.S.C. § 32 (a) note"),
+        ("26 USC 32", "26 U.S.C. § 32(a) note"),
+        ("26 USC 32", "26 U.S.C. § 32 (note)"),
+        ("26 USC 32", "26 U.S.C. § 32 (a), note"),
+        ("26 USC 32", "26 USC 32 note"),
+        ("26 USC 32 note", "26 USC 32"),
+    ],
+    ids=[
+        "spaced-subsection-note",
+        "compact-subsection-note",
+        "parenthesized-note",
+        "comma-note",
+        "bare-note-source",
+        "bare-note-target",
+    ],
+)
+def test_scalar_substitution_respects_note_scope(op_target, rule_source):
+    baseline = BASELINE.replace("26 USC 999(a)", rule_source)
+    atom = Atom(
+        rule_name="cap_a",
+        path="versions[0].formula",
+        kind="amount",
+        text="10000",
+        rule_source=rule_source,
+    )
+    op = Op(kind="strike-insert", target=op_target, needle="$10,000", payload="$12,000")
+    result = reencode_rule_file(baseline, [op], [atom], effective_from=date(2027, 1, 1))
+
+    assert result.tier == Tier.NO_OP
+    assert result.patched_rules == []
+    assert result.patched_yaml == baseline
 
 
 def test_atoms_without_source_stay_permissive():
