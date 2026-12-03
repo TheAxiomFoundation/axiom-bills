@@ -1,12 +1,15 @@
 """Maryland bill scraper.
 
-Maryland publishes an hourly open legislative data JSON file for each
+Maryland publishes an open legislative data JSON file for each
 regular session. It includes bill metadata, current status, subjects,
 sponsors, and enough dated milestones to build a useful action history.
+
+The current status and the PassedByMGA flag do not supply event dates.
+StatusCurrentAsOf dates an observation of those fields.
 """
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 from axiom_bills._common.base import BillScraper
@@ -63,15 +66,16 @@ def parse_bill(row: dict, session_name: str, session_year: int) -> Bill | None:
         return None
     title = row.get("Title") or number
     status = str(row.get("Status") or "")
-    status_at = _parse_datetime(row.get("StatusCurrentAsOf")) or datetime.now(tz=ET)
+    status_at = _as_eastern(_parse_datetime(row.get("StatusCurrentAsOf")) or datetime.now(tz=ET))
 
-    actions = _actions(row, status, status_at)
+    actions = _actions(row, status_at)
     if status and not any(a.action_text == status for a in actions):
         actions.append(BillAction(
             occurred_at=status_at,
             chamber=_chamber_for_number(number),
             action_text=status,
             normalized_status=match_first(status, PATTERNS),
+            undated=True,
         ))
 
     return Bill(
@@ -107,7 +111,7 @@ def _subjects(row: dict) -> list[str]:
     return out
 
 
-def _actions(row: dict, status: str, status_at: datetime) -> list[BillAction]:
+def _actions(row: dict, status_at: datetime) -> list[BillAction]:
     number = str(row.get("BillNumber") or "")
     chamber = _chamber_for_number(number)
     milestones = [
@@ -127,11 +131,14 @@ def _actions(row: dict, status: str, status_at: datetime) -> list[BillAction]:
         when = _parse_datetime(row.get(key))
         if when is None:
             continue
+        # Earlier UTC-host scrapes read a zone-less Maryland time as UTC.
+        legacy_when = when.replace(tzinfo=timezone.utc) if when.tzinfo is None else None
         actions.append(BillAction(
-            occurred_at=when,
+            occurred_at=_as_eastern(when),
             chamber=chamber,
             action_text=str(text),
             normalized_status=match_first(str(text), PATTERNS),
+            legacy_occurred_at=legacy_when,
         ))
     if row.get("PassedByMGA"):
         actions.append(BillAction(
@@ -139,6 +146,7 @@ def _actions(row: dict, status: str, status_at: datetime) -> list[BillAction]:
             chamber=chamber,
             action_text="Passed by the General Assembly",
             normalized_status=NormalizedStatus.ENROLLED,
+            undated=True,
         ))
     return actions
 
@@ -147,9 +155,14 @@ def _parse_datetime(raw) -> datetime | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(ET)
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     except ValueError:
-        try:
-            return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
-        except ValueError:
-            return None
+        return None
+
+
+def _as_eastern(when: datetime) -> datetime:
+    # Zone-less hearings use Maryland wall time. A date-only field denotes the
+    # start of that calendar date in Maryland.
+    if when.tzinfo is None:
+        return when.replace(tzinfo=ET)
+    return when.astimezone(ET)

@@ -198,11 +198,8 @@ def test_remote_bill_ids_does_not_fall_back_to_ambiguous_bill_number(monkeypatch
 
 
 def test_remote_rows_by_in_orders_by_filter_column_not_id(monkeypatch) -> None:
-    # Regression: ordering child lookups by id.asc let Postgres walk the id PK
-    # index filtering `bill_id in (...)` row-by-row, which grew into a 57014
-    # statement timeout on bill_actions. The query must lead its order with the
-    # filter column so the planner uses the index that already covers it,
-    # falling back to id only as a stable-pagination tiebreak.
+    # Leading the sort with the filter column lets Postgres use an index on
+    # that column. The id provides a stable pagination tiebreak.
     seen: list[dict] = []
 
     class _FakeResp:

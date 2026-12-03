@@ -1,0 +1,966 @@
+-- Reduce bills.bill_actions to one row per action.
+--
+-- The old sync could store another copy of an action on each refresh because
+-- its fingerprint included a new local bill ID. bill_action_cleanup.py runs
+-- the cleanup steps and prints their progress. Installing these functions
+-- leaves the data in place.
+--
+-- The replacement table is built in batches to limit the work per transaction.
+--
+-- The steps:
+--
+--   prepare    Refuses all writes to the old table and drops its unique index on
+--              (bill_id, fingerprint) to free its disk space. It keeps the
+--              bill page's idx_actions_bill_occurred index for reads and the
+--              event key if already installed. Creates
+--              the new table in this file's own schema,
+--              where no API role can reach it.
+--   copy       Reads the old table in heap order, 1,000 pages at a time unless told
+--              otherwise, and adds each action the new table doesn't hold yet. Each batch
+--              commits with its place in the ledger, so a stop loses nothing and
+--              a rerun picks up where it stopped.
+--   build      Adds the remaining indexes and the foreign key to the new table,
+--              one statement each, then derives the replacement's alias evidence.
+--   verify     Reads the old table again and confirms every row has its action
+--              in the new table, checking its date, text and identity scheme.
+--   swap       Checks that the new table matches the old one's columns,
+--              constraints, indexes, policies and grants, then moves the old
+--              table out of the bills schema and the new one in, in one
+--              transaction with the replacement's alias evidence.
+--   finish     Drops the old table and staging schemas. Only this step can't be
+--              undone from here. Run it once the bill pages look right, about a
+--              week later.
+--
+-- What each kept row holds:
+-- - Its action: bill, moment and text. An action's copies share these.
+-- - ingested_at: the earliest copy's, so it still says when we first stored it.
+-- - chamber, normalized_status, source_url: those of the copy on the last page that
+--   holds one, and within a batch the latest ingest. A later sync updates these
+--   fields when the source values change.
+-- - fingerprint: the current scheme's, which the sync computes the same way.
+--
+-- The Maryland parser dates its synthesized status and passage actions with the
+-- feed's snapshot time. A valid u1 fingerprint records that undated identity.
+-- For a legacy row, use the original feed to confirm that (bill, time, text)
+-- came from a synthesized action and has no matching dated milestone. After
+-- install and before prepare, register the confirmed original row IDs:
+--   insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values (...);
+-- For a confirmed legacy row held only in SQLite, register its exact local
+-- fingerprint against its remote Maryland bill UUID:
+--   select bill_action_evidence.register_sqlite_snapshot(...);
+-- Sync can read both kinds of evidence after finish.
+-- Proven snapshots collapse by bill and text to the earliest date. If a
+-- snapshot shares its exact event with a dated row, keep the dated identity.
+-- Unproven legacy rows use the exact action time and text.
+--
+-- To reverse:
+-- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
+--   write block. The old table then needs its unique index back before any sync
+--   can write. Run the statements printed by abort over a direct connection.
+-- - After swap, before finish: bill_action_cleanup.py swap-back puts the old table
+--   back with the new actions and metadata changes made since the swap. If the
+--   old event key already represents a new action, its original row receives
+--   the new metadata and retains its identity and first-seen fields. Rebuild
+--   the original fingerprint key, then run abort to discard the replacement
+--   and resume refreshes.
+-- - After finish: restoring the original table requires a pre-cleanup backup.
+
+begin;
+set local lock_timeout = '5s';
+
+create schema if not exists bill_action_cleanup;
+revoke all on schema bill_action_cleanup from public;
+-- A separate schema, so both tables keep their own names and their indexes' names
+-- through the swap, and the swap needs no renames.
+create schema if not exists bill_action_cleanup_old;
+revoke all on schema bill_action_cleanup_old from public;
+
+create table if not exists bill_action_cleanup.state (
+  only_row boolean primary key default true check (only_row),
+  heap_pages bigint not null,
+  prepared_at timestamptz not null default now(),
+  built_at timestamptz,
+  swapped_at timestamptz
+);
+
+alter table bill_action_cleanup.state add column if not exists rolled_back_at timestamptz;
+
+create table if not exists bill_action_cleanup.post_swap_writes (
+  id uuid primary key,
+  inserted boolean not null
+);
+
+alter table bill_action_cleanup.post_swap_writes add column if not exists retired_event_id uuid;
+
+create table if not exists bill_action_cleanup.copied (
+  first_page bigint primary key,
+  next_page bigint not null,
+  rows_read bigint not null,
+  actions_read bigint not null,
+  rows_added bigint not null,
+  rows_changed bigint not null,
+  undated_rows bigint not null,
+  undated_on_whole_seconds bigint not null,
+  done_at timestamptz not null default now()
+);
+
+create table if not exists bill_action_cleanup.verified (
+  first_page bigint primary key,
+  next_page bigint not null,
+  rows_read bigint not null,
+  rows_missing bigint not null,
+  done_at timestamptz not null default now()
+);
+
+-- An earlier install may have copied or verified rows under its old rules.
+do $$
+begin
+  if to_regclass('bill_action_cleanup.undated_bills') is not null
+     and exists (select from bill_action_cleanup.state) then
+    raise exception 'previous cleanup is active: before swap, abort it before reinstalling; after swap, reconcile both tables before continuing';
+  end if;
+end
+$$;
+drop table if exists bill_action_cleanup.undated_bills;
+
+create table if not exists bill_action_cleanup.legacy_snapshot_rows (action_id uuid primary key);
+
+-- Keep the exact legacy identity from the source-confirmed row. Its hash
+-- includes the original SQLite bill ID, time and text, so another SQLite
+-- history at the same event time does not inherit this evidence.
+create schema if not exists bill_action_evidence;
+revoke all on schema bill_action_evidence from public;
+create table if not exists bill_action_evidence.snapshots (
+  bill_id uuid not null references bills.bills(id) on delete cascade,
+  legacy_fingerprint text not null,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+-- The operator confirms the row against the original source before calling
+-- this. SQLite-only registrations affect sync, independently of the copy.
+create or replace function bill_action_evidence.register_sqlite_snapshot(remote_bill_id uuid, fingerprint text)
+returns void
+language plpgsql as $$
+begin
+  if fingerprint is null or fingerprint !~ '^[0-9a-f]{64}$'
+     or not exists (select from bills.bills where id = remote_bill_id and jurisdiction = 'us-md') then
+    raise exception 'SQLite snapshot evidence requires a Maryland bill and a legacy fingerprint';
+  end if;
+  insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+    values (remote_bill_id, fingerprint)
+    on conflict do nothing;
+end
+$$;
+revoke all on function bill_action_evidence.register_sqlite_snapshot(uuid, text)
+  from public, anon, authenticated, service_role;
+
+-- An active cleanup installed before the evidence table may already have
+-- committed copy batches. Its frozen source still holds the registered rows.
+do $$
+declare
+  source_table regclass;
+begin
+  if exists (select from bill_action_cleanup.state)
+     and exists (select from bill_action_cleanup.legacy_snapshot_rows) then
+    source_table := coalesce(to_regclass('bill_action_cleanup_old.bill_actions'), 'bills.bill_actions'::regclass);
+    execute format(
+      'insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+        select a.bill_id, a.fingerprint from %s a
+        join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = a.id
+        on conflict do nothing', source_table);
+  end if;
+end
+$$;
+
+create or replace function bills.bill_action_snapshot_evidence(bill_ids uuid[])
+returns table (bill_id uuid, legacy_fingerprint text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select s.bill_id, s.legacy_fingerprint
+    from bill_action_evidence.snapshots s
+   where s.bill_id = any(bill_ids)
+$$;
+revoke all on function bills.bill_action_snapshot_evidence(uuid[]) from public, anon, authenticated;
+grant execute on function bills.bill_action_snapshot_evidence(uuid[]) to service_role;
+
+-- A candidate UTC alias is not proof: an independent source milestone can
+-- share the old instant and text. Register only source-confirmed legacy hashes.
+-- Anchor remote evidence to the original row ID, which cleanup retains for
+-- the copy it keeps, even when it changes that row's fingerprint.
+create table if not exists bill_action_evidence.milestone_aliases (
+  bill_id uuid not null references bills.bills(id) on delete cascade,
+  legacy_fingerprint text not null check (legacy_fingerprint ~ '^[0-9a-f]{64}$'),
+  milestone_fingerprint text not null check (milestone_fingerprint ~ '^a1:[0-9a-f]{64}$'),
+  action_id uuid,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+-- Derived evidence belongs to the action table whose copies it describes.
+-- Swap this proof table alongside bill_actions, including on rollback.
+-- A previous install's milestone_aliases.cleaned_fingerprint could outlive
+-- an aborted build. Derive proof from the frozen source rows instead.
+create table if not exists bill_action_evidence.cleaned_milestone_aliases (
+  bill_id uuid not null,
+  legacy_fingerprint text not null,
+  milestone_fingerprint text not null,
+  action_id uuid not null,
+  cleaned_fingerprint text not null,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+create or replace function bills.bill_action_milestone_evidence(bill_ids uuid[])
+returns table (bill_id uuid, legacy_fingerprint text, milestone_fingerprint text, action_id uuid,
+               cleaned_fingerprint text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, c.cleaned_fingerprint
+    from bill_action_evidence.milestone_aliases e
+    left join bill_action_evidence.cleaned_milestone_aliases c
+      using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+   where e.bill_id = any(bill_ids)
+$$;
+revoke all on function bills.bill_action_milestone_evidence(uuid[]) from public, anon, authenticated;
+grant execute on function bills.bill_action_milestone_evidence(uuid[]) to service_role;
+
+-- db.action_fingerprint in SQL. test_bill_action_cleanup.py holds the two together.
+create or replace function bill_action_cleanup.action_fingerprint(
+  occurred_at timestamptz, action_text text, undated boolean
+) returns text
+language sql stable parallel safe as $$
+  select case when undated
+    then 'u1:' || encode(sha256(convert_to(action_text, 'UTF8')), 'hex')
+    else 'a1:' || encode(sha256(convert_to(
+      to_char(occurred_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')
+        || E'\n' || action_text, 'UTF8')), 'hex')
+  end
+$$;
+
+create or replace function bill_action_cleanup.action_batch(first_page bigint, next_page bigint)
+returns table (
+  id uuid, bill_id uuid, occurred_at timestamptz, chamber bills.chamber,
+  action_text text, normalized_status bills.normalized_status, source_url text,
+  ingested_at timestamptz, place tid, undated boolean
+)
+language sql stable parallel safe as $$
+  select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text,
+         a.normalized_status, a.source_url, a.ingested_at, a.ctid,
+         case when case
+           when a.fingerprint like 'u1:%'
+             then a.fingerprint = bill_action_cleanup.action_fingerprint(null, a.action_text, true)
+           when a.fingerprint like 'a1:%' then false
+           when exists (select from bill_action_cleanup.legacy_snapshot_rows)
+             then exists (select from bill_action_cleanup.legacy_snapshot_rows e where e.action_id = a.id)
+           else false
+         end then not exists (
+           -- Only look for competing dated rows when the source has snapshot evidence.
+           select from bills.bill_actions d
+            where d.bill_id = a.bill_id and d.occurred_at = a.occurred_at and d.action_text = a.action_text
+              and d.fingerprint <> bill_action_cleanup.action_fingerprint(null, a.action_text, true)
+              and not exists (select from bill_action_cleanup.legacy_snapshot_rows e where e.action_id = d.id)
+         ) else false end
+    from bills.bill_actions a
+   where a.ctid >= format('(%s,0)', first_page)::tid
+     and a.ctid < format('(%s,0)', next_page)::tid
+$$;
+
+create or replace function bill_action_cleanup.freeze_snapshot_evidence() returns trigger
+language plpgsql as $$
+begin
+  raise exception 'snapshot evidence is frozen after prepare';
+end
+$$;
+
+create or replace function bill_action_cleanup.refuse_write() returns trigger
+language plpgsql as $$
+begin
+  raise exception 'bills.bill_actions is frozen for the cleanup in supabase/manual/bill_action_cleanup.sql';
+end
+$$;
+
+-- Record the first operation on each changed ID in the same transaction as the
+-- write. The trigger owner can reach the journal when the API role cannot.
+create or replace function bill_action_cleanup.record_post_swap_write() returns trigger
+language plpgsql security definer set search_path = pg_catalog as $$
+declare
+  replay_event_id uuid;
+  same_action_text boolean;
+begin
+  if tg_op = 'INSERT' then
+    -- Reserve the retired IDs and fingerprints for journal replay.
+    if exists (select from bill_action_cleanup_old.bill_actions where id = new.id)
+       or exists (select from bill_action_cleanup_old.bill_actions
+                   where bill_id = new.bill_id and fingerprint = new.fingerprint) then
+      raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
+    end if;
+    if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
+      select o.id, o.action_text = new.action_text into replay_event_id, same_action_text
+        from bill_action_cleanup_old.bill_actions o
+       where o.bill_id = new.bill_id and o.occurred_at = new.occurred_at
+         and md5(o.action_text) = md5(new.action_text);
+      if same_action_text is false then
+        raise unique_violation using message = 'action text hash conflicts with a retired event';
+      end if;
+    end if;
+  end if;
+  if tg_op = 'UPDATE' and
+     (new.id, new.bill_id, new.occurred_at, new.action_text, new.fingerprint, new.ingested_at)
+       is distinct from
+     (old.id, old.bill_id, old.occurred_at, old.action_text, old.fingerprint, old.ingested_at) then
+    raise exception 'action identity and first-seen timestamps are frozen until finish';
+  end if;
+  insert into bill_action_cleanup.post_swap_writes (id, inserted, retired_event_id)
+    values (new.id, tg_op = 'INSERT', replay_event_id)
+    on conflict (id) do nothing;
+  return null;
+end
+$$;
+
+revoke all on function bill_action_cleanup.record_post_swap_write() from public;
+
+-- Where the steps stand.
+create or replace function bill_action_cleanup.status() returns jsonb
+language sql stable as $$
+  select jsonb_build_object(
+    'prepared', exists (select from bill_action_cleanup.state),
+    'heap_pages', (select heap_pages from bill_action_cleanup.state),
+    'copied_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.copied),
+    'rows_read', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.copied),
+    'rows_kept', (select coalesce(sum(rows_added), 0) from bill_action_cleanup.copied),
+    'rows_changed', (select coalesce(sum(rows_changed), 0) from bill_action_cleanup.copied),
+    'undated_rows', (select coalesce(sum(undated_rows), 0) from bill_action_cleanup.copied),
+    'undated_on_whole_seconds', (select coalesce(sum(undated_on_whole_seconds), 0) from bill_action_cleanup.copied),
+    'built', (select built_at is not null from bill_action_cleanup.state),
+    'verified_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.verified),
+    'rows_verified', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.verified),
+    'rows_missing', (select coalesce(sum(rows_missing), 0) from bill_action_cleanup.verified),
+    'swapped', (select swapped_at is not null from bill_action_cleanup.state)
+  )
+$$;
+
+create or replace function bill_action_cleanup.prepare() returns jsonb
+language plpgsql as $$
+declare
+  acl record;
+  policy record;
+begin
+  perform set_config('lock_timeout', '5s', true);
+  if exists (select from bill_action_cleanup.state) then
+    raise exception 'prepare already ran';
+  end if;
+  execute 'create trigger bill_actions_frozen before insert or update or delete on bills.bill_actions
+           for each statement execute function bill_action_cleanup.refuse_write()';
+  execute 'create trigger bill_actions_frozen_truncate before truncate on bills.bill_actions
+           for each statement execute function bill_action_cleanup.refuse_write()';
+  alter table bills.bill_actions drop constraint if exists bill_actions_bill_id_fingerprint_key;
+
+  create trigger legacy_snapshot_rows_frozen
+    before insert or update or delete or truncate on bill_action_cleanup.legacy_snapshot_rows
+    for each statement execute function bill_action_cleanup.freeze_snapshot_evidence();
+  if exists (
+    select from bill_action_cleanup.legacy_snapshot_rows e
+      left join bills.bill_actions a on a.id = e.action_id
+      left join bills.bills b on b.id = a.bill_id
+     where b.jurisdiction is distinct from 'us-md' or a.fingerprint !~ '^[0-9a-f]{64}$'
+  ) then
+    raise exception 'snapshot evidence must reference a legacy Maryland action';
+  end if;
+
+  create table bill_action_cleanup.bill_actions (
+    like bills.bill_actions
+      including defaults including constraints including storage including comments
+  );
+  alter table bill_action_cleanup.bill_actions
+    add constraint bill_actions_bill_id_fingerprint_key unique (bill_id, fingerprint);
+
+  for acl in
+    select r.rolname, a.privilege_type
+      from pg_class c
+      cross join lateral aclexplode(c.relacl) a
+      join pg_roles r on r.oid = a.grantee
+     where c.oid = 'bills.bill_actions'::regclass and a.grantee <> c.relowner
+  loop
+    execute format('grant %s on bill_action_cleanup.bill_actions to %I', acl.privilege_type, acl.rolname);
+  end loop;
+
+  for policy in
+    select * from pg_policies where schemaname = 'bills' and tablename = 'bill_actions'
+  loop
+    execute format(
+      'create policy %I on bill_action_cleanup.bill_actions as %s for %s to %s using (%s)',
+      policy.policyname, policy.permissive, policy.cmd,
+      (select string_agg(quote_ident(role_name), ', ') from unnest(policy.roles) as role_name),
+      policy.qual
+    );
+  end loop;
+  if (select relrowsecurity from pg_class where oid = 'bills.bill_actions'::regclass) then
+    alter table bill_action_cleanup.bill_actions enable row level security;
+  end if;
+
+  insert into bill_action_cleanup.state (heap_pages)
+    values (pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint);
+  return bill_action_cleanup.status();
+end
+$$;
+
+-- One batch of the copy. The joins probe the unique index row by row. Hash and
+-- merge joins would read the whole new table for each batch, and Postgres can't
+-- tell how small a batch is from its statistics.
+create or replace function bill_action_cleanup.copy_batch(first_page bigint, next_page bigint)
+returns jsonb
+language plpgsql
+set work_mem = '32MB'
+set enable_hashjoin = off
+set enable_mergejoin = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+as $$
+begin
+  if not exists (select from bill_action_cleanup.state) then
+    raise exception 'run prepare first';
+  end if;
+  if (select built_at from bill_action_cleanup.state) is not null then
+    raise exception 'build already ran, so the copy is finished';
+  end if;
+  if next_page <= first_page
+     or first_page <> (select coalesce(max(c.next_page), 0) from bill_action_cleanup.copied c) then
+    raise exception 'copy_batch(%, %) is out of order', first_page, next_page;
+  end if;
+
+  with raw as materialized (
+    select * from bill_action_cleanup.action_batch(first_page, next_page)
+  ), snapshots as (
+    insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+    select r.bill_id, a.fingerprint
+      from raw r
+      join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = r.id
+      join bills.bill_actions a on a.id = r.id
+    on conflict do nothing
+  ), identified as (
+    select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint
+      from raw r
+  ), actions as materialized (
+    -- One row per action in this batch: the copy with the latest ingest, with the
+    -- earliest dates among the batch's copies.
+    select distinct on (i.bill_id, i.fingerprint)
+           i.id, i.bill_id, i.chamber, i.action_text, i.normalized_status, i.source_url, i.fingerprint,
+           min(i.occurred_at) over same_action as first_occurred,
+           min(i.ingested_at) over same_action as first_ingested
+      from identified i
+    window same_action as (partition by i.bill_id, i.fingerprint)
+     order by i.bill_id, i.fingerprint, i.ingested_at desc, i.place desc
+  ), matched as materialized (
+    select a.*, s.ctid as stored_place, s.occurred_at as stored_occurred, s.ingested_at as stored_ingested,
+           s.chamber as stored_chamber, s.normalized_status as stored_status, s.source_url as stored_url
+      from actions a
+      left join bill_action_cleanup.bill_actions s
+        on s.bill_id = a.bill_id and s.fingerprint = a.fingerprint
+  ), added as (
+    insert into bill_action_cleanup.bill_actions
+      (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
+    select m.id, m.bill_id, m.first_occurred, m.chamber, m.action_text, m.normalized_status,
+           m.source_url, m.fingerprint, m.first_ingested
+      from matched m
+     where m.stored_place is null
+    returning 1
+  ), changed as (
+    update bill_action_cleanup.bill_actions s
+       set chamber = m.chamber,
+           normalized_status = m.normalized_status,
+           source_url = m.source_url,
+           occurred_at = least(m.stored_occurred, m.first_occurred),
+           ingested_at = least(m.stored_ingested, m.first_ingested)
+      from matched m
+     where m.stored_place is not null
+       and (m.chamber is distinct from m.stored_chamber
+            or m.normalized_status is distinct from m.stored_status
+            or m.source_url is distinct from m.stored_url
+            or m.first_occurred < m.stored_occurred
+            or m.first_ingested < m.stored_ingested)
+       and s.ctid = m.stored_place
+    returning 1
+  )
+  insert into bill_action_cleanup.copied
+    (first_page, next_page, rows_read, actions_read, rows_added, rows_changed, undated_rows, undated_on_whole_seconds)
+  select copy_batch.first_page, copy_batch.next_page,
+         (select count(*) from raw),
+         (select count(*) from actions),
+         (select count(*) from added),
+         (select count(*) from changed),
+         (select count(*) from raw r where r.undated),
+         (select count(*) from raw r where r.undated and r.occurred_at = date_trunc('second', r.occurred_at));
+
+  return bill_action_cleanup.status();
+end
+$$;
+
+-- Adds one missing piece to the new table per call. The driver calls it until
+-- it returns null, and a rerun skips pieces already in place.
+create or replace function bill_action_cleanup.build_next() returns text
+language plpgsql as $$
+declare
+  through bigint;
+  pages bigint;
+begin
+  lock table bill_action_cleanup.state in exclusive mode;
+  select heap_pages into pages from bill_action_cleanup.state;
+  select coalesce(max(next_page), 0) into through from bill_action_cleanup.copied;
+  if pages is null or through < pages then
+    raise exception 'the copy reached page % of %', through, pages;
+  end if;
+  if exists (
+    select from bill_action_cleanup.state where built_at is not null
+      and (swapped_at is not null or rolled_back_at is not null
+        or to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is not null)
+  ) then
+    return null;
+  end if;
+
+  if not exists (select from pg_constraint
+                  where conrelid = 'bill_action_cleanup.bill_actions'::regclass
+                    and conname = 'bill_actions_pkey') then
+    alter table bill_action_cleanup.bill_actions add constraint bill_actions_pkey primary key (id);
+    return 'bill_actions_pkey';
+  end if;
+  if to_regclass('bill_action_cleanup.idx_actions_bill_occurred') is null then
+    create index idx_actions_bill_occurred on bill_action_cleanup.bill_actions (bill_id, occurred_at desc);
+    return 'idx_actions_bill_occurred';
+  end if;
+  if to_regclass('bill_action_cleanup.bill_actions_event_key') is null then
+    create unique index bill_actions_event_key on bill_action_cleanup.bill_actions
+      (bill_id, occurred_at, md5(action_text));
+    return 'bill_actions_event_key';
+  end if;
+  if not exists (select from pg_constraint
+                  where conrelid = 'bill_action_cleanup.bill_actions'::regclass
+                    and conname = 'bill_actions_bill_id_fkey') then
+    alter table bill_action_cleanup.bill_actions
+      add constraint bill_actions_bill_id_fkey foreign key (bill_id) references bills.bills (id) on delete cascade;
+    return 'bill_actions_bill_id_fkey';
+  end if;
+  analyze bill_action_cleanup.bill_actions;
+  -- Stage proof privately. The replacement's survivor represents a corrected
+  -- milestone only when every source copy had evidence of that same milestone.
+  create table bill_action_cleanup.cleaned_milestone_aliases (
+    like bill_action_evidence.cleaned_milestone_aliases including all
+  );
+  insert into bill_action_cleanup.cleaned_milestone_aliases
+    (bill_id, legacy_fingerprint, milestone_fingerprint, action_id, cleaned_fingerprint)
+  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, r.fingerprint
+    from bill_action_evidence.milestone_aliases e
+    join bills.bill_actions o on o.id = e.action_id and o.bill_id = e.bill_id
+    join bill_action_cleanup.bill_actions r on r.id = o.id and r.bill_id = o.bill_id
+      and r.occurred_at = o.occurred_at and r.action_text = o.action_text
+    left join bill_action_evidence.cleaned_milestone_aliases p
+      on p.bill_id = e.bill_id and p.legacy_fingerprint = e.legacy_fingerprint
+     and p.action_id = e.action_id and p.milestone_fingerprint = e.milestone_fingerprint
+   where o.fingerprint in (e.legacy_fingerprint, p.cleaned_fingerprint)
+     and r.fingerprint = bill_action_cleanup.action_fingerprint(o.occurred_at, o.action_text, false)
+     and not exists (
+       select from bills.bill_actions a
+        where a.bill_id = o.bill_id and a.occurred_at = o.occurred_at and a.action_text = o.action_text
+          and not exists (
+            select from bill_action_evidence.milestone_aliases c
+              left join bill_action_evidence.cleaned_milestone_aliases q
+                using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+             where c.bill_id = a.bill_id and c.action_id = a.id
+               and c.milestone_fingerprint = e.milestone_fingerprint
+               and a.fingerprint in (c.legacy_fingerprint, q.cleaned_fingerprint)
+          )
+     );
+  update bill_action_cleanup.state set built_at = now();
+  return 'statistics';
+end
+$$;
+
+-- One batch of the check. The target of a proven snapshot can use an earlier
+-- date. A dated source must have a dated target at the exact same instant.
+create or replace function bill_action_cleanup.verify_batch(first_page bigint, next_page bigint)
+returns jsonb
+language plpgsql
+set work_mem = '32MB'
+set enable_hashjoin = off
+set enable_mergejoin = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+as $$
+begin
+  if (select built_at from bill_action_cleanup.state) is null then
+    raise exception 'run build first';
+  end if;
+  if next_page <= first_page
+     or first_page <> (select coalesce(max(v.next_page), 0) from bill_action_cleanup.verified v) then
+    raise exception 'verify_batch(%, %) is out of order', first_page, next_page;
+  end if;
+
+  with raw as materialized (
+    select a.bill_id, a.occurred_at, a.action_text, a.undated
+      from bill_action_cleanup.action_batch(first_page, next_page) a
+  )
+  insert into bill_action_cleanup.verified (first_page, next_page, rows_read, rows_missing)
+  select verify_batch.first_page, verify_batch.next_page, count(*),
+         count(*) filter (where not case
+           when r.undated then exists (
+             select from bill_action_cleanup.bill_actions s
+              where s.bill_id = r.bill_id and s.occurred_at <= r.occurred_at
+                and s.fingerprint = bill_action_cleanup.action_fingerprint(null, r.action_text, true)
+                and s.action_text = r.action_text)
+           else exists (
+             select from bill_action_cleanup.bill_actions s
+              where s.bill_id = r.bill_id and s.occurred_at = r.occurred_at
+                and s.fingerprint = bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, false)
+                and md5(s.action_text) = md5(r.action_text) and s.action_text = r.action_text)
+         end)
+    from raw r;
+
+  return bill_action_cleanup.status();
+end
+$$;
+
+-- Everything that stands between the new table and the swap. Empty means go.
+create or replace function bill_action_cleanup.problems() returns text[]
+language plpgsql stable set search_path = pg_catalog as $$
+declare
+  found text[] := '{}';
+  pages bigint;
+  extra text;
+  old_table constant oid := 'bills.bill_actions'::regclass;
+  new_table constant oid := to_regclass('bill_action_cleanup.bill_actions');
+begin
+  if new_table is null then
+    return array['the new table does not exist'];
+  end if;
+  select heap_pages into pages from bill_action_cleanup.state;
+  if (select built_at from bill_action_cleanup.state) is null then
+    found := found || 'build has not run'::text;
+  elsif to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is null then
+    found := found || 'milestone evidence has not been built; run build again'::text;
+  end if;
+  if (select rolled_back_at from bill_action_cleanup.state) is not null then
+    found := found || 'swap-back already ran; run abort before preparing again'::text;
+  end if;
+  if not exists (select from pg_trigger
+                  where tgrelid = old_table and tgname = 'bill_actions_frozen' and tgenabled <> 'D')
+     or not exists (select from pg_trigger
+                     where tgrelid = old_table and tgname = 'bill_actions_frozen_truncate' and tgenabled <> 'D') then
+    found := found || 'the old table no longer refuses writes, so it may hold rows the copy never read'::text;
+  end if;
+  if pg_relation_size(old_table) / current_setting('block_size')::bigint <> pages then
+    found := found || 'the old table changed size since prepare, so it may hold rows the copy never read'::text;
+  end if;
+  if (select coalesce(max(next_page), 0) from bill_action_cleanup.copied) < pages then
+    found := found || 'the copy has not reached the last page'::text;
+  end if;
+  if (select coalesce(max(next_page), 0) from bill_action_cleanup.verified) < pages then
+    found := found || 'verify has not reached the last page'::text;
+  end if;
+  if (select coalesce(sum(rows_missing), 0) from bill_action_cleanup.verified) > 0 then
+    found := found || format('verify found %s rows with no action in the new table',
+                             (select sum(rows_missing) from bill_action_cleanup.verified));
+  end if;
+  if (select coalesce(sum(rows_read), 0) from bill_action_cleanup.copied)
+     <> (select coalesce(sum(rows_read), 0) from bill_action_cleanup.verified) then
+    found := found || 'the copy and verify read different numbers of rows'::text;
+  end if;
+  if (select coalesce(sum(rows_added), 0) from bill_action_cleanup.copied)
+     <> (select count(*) from bill_action_cleanup.bill_actions) then
+    found := found || 'the new table holds a different number of rows from the ones the copy added'::text;
+  end if;
+  if exists (select from bill_action_cleanup.bill_actions
+              where fingerprint !~ '^(a1|u1):[0-9a-f]{64}$') then
+    found := found || 'the new table holds a fingerprint outside the current schemes'::text;
+  end if;
+
+  -- Moving the table leaves anything that depends on it pointing at the old one.
+  select string_agg(distinct r.ev_class::regclass::text, ', ') into extra
+    from pg_depend d
+    join pg_rewrite r on r.oid = d.objid
+   where d.refobjid = old_table and d.refclassid = 'pg_class'::regclass
+     and d.classid = 'pg_rewrite'::regclass and r.ev_class <> old_table;
+  if extra is not null then
+    found := found || format('views depend on the old table: %s', extra);
+  end if;
+  select string_agg(c.conrelid::regclass::text, ', ') into extra
+    from pg_constraint c where c.confrelid = old_table;
+  if extra is not null then
+    found := found || format('foreign keys reference the old table: %s', extra);
+  end if;
+
+  -- The columns: same names, order, types, nullability and defaults.
+  select string_agg(x, '; ') into extra from (
+    select coalesce(o.c, n.c) as x from (
+      select a.attnum, a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               || case when a.attnotnull then ' not null' else '' end
+               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
+        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+       where a.attrelid = old_table and a.attnum > 0 and not a.attisdropped
+    ) o full join (
+      select a.attnum, a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               || case when a.attnotnull then ' not null' else '' end
+               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
+        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+       where a.attrelid = new_table and a.attnum > 0 and not a.attisdropped
+    ) n using (attnum)
+    where o.c is distinct from n.c
+  ) differing;
+  if extra is not null then
+    found := found || format('columns differ: %s', extra);
+  end if;
+
+  -- The constraints: the new table holds every one of the old table's, plus the
+  -- unique key prepare dropped from the old table, and nothing else.
+  select string_agg(conname, ', ') into extra from (
+    (select c.conname, pg_get_constraintdef(c.oid) from pg_constraint c where c.conrelid = old_table)
+    except
+    (select c.conname, pg_get_constraintdef(c.oid) from pg_constraint c where c.conrelid = new_table)
+  ) missing;
+  if extra is not null then
+    found := found || format('constraints missing from the new table: %s', extra);
+  end if;
+  select string_agg(conname, ', ') into extra from (
+    (select c.conname from pg_constraint c where c.conrelid = new_table)
+    except
+    (select c.conname from pg_constraint c where c.conrelid = old_table)
+    except
+    (select 'bill_actions_bill_id_fingerprint_key'::name)
+  ) surplus;
+  if extra is not null then
+    found := found || format('constraints only on the new table: %s', extra);
+  end if;
+
+  -- The indexes, the same way, plus the event key.
+  select string_agg(def, ', ') into extra from (
+    (select replace(pg_get_indexdef(i.indexrelid), ' ON bills.bill_actions ', ' ON t ') as def
+       from pg_index i where i.indrelid = old_table)
+    except
+    (select replace(pg_get_indexdef(i.indexrelid), ' ON bill_action_cleanup.bill_actions ', ' ON t ')
+       from pg_index i where i.indrelid = new_table)
+  ) missing;
+  if extra is not null then
+    found := found || format('indexes missing from the new table: %s', extra);
+  end if;
+  select string_agg(relname, ', ') into extra from (
+    (select c.relname from pg_index i join pg_class c on c.oid = i.indexrelid where i.indrelid = new_table)
+    except
+    (select c.relname from pg_index i join pg_class c on c.oid = i.indexrelid where i.indrelid = old_table)
+    except
+    (select unnest(array['bill_actions_bill_id_fingerprint_key', 'bill_actions_event_key']::name[]))
+  ) surplus;
+  if extra is not null then
+    found := found || format('indexes only on the new table: %s', extra);
+  end if;
+
+  -- The fingerprint key was dropped, and the old table may lack the event key.
+  -- Both replacement keys must enforce immediate uniqueness.
+  select string_agg(required.index_name, ', ') into extra
+    from (values
+      ('bill_actions_bill_id_fingerprint_key', 'bill_id, fingerprint', 'UNIQUE (bill_id, fingerprint)'),
+      ('bill_actions_event_key', 'bill_id, occurred_at, md5(action_text)', null)
+    ) as required(index_name, index_columns, constraint_def)
+   where not exists (
+    select from pg_index i join pg_class c on c.oid = i.indexrelid
+     where i.indrelid = new_table and c.relname = required.index_name
+       and i.indisunique and i.indisvalid and i.indisready and i.indislive and i.indimmediate
+       and pg_get_indexdef(i.indexrelid) = format(
+         'CREATE UNIQUE INDEX %I ON bill_action_cleanup.bill_actions USING btree (%s)',
+         required.index_name, required.index_columns)
+       and (required.constraint_def is null or exists (
+         select from pg_constraint c
+          where c.conindid = i.indexrelid and c.conrelid = new_table
+            and c.conname = required.index_name and c.contype = 'u'
+            and c.convalidated and not c.condeferrable
+            and pg_get_constraintdef(c.oid) = required.constraint_def))
+  );
+  if extra is not null then
+    found := found || format('missing or invalid keys on the new table: %s', extra);
+  end if;
+
+  -- Who can read it, and through what.
+  if (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = old_table)
+     is distinct from
+     (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = new_table) then
+    found := found || 'row-level security or storage options differ'::text;
+  end if;
+  if (select array_agg(item::text order by item::text) from pg_class c, unnest(c.relacl) item where c.oid = old_table)
+     is distinct from
+     (select array_agg(item::text order by item::text) from pg_class c, unnest(c.relacl) item where c.oid = new_table) then
+    found := found || 'grants differ'::text;
+  end if;
+  if (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
+        from pg_policies where schemaname = 'bills' and tablename = 'bill_actions')
+     is distinct from
+     (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
+        from pg_policies where schemaname = 'bill_action_cleanup' and tablename = 'bill_actions') then
+    found := found || 'policies differ'::text;
+  end if;
+  return found;
+end
+$$;
+
+create or replace function bill_action_cleanup.swap() returns jsonb
+language plpgsql as $$
+declare
+  found text[];
+begin
+  perform set_config('lock_timeout', '2s', true);
+  lock table bill_action_cleanup.state in exclusive mode;
+  if (select swapped_at from bill_action_cleanup.state) is not null then
+    raise exception 'swap already ran';
+  end if;
+  if to_regclass('bill_action_cleanup.bill_actions') is null then
+    raise exception 'not swapping: the new table does not exist';
+  end if;
+  -- Block writes and index or constraint changes during the gate. Plain reads
+  -- can continue until the schema moves take their access-exclusive locks.
+  lock table bills.bill_actions, bill_action_cleanup.bill_actions in share row exclusive mode;
+  found := bill_action_cleanup.problems();
+  if cardinality(found) > 0 then
+    raise exception 'not swapping: %', array_to_string(found, '; ');
+  end if;
+  alter table bills.bill_actions set schema bill_action_cleanup_old;
+  alter table bill_action_cleanup.bill_actions set schema bills;
+  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup_old;
+  alter table bill_action_cleanup.cleaned_milestone_aliases set schema bill_action_evidence;
+  create trigger bill_actions_record_post_swap_write after insert or update on bills.bill_actions
+    for each row execute function bill_action_cleanup.record_post_swap_write();
+  create trigger bill_actions_freeze_destructive before delete or truncate on bills.bill_actions
+    for each statement execute function bill_action_cleanup.refuse_write();
+  update bill_action_cleanup.state set swapped_at = now();
+  notify pgrst, 'reload schema';
+  return bill_action_cleanup.status();
+end
+$$;
+
+create or replace function bill_action_cleanup.swap_back() returns jsonb
+language plpgsql as $$
+begin
+  perform set_config('lock_timeout', '2s', true);
+  lock table bill_action_cleanup.state in exclusive mode;
+  if (select swapped_at from bill_action_cleanup.state) is null then
+    raise exception 'swap has not run';
+  end if;
+  if to_regclass('bill_action_cleanup_old.bill_actions') is null then
+    raise exception 'finish already dropped the old table';
+  end if;
+  lock table bills.bill_actions, bill_action_cleanup_old.bill_actions in share row exclusive mode;
+  if (select count(*) from pg_trigger
+       where tgrelid = 'bills.bill_actions'::regclass
+         and tgname in ('bill_actions_record_post_swap_write', 'bill_actions_freeze_destructive')
+         and tgenabled in ('O', 'A')) <> 2 then
+    raise exception 'cannot swap back without the post-swap write journal and its guards';
+  end if;
+  -- The locks exclude refreshes while we restore the journal. Existing rows keep
+  -- their legacy fingerprints and timestamps when their metadata is reconciled.
+  -- Check journals written before the reservation trigger was installed.
+  if exists (
+    select from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
+     where w.inserted and exists (
+       select from bill_action_cleanup_old.bill_actions o
+        where o.bill_id = a.bill_id and o.fingerprint = a.fingerprint)
+  ) then
+    raise exception 'post-swap writes conflict with the original fingerprint key';
+  end if;
+  if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
+    -- A retained snapshot can carry the ID of a later copy while its time
+    -- comes from the first copy. Replay both writes at their exact events.
+    update bill_action_cleanup.post_swap_writes w
+       set retired_event_id = o.id
+      from bills.bill_actions a
+      join bill_action_cleanup_old.bill_actions o
+        on o.bill_id = a.bill_id and o.occurred_at = a.occurred_at
+       and md5(o.action_text) = md5(a.action_text) and o.action_text = a.action_text
+     where not w.inserted and w.id = a.id;
+  end if;
+  alter table bill_action_cleanup_old.bill_actions disable trigger bill_actions_frozen;
+  insert into bill_action_cleanup_old.bill_actions
+    (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
+  select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text, a.normalized_status,
+         a.source_url, a.fingerprint, a.ingested_at
+    from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
+   where w.inserted and w.retired_event_id is null;
+  update bill_action_cleanup_old.bill_actions o
+     set chamber = a.chamber, normalized_status = a.normalized_status, source_url = a.source_url
+    from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
+   where (not w.inserted or w.retired_event_id is not null)
+     and o.id = coalesce(w.retired_event_id, w.id);
+  alter table bill_action_cleanup_old.bill_actions enable trigger bill_actions_frozen;
+  drop trigger bill_actions_record_post_swap_write on bills.bill_actions;
+  drop trigger bill_actions_freeze_destructive on bills.bill_actions;
+  create trigger bill_actions_frozen_after_swap_back
+    before insert or update or delete or truncate on bills.bill_actions
+    for each statement execute function bill_action_cleanup.refuse_write();
+  alter table bills.bill_actions set schema bill_action_cleanup;
+  alter table bill_action_cleanup_old.bill_actions set schema bills;
+  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup;
+  alter table if exists bill_action_cleanup_old.cleaned_milestone_aliases set schema bill_action_evidence;
+  -- A previous runbook could have swapped without retiring any proof.
+  create table if not exists bill_action_evidence.cleaned_milestone_aliases (
+    like bill_action_cleanup.cleaned_milestone_aliases including all
+  );
+  update bill_action_cleanup.state set swapped_at = null, rolled_back_at = now();
+  notify pgrst, 'reload schema';
+  return bill_action_cleanup.status();
+end
+$$;
+
+-- Drops the replacement and lifts the write block. After swap_back, first
+-- rebuild the original fingerprint key while both tables are still protected.
+create or replace function bill_action_cleanup.abort() returns jsonb
+language plpgsql as $$
+declare
+  fingerprint_key_valid boolean;
+begin
+  perform set_config('lock_timeout', '5s', true);
+  lock table bill_action_cleanup.state in exclusive mode;
+  if (select swapped_at from bill_action_cleanup.state) is not null then
+    raise exception 'swap already ran: use swap-back';
+  end if;
+  lock table bills.bill_actions in share row exclusive mode;
+  select exists (
+    select from pg_constraint c join pg_index i on i.indexrelid = c.conindid
+     where c.conrelid = 'bills.bill_actions'::regclass
+       and c.conname = 'bill_actions_bill_id_fingerprint_key' and c.contype = 'u'
+       and c.convalidated and not c.condeferrable
+       and i.indisunique and i.indisvalid and i.indisready and i.indislive and i.indimmediate
+       and pg_get_constraintdef(c.oid) = 'UNIQUE (bill_id, fingerprint)'
+  ) into fingerprint_key_valid;
+  if not fingerprint_key_valid
+     and exists (select from bill_action_cleanup.state where rolled_back_at is not null) then
+    raise exception 'rebuild the original fingerprint key before abort';
+  end if;
+  drop table if exists bill_action_cleanup.bill_actions;
+  drop table if exists bill_action_cleanup.cleaned_milestone_aliases;
+  drop trigger if exists bill_actions_frozen on bills.bill_actions;
+  drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
+  drop trigger if exists legacy_snapshot_rows_frozen on bill_action_cleanup.legacy_snapshot_rows;
+  delete from bill_action_cleanup.legacy_snapshot_rows;
+  delete from bill_action_cleanup.copied;
+  delete from bill_action_cleanup.verified;
+  delete from bill_action_cleanup.post_swap_writes;
+  delete from bill_action_cleanup.state;
+  return bill_action_cleanup.status()
+    || jsonb_build_object('fingerprint_key_needs_rebuild', not fingerprint_key_valid);
+end
+$$;
+
+-- The one step this file can't undo.
+create or replace function bill_action_cleanup.finish() returns jsonb
+language plpgsql as $$
+declare
+  kept bigint;
+begin
+  perform set_config('lock_timeout', '5s', true);
+  lock table bill_action_cleanup.state in exclusive mode;
+  if (select swapped_at from bill_action_cleanup.state) is null then
+    raise exception 'swap has not run';
+  end if;
+  lock table bills.bill_actions in share row exclusive mode;
+  kept := (select count(*) from bills.bill_actions);
+  drop table if exists bill_action_cleanup_old.bill_actions;
+  drop table if exists bill_action_cleanup_old.cleaned_milestone_aliases;
+  drop schema if exists bill_action_cleanup_old;
+  drop trigger if exists bill_actions_record_post_swap_write on bills.bill_actions;
+  drop trigger if exists bill_actions_freeze_destructive on bills.bill_actions;
+  return jsonb_build_object('rows_now', kept);
+end
+$$;
+
+notify pgrst, 'reload schema';
+commit;

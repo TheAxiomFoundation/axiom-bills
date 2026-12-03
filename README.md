@@ -165,6 +165,51 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
+Cleanup collapses dated copies with the same bill, instant and text, and
+confirmed undated snapshots with the same bill and text. The runbook accepts
+source-confirmed snapshot row IDs from Supabase and exact legacy fingerprints
+from SQLite, including rows held only in SQLite. Snapshot evidence applies to
+the registered fingerprint's SQLite lineage. Earlier and later observations
+with matching text still require evidence from the original source.
+
+Maryland date-only milestones use midnight on the source's Eastern calendar
+date, and zone-less hearings use the Eastern clock. Treating a remote action at
+the old parser's instant as a corrected milestone requires source evidence for
+its fingerprint and row ID. An archived SQLite action can use evidence
+registered for its bill and exact legacy fingerprint. SQLite migration `063`
+creates a companion table for non-null alternate action times. Sync also reads
+the historical nullable `bill_actions.legacy_occurred_at` column when present.
+
+Cleanup publishes alias evidence with the replacement at swap when every copy
+at the same instant and text is confirmed. If an independent dated action
+arrives at an alias's legacy instant, sync stores the confirmed milestone at
+its corrected instant before applying the independent action's metadata to
+the existing row. That row keeps its identity and first-seen time. Ambiguous
+matches retain both events. An unchanged repeat sync writes no actions.
+`packages/scrapers/tests/test_bill_action_identity.py` exercises sync properties
+and legacy SQLite replay. `test_bill_action_postgrest.py` and
+`test_bill_action_cleanup.py` include whole syncs through PostgREST. Those
+cases also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
+it they skip, except when `CI` is set, where they fail. CI downloads PostgREST
+v14.18.
+
+Earlier refreshes hashed a new local bill ID on each run, so each run could
+store another copy of an action already in Supabase. The manual runbook in
+`supabase/manual/bill_action_cleanup.py` builds a replacement table in batches,
+verifies it and swaps it in. The swap's final checks include counting rows in
+the replacement while writes are blocked. If the retired table has the event
+key, swap-back applies the metadata of an overlapping insert to the retired
+row and preserves its identity and first-seen time. For a retired table without
+the event key, swap-back replays the insert as a separate row.
+
+The event-key migration uses an estimated row count to guard index creation.
+Index creation fails on duplicate bill, instant and action text hash
+combinations. Snapshot copies with different dates can coexist. On a concurrent
+event-key conflict, sync replans the failed batch while the next read reveals
+a new winning event from that batch. Replanning can update the winner's
+metadata and preserves its identity and first-seen fields. Either refresh
+workflow requires manual dispatch, and cleanup is a separate manual operation.
+
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
 
@@ -241,7 +286,7 @@ is a no-op — LLM proposals survive. When an engrossed/enrolled text
 changes the ops, the variant recomputes, the stale proposal is cleared
 with a note, and the next `propose-llm-variants` re-drafts it.
 
-The hourly federal refresh workflow runs the whole chain (it checks out
+The federal refresh workflow runs the whole chain (it checks out
 rulespec-us and indexes it each run). Downstream consumers read the
 `bills.current_rule_patches` view in Supabase (latest patched YAML per
 bill/file with bill status attached) or use `export-variants` locally.
@@ -259,8 +304,8 @@ row per bill × citation × reason) from three staleness signals:
   the baseline encoding itself is stale.
 
 Rows are enqueue-once: a later scan never resurrects an existing row,
-so a dismissed row stays dismissed. CI runs the enqueue-only scan
-hourly; the pending count surfaces on the bill page ("N citations
+so a dismissed row stays dismissed. The federal refresh runs the enqueue-only
+scan. The pending count surfaces on the bill page ("N citations
 queued for re-encode").
 
 Running the queue is local and human-gated:
@@ -317,7 +362,7 @@ mapping per state — that's what determines when Pipeline B fires the
 ## Status
 
 Prototype, but broad: the registry wires federal plus all 51
-state-level jurisdictions (50 states + DC), and the hourly federal
+state-level jurisdictions (50 states + DC), and the manual federal
 refresh runs the full encoding loop in CI. Schema and scraper base
 class are stable enough that tuning a jurisdiction is a per-directory
 change under `jurisdictions/<code>/`.

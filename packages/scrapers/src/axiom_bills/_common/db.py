@@ -18,9 +18,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from typing import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .models import Bill, BillAction, NormalizedStatus, ScrapeResult, Session, STATUS_ORDER
+
+# Fingerprint prefixes. Rows from before these schemes hold a bare hash of a
+# random local bill id, the time and the text, which no later run reproduces.
+ACTION_SCHEME = "a1:"
+UNDATED_ACTION_SCHEME = "u1:"
 
 
 def _default_db_path() -> str:
@@ -54,12 +59,40 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
-def _fingerprint(bill_id: str, action: BillAction) -> str:
-    h = hashlib.sha256()
-    h.update(bill_id.encode())
-    h.update(action.occurred_at.isoformat().encode())
-    h.update(action.action_text.encode())
-    return h.hexdigest()
+def action_instant(occurred_at: datetime) -> datetime:
+    """An action's moment in UTC.
+
+    The action identity convention treats a time with no zone as UTC.
+    """
+    if occurred_at.tzinfo is None:
+        return occurred_at.replace(tzinfo=timezone.utc)
+    return occurred_at.astimezone(timezone.utc)
+
+
+def action_fingerprint(occurred_at: datetime, action_text: str, *,
+                       undated: bool = False) -> str:
+    """What identifies an action on its bill, in every scrape of that bill.
+
+    The unique key is (bill_id, fingerprint), so the hash leaves the bill out.
+    It has to: every CI run starts from an empty SQLite that gives each bill a
+    new random id, and a hash of that id never matches a later run's.
+
+    An action counts as the same when it has the same moment and text. Chamber,
+    status and source URL stay out, because a scraper fix can change those on an
+    action that already happened. An undated action goes by its text alone (see
+    BillAction.undated).
+
+    supabase/manual/bill_action_cleanup.sql computes the same hash in SQL, and
+    tests/test_bill_action_cleanup.py holds the two together.
+    """
+    if undated:
+        return UNDATED_ACTION_SCHEME + hashlib.sha256(action_text.encode()).hexdigest()
+    moment = action_instant(occurred_at).replace(tzinfo=None).isoformat(timespec="microseconds")
+    return ACTION_SCHEME + hashlib.sha256(f"{moment}\n{action_text}".encode()).hexdigest()
+
+
+def is_undated_fingerprint(fingerprint: str) -> bool:
+    return fingerprint.startswith(UNDATED_ACTION_SCHEME)
 
 
 def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bill],
@@ -274,9 +307,25 @@ def _insert_actions(
 ) -> int:
     if not actions:
         return 0
+    legacy_write = None
+    if any(action.legacy_occurred_at is not None for action in actions):
+        if conn.execute("PRAGMA table_info(bill_action_legacy_times)").fetchone():
+            legacy_write = """
+                INSERT INTO bill_action_legacy_times (bill_id, fingerprint, legacy_occurred_at)
+                VALUES (:bill_id, :fingerprint, :legacy_occurred_at)
+                ON CONFLICT (bill_id, fingerprint) DO NOTHING
+            """
+        elif any(column[1] == "legacy_occurred_at"
+                 for column in conn.execute("PRAGMA table_info(bill_actions)")):
+            # An earlier version of migration 063 stored the candidate on the action.
+            legacy_write = """
+                UPDATE bill_actions SET legacy_occurred_at = :legacy_occurred_at
+                WHERE bill_id = :bill_id AND fingerprint = :fingerprint AND legacy_occurred_at IS NULL
+            """
     inserted = 0
     for action in actions:
-        fp = _fingerprint(bill_id, action)
+        fp = action_fingerprint(action.occurred_at, action.action_text,
+                                undated=action.undated)
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO bill_actions
@@ -297,6 +346,12 @@ def _insert_actions(
         )
         if cur.rowcount > 0:
             inserted += 1
+        if legacy_write and action.legacy_occurred_at is not None:
+            conn.execute(legacy_write, {
+                "bill_id": bill_id,
+                "fingerprint": fp,
+                "legacy_occurred_at": action.legacy_occurred_at.isoformat(),
+            })
     return inserted
 
 
