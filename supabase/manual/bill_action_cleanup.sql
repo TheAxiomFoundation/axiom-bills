@@ -20,14 +20,13 @@
 --              commits with its place in the ledger, so a stop loses nothing and
 --              a rerun picks up where it stopped.
 --   build      Adds the remaining indexes and the foreign key to the new table,
---              one statement each.
+--              one statement each, then derives the replacement's alias evidence.
 --   verify     Reads the old table again and confirms every row has its action
 --              in the new table, checking its date, text and identity scheme.
 --   swap       Checks that the new table matches the old one's columns,
 --              constraints, indexes, policies and grants, then moves the old
 --              table out of the bills schema and the new one in, in one
---              transaction. Reads see the old table until the commit and the new
---              one after it.
+--              transaction with the replacement's alias evidence.
 --   finish     Drops the old table and staging schemas. Only this step can't be
 --              undone from here. Run it once the bill pages look right, about a
 --              week later.
@@ -192,7 +191,19 @@ create table if not exists bill_action_evidence.milestone_aliases (
   legacy_fingerprint text not null check (legacy_fingerprint ~ '^[0-9a-f]{64}$'),
   milestone_fingerprint text not null check (milestone_fingerprint ~ '^a1:[0-9a-f]{64}$'),
   action_id uuid,
-  cleaned_fingerprint text,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+-- Derived evidence belongs to the action table whose copies it describes.
+-- Swap this proof table alongside bill_actions, including on rollback.
+-- A previous install's milestone_aliases.cleaned_fingerprint could outlive
+-- an aborted build. Derive proof from the frozen source rows instead.
+create table if not exists bill_action_evidence.cleaned_milestone_aliases (
+  bill_id uuid not null,
+  legacy_fingerprint text not null,
+  milestone_fingerprint text not null,
+  action_id uuid not null,
+  cleaned_fingerprint text not null,
   primary key (bill_id, legacy_fingerprint)
 );
 
@@ -200,8 +211,10 @@ create or replace function bills.bill_action_milestone_evidence(bill_ids uuid[])
 returns table (bill_id uuid, legacy_fingerprint text, milestone_fingerprint text, action_id uuid,
                cleaned_fingerprint text)
 language sql stable security definer set search_path = pg_catalog as $$
-  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, e.cleaned_fingerprint
+  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, c.cleaned_fingerprint
     from bill_action_evidence.milestone_aliases e
+    left join bill_action_evidence.cleaned_milestone_aliases c
+      using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
    where e.bill_id = any(bill_ids)
 $$;
 revoke all on function bills.bill_action_milestone_evidence(uuid[]) from public, anon, authenticated;
@@ -486,12 +499,17 @@ declare
   through bigint;
   pages bigint;
 begin
+  lock table bill_action_cleanup.state in exclusive mode;
   select heap_pages into pages from bill_action_cleanup.state;
   select coalesce(max(next_page), 0) into through from bill_action_cleanup.copied;
   if pages is null or through < pages then
     raise exception 'the copy reached page % of %', through, pages;
   end if;
-  if (select built_at from bill_action_cleanup.state) is not null then
+  if exists (
+    select from bill_action_cleanup.state where built_at is not null
+      and (swapped_at is not null or rolled_back_at is not null
+        or to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is not null)
+  ) then
     return null;
   end if;
 
@@ -518,20 +536,33 @@ begin
     return 'bill_actions_bill_id_fkey';
   end if;
   analyze bill_action_cleanup.bill_actions;
-  -- The replacement combines exact copies. Its survivor can represent the
-  -- corrected milestone only when every source copy had the same evidence.
-  update bill_action_evidence.milestone_aliases e set cleaned_fingerprint = r.fingerprint
-    from bills.bill_actions o
-    join bill_action_cleanup.bill_actions r on r.id = o.id
-   where o.id = e.action_id and o.bill_id = e.bill_id and o.fingerprint = e.legacy_fingerprint
-     and r.fingerprint like 'a1:%'
+  -- Stage proof privately. The replacement's survivor represents a corrected
+  -- milestone only when every source copy had evidence of that same milestone.
+  create table bill_action_cleanup.cleaned_milestone_aliases (
+    like bill_action_evidence.cleaned_milestone_aliases including all
+  );
+  insert into bill_action_cleanup.cleaned_milestone_aliases
+    (bill_id, legacy_fingerprint, milestone_fingerprint, action_id, cleaned_fingerprint)
+  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, r.fingerprint
+    from bill_action_evidence.milestone_aliases e
+    join bills.bill_actions o on o.id = e.action_id and o.bill_id = e.bill_id
+    join bill_action_cleanup.bill_actions r on r.id = o.id and r.bill_id = o.bill_id
+      and r.occurred_at = o.occurred_at and r.action_text = o.action_text
+    left join bill_action_evidence.cleaned_milestone_aliases p
+      on p.bill_id = e.bill_id and p.legacy_fingerprint = e.legacy_fingerprint
+     and p.action_id = e.action_id and p.milestone_fingerprint = e.milestone_fingerprint
+   where o.fingerprint in (e.legacy_fingerprint, p.cleaned_fingerprint)
+     and r.fingerprint = bill_action_cleanup.action_fingerprint(o.occurred_at, o.action_text, false)
      and not exists (
        select from bills.bill_actions a
         where a.bill_id = o.bill_id and a.occurred_at = o.occurred_at and a.action_text = o.action_text
           and not exists (
             select from bill_action_evidence.milestone_aliases c
-             where c.bill_id = a.bill_id and c.legacy_fingerprint = a.fingerprint and c.action_id = a.id
+              left join bill_action_evidence.cleaned_milestone_aliases q
+                using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+             where c.bill_id = a.bill_id and c.action_id = a.id
                and c.milestone_fingerprint = e.milestone_fingerprint
+               and a.fingerprint in (c.legacy_fingerprint, q.cleaned_fingerprint)
           )
      );
   update bill_action_cleanup.state set built_at = now();
@@ -599,6 +630,8 @@ begin
   select heap_pages into pages from bill_action_cleanup.state;
   if (select built_at from bill_action_cleanup.state) is null then
     found := found || 'build has not run'::text;
+  elsif to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is null then
+    found := found || 'milestone evidence has not been built; run build again'::text;
   end if;
   if (select rolled_back_at from bill_action_cleanup.state) is not null then
     found := found || 'swap-back already ran; run abort before preparing again'::text;
@@ -783,6 +816,8 @@ begin
   end if;
   alter table bills.bill_actions set schema bill_action_cleanup_old;
   alter table bill_action_cleanup.bill_actions set schema bills;
+  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup_old;
+  alter table bill_action_cleanup.cleaned_milestone_aliases set schema bill_action_evidence;
   create trigger bill_actions_record_post_swap_write after insert or update on bills.bill_actions
     for each row execute function bill_action_cleanup.record_post_swap_write();
   create trigger bill_actions_freeze_destructive before delete or truncate on bills.bill_actions
@@ -853,6 +888,12 @@ begin
     for each statement execute function bill_action_cleanup.refuse_write();
   alter table bills.bill_actions set schema bill_action_cleanup;
   alter table bill_action_cleanup_old.bill_actions set schema bills;
+  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup;
+  alter table if exists bill_action_cleanup_old.cleaned_milestone_aliases set schema bill_action_evidence;
+  -- A previous runbook could have swapped without retiring any proof.
+  create table if not exists bill_action_evidence.cleaned_milestone_aliases (
+    like bill_action_cleanup.cleaned_milestone_aliases including all
+  );
   update bill_action_cleanup.state set swapped_at = null, rolled_back_at = now();
   notify pgrst, 'reload schema';
   return bill_action_cleanup.status();
@@ -885,6 +926,7 @@ begin
     raise exception 'rebuild the original fingerprint key before abort';
   end if;
   drop table if exists bill_action_cleanup.bill_actions;
+  drop table if exists bill_action_cleanup.cleaned_milestone_aliases;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
   drop trigger if exists legacy_snapshot_rows_frozen on bill_action_cleanup.legacy_snapshot_rows;
@@ -912,6 +954,7 @@ begin
   lock table bills.bill_actions in share row exclusive mode;
   kept := (select count(*) from bills.bill_actions);
   drop table if exists bill_action_cleanup_old.bill_actions;
+  drop table if exists bill_action_cleanup_old.cleaned_milestone_aliases;
   drop schema if exists bill_action_cleanup_old;
   drop trigger if exists bill_actions_record_post_swap_write on bills.bill_actions;
   drop trigger if exists bill_actions_freeze_destructive on bills.bill_actions;

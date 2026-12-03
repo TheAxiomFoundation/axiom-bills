@@ -163,16 +163,23 @@ the registered fingerprint's SQLite lineage. Earlier and later observations
 with matching text still require evidence from the original source.
 
 Maryland date-only milestones use midnight on the source's Eastern calendar
-date, and zone-less hearings use the Eastern clock. To match a different
-instant assigned by the old parser, sync needs evidence linking the legacy
-fingerprint and remote row ID to the same milestone. Cleanup carries the
-evidence forward when it can confirm every copy at that instant with the same
-text. Sync keeps the matched row's identity and first-seen time. Ambiguous
+date, and zone-less hearings use the Eastern clock. Treating a remote action at
+the old parser's instant as a corrected milestone requires source evidence for
+its fingerprint and row ID. An archived SQLite action can use evidence
+registered for its bill and exact legacy fingerprint. SQLite migration `063`
+creates a companion table for non-null alternate action times. Sync also reads
+the historical nullable `bill_actions.legacy_occurred_at` column when present.
+
+Cleanup publishes alias evidence with the replacement at swap when every copy
+at the same instant and text is confirmed. If an independent dated action
+arrives at an alias's legacy instant, sync stores the confirmed milestone at
+its corrected instant before applying the independent action's metadata to
+the existing row. That row keeps its identity and first-seen time. Ambiguous
 matches retain both events. An unchanged repeat sync writes no actions.
-`packages/scrapers/tests/test_bill_action_identity.py` states
-these rules as properties. `test_bill_action_postgrest.py` and tests in
-`test_bill_action_cleanup.py` check them on whole syncs through real PostgREST,
-and also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
+`packages/scrapers/tests/test_bill_action_identity.py` exercises sync properties
+and legacy SQLite replay. `test_bill_action_postgrest.py` and
+`test_bill_action_cleanup.py` include whole syncs through PostgREST. Those
+cases also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
 it they skip, except when `CI` is set, where they fail. CI downloads PostgREST
 v14.18.
 
@@ -180,13 +187,14 @@ Earlier refreshes hashed a new local bill ID on each run, so each run could
 store another copy of an action already in Supabase. The manual runbook in
 `supabase/manual/bill_action_cleanup.py` builds a replacement table in batches,
 verifies it and swaps it in. The swap's final checks include counting rows in
-the replacement while writes are blocked. During the rollback window, an
-insert can share an exact event with a retired row. Swap-back reconciles the
-metadata onto the retired row while preserving its identity and first-seen time.
+the replacement while writes are blocked. If the retired table has the event
+key, swap-back applies the metadata of an overlapping insert to the retired
+row and preserves its identity and first-seen time. For a retired table without
+the event key, swap-back replays the insert as a separate row.
 
-The event-key migration rejects duplicate bill, instant and action text hash
-combinations. Rows with different snapshot dates can coexist. The migration
-uses an estimated row count to guard index creation. On a concurrent
+The event-key migration uses an estimated row count to guard index creation.
+Index creation fails on duplicate bill, instant and action text hash
+combinations. Snapshot copies with different dates can coexist. On a concurrent
 event-key conflict, sync replans the failed batch while the next read reveals
 a new winning event from that batch. Replanning can update the winner's
 metadata and preserves its identity and first-seen fields. Either refresh

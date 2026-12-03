@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common import db as bills_db
@@ -610,6 +610,10 @@ class FakeRest:
 
 @pytest.fixture
 def rest(monkeypatch) -> FakeRest:
+    return _mock_rest(monkeypatch)
+
+
+def _mock_rest(monkeypatch) -> FakeRest:
     fake = FakeRest()
     monkeypatch.setattr(
         supabase_sync,
@@ -633,9 +637,7 @@ def _bill(actions: list[BillAction], number: str = "HB1") -> Bill:
     )
 
 
-def _ci_run(tmp_path: Path, bills_scraped: list[Bill], name: str,
-            jurisdiction: str = "us-zz") -> dict[str, int]:
-    """One refresh as CI runs it: an empty SQLite, one scrape, one sync."""
+def _scrape_db(tmp_path: Path, bills_scraped: list[Bill], name: str, jurisdiction: str) -> Path:
     path = tmp_path / f"{name}.sqlite"
     conn = sqlite3.connect(path)
     for migration in (
@@ -653,7 +655,13 @@ def _ci_run(tmp_path: Path, bills_scraped: list[Bill], name: str,
         ScrapeResult(jurisdiction=jurisdiction, session=Session(name="2026"), bills=bills_scraped),
         db_path=str(path),
     )
-    return supabase_sync.sync(str(path))
+    return path
+
+
+def _ci_run(tmp_path: Path, bills_scraped: list[Bill], name: str,
+            jurisdiction: str = "us-zz") -> dict[str, int]:
+    """One refresh as CI runs it: an empty SQLite, one scrape, one sync."""
+    return supabase_sync.sync(str(_scrape_db(tmp_path, bills_scraped, name, jurisdiction)))
 
 
 ACTIONS = [
@@ -940,6 +948,130 @@ def test_fresh_maryland_refreshes_keep_distinct_reports_at_alias_instants(tmp_pa
     assert {row["occurred_at"] for row in _snapshot(rest)} == {
         "2026-03-03T00:00:00+00:00", "2026-03-03T05:00:00+00:00",
     }
+
+
+@settings(max_examples=20, deadline=None)
+@given(day=st.dates(min_value=date(2020, 1, 1), max_value=date(2030, 12, 31)),
+       cleaned=st.booleans(), update_metadata=st.booleans())
+@example(day=date(2026, 3, 3), cleaned=False, update_metadata=False)
+@example(day=date(2026, 3, 3), cleaned=True, update_metadata=True)
+def test_a_confirmed_maryland_alias_keeps_an_explicit_event_from_a_later_refresh(
+    tmp_path_factory, day, cleaned, update_metadata,
+) -> None:
+    path = tmp_path_factory.mktemp("separate-refreshes")
+    date_only = parse_maryland({
+        "BillNumber": "HB1", "ReportDateHouseOfOrigin": day.isoformat(),
+        "ReportActionHouseOfOrigin": "Favorable",
+    }, "2026", 2026)
+    explicit = parse_maryland({
+        "BillNumber": "HB1", "ReportDateOppositeHouse": f"{day.isoformat()}T00:00:00Z",
+        "ReportActionOppositeHouse": "Favorable",
+    }, "2026", 2026)
+    assert date_only is not None and explicit is not None
+    [milestone] = date_only.actions
+    [independent] = explicit.actions
+    assert independent.occurred_at == milestone.legacy_occurred_at
+    assert independent.occurred_at != milestone.occurred_at
+    if update_metadata:
+        independent = independent.model_copy(update={"source_url": "https://example.test/explicit"})
+        explicit = explicit.model_copy(update={"actions": [independent]})
+    legacy_time = independent.occurred_at.astimezone(UTC).isoformat()
+    old_identity = "2" * 32 + independent.occurred_at.isoformat() + milestone.action_text
+    old_hash = hashlib.sha256(old_identity.encode()).hexdigest()
+    cleaned_hash = action_fingerprint(independent.occurred_at, milestone.action_text) if cleaned else None
+    target_hash = action_fingerprint(milestone.occurred_at, milestone.action_text)
+    legacy = _stored(
+        legacy_time, milestone.action_text, fingerprint=cleaned_hash or old_hash,
+        id=str(uuid.uuid4()), chamber=milestone.chamber,
+        normalized_status=milestone.normalized_status, source_url=milestone.source_url,
+    )
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        fake = _mock_rest(monkeypatch)
+        _ci_run(path, [date_only.model_copy(update={"actions": []})], "seed", "us-md")
+        legacy["bill_id"] = fake.tables["bills"][0]["id"]
+        fake.tables["bill_actions"] = [legacy.copy()]
+        fake.tables["bill_action_milestone_evidence"] = [{
+            "bill_id": legacy["bill_id"], "legacy_fingerprint": old_hash, "action_id": legacy["id"],
+            "cleaned_fingerprint": cleaned_hash, "milestone_fingerprint": target_hash,
+        }]
+
+        assert _ci_run(path, [date_only], "first", "us-md")["bill_actions"] == 0
+        assert _snapshot(fake) == [legacy]
+        if update_metadata:
+            def reject_action_insert(request: httpx.Request) -> httpx.Response:
+                if request.method == "POST" and request.url.path.endswith("/bill_actions"):
+                    return httpx.Response(400, json={"message": "rejected corrected event"})
+                return fake(request)
+
+            with monkeypatch.context() as failing:
+                failing.setattr(supabase_sync, "_client", lambda: httpx.Client(
+                    transport=httpx.MockTransport(reject_action_insert),
+                    base_url="http://rest.test/rest/v1",
+                ))
+                with pytest.raises(RuntimeError, match="rejected corrected event"):
+                    _ci_run(path, [explicit], "failed-second", "us-md")
+            assert _snapshot(fake) == [legacy]
+
+        assert _ci_run(path, [explicit], "second", "us-md")["bill_actions"] == 1 + int(update_metadata)
+
+        after = _snapshot(fake)
+        assert len(after) == 2
+        by_instant = {row["occurred_at"]: row for row in after}
+        corrected_time = milestone.occurred_at.astimezone(UTC).isoformat()
+        assert by_instant.keys() == {legacy_time, corrected_time}
+        assert by_instant[legacy_time] == {**legacy, "source_url": independent.source_url}
+        assert by_instant[corrected_time]["fingerprint"] == target_hash
+        assert by_instant[corrected_time]["source_url"] == milestone.source_url
+        assert _ci_run(path, [date_only], "repeat-first", "us-md")["bill_actions"] == 0
+        assert _ci_run(path, [explicit], "repeat-second", "us-md")["bill_actions"] == 0
+        assert _snapshot(fake) == after
+
+
+@settings(max_examples=20, deadline=None)
+@given(day=st.dates(min_value=date(2020, 1, 1), max_value=date(2030, 12, 31)),
+       matching_fingerprint=st.booleans())
+@example(day=date(2026, 3, 3), matching_fingerprint=True)
+def test_an_archived_sqlite_milestone_uses_only_its_registered_fingerprint(
+    tmp_path_factory, day, matching_fingerprint,
+) -> None:
+    path = tmp_path_factory.mktemp("archived-milestone")
+    scraped = parse_maryland({
+        "BillNumber": "HB1", "ReportDateHouseOfOrigin": day.isoformat(),
+        "ReportActionHouseOfOrigin": "Favorable",
+    }, "2026", 2026)
+    assert scraped is not None
+    [milestone] = scraped.actions
+    assert milestone.legacy_occurred_at is not None
+    legacy = milestone.model_copy(update={
+        "occurred_at": milestone.legacy_occurred_at.astimezone(EASTERN), "legacy_occurred_at": None,
+    })
+    archive = _scrape_db(path, [scraped.model_copy(update={"actions": []})], "archive", "us-md")
+    with bills_db.connect(str(archive)) as db:
+        db.execute("DROP TABLE bill_action_legacy_times")
+        local_id = db.execute("SELECT id FROM bills").fetchone()[0]
+        old_hash = _store_legacy_action(db, local_id, legacy)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        fake = _mock_rest(monkeypatch)
+        assert _ci_run(path, [scraped], "corrected", "us-md")["bill_actions"] == 1
+        [corrected] = _snapshot(fake)
+        fake.tables["bill_action_milestone_evidence"] = [{
+            "bill_id": corrected["bill_id"], "action_id": None, "cleaned_fingerprint": None,
+            "legacy_fingerprint": old_hash if matching_fingerprint else "0" * 64,
+            "milestone_fingerprint": corrected["fingerprint"],
+        }]
+
+        assert supabase_sync.sync(str(archive))["bill_actions"] == (0 if matching_fingerprint else 1)
+        after = _snapshot(fake)
+        assert corrected in after
+        assert len(after) == (1 if matching_fingerprint else 2)
+        if not matching_fingerprint:
+            assert {row["occurred_at"] for row in after} == {
+                corrected["occurred_at"], legacy.occurred_at.astimezone(UTC).isoformat(),
+            }
+        assert supabase_sync.sync(str(archive))["bill_actions"] == 0
+        assert _snapshot(fake) == after
 
 
 @given(day=st.dates(min_value=date(2020, 1, 1), max_value=date(2030, 12, 31)),

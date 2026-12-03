@@ -242,6 +242,15 @@ def _record_snapshot_evidence(database: Database, ids: Iterable[str]) -> None:
         database.run(f"insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values {rows}")
 
 
+def _record_milestone_alias(cleanup: Cleanup, action_id: str, milestone_fingerprint: str) -> None:
+    cleanup.connection.run(f"""
+        insert into bill_action_evidence.milestone_aliases
+          (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+        select bill_id, fingerprint, '{milestone_fingerprint}', id
+          from bills.bill_actions where id = '{action_id}'
+    """)
+
+
 def _snapshot_ids(copies: list[Copy], ids: list[str]) -> Iterator[str]:
     return (row_id for copy, row_id in zip(copies, ids, strict=True) if copy.proven_snapshot)
 
@@ -1115,6 +1124,63 @@ def test_the_cleanup_can_run_again_after_an_abort(old_table) -> None:
     old_table.step("swap")
 
     _assert_matches_the_model(old_table, copies, ids)
+
+
+def _published_milestone_fingerprints(cleanup: Cleanup) -> list[str | None]:
+    return json.loads(cleanup.database.as_role("service_role", f"""
+        select jsonb_agg(cleaned_fingerprint)
+          from bills.bill_action_milestone_evidence(array['{MARYLAND}'::uuid])
+    """))
+
+
+@pytest.mark.parametrize("last_step", ["swap-back", "finish"])
+def test_cleaned_alias_evidence_follows_the_swap(old_table, last_step) -> None:
+    alias = DAYS[0]
+    text = "Favorable"
+    cleaned = action_fingerprint(alias, text)
+    [action_id] = _store(old_table.database, [Copy(MARYLAND, alias, text)])
+    old_table.step("install")
+    _record_milestone_alias(old_table, action_id, action_fingerprint(alias + timedelta(hours=5), text))
+
+    old_table.through_verify()
+    assert _published_milestone_fingerprints(old_table) == [None]
+    old_table.step("swap")
+    assert _published_milestone_fingerprints(old_table) == [cleaned]
+    old_table.step(last_step)
+    assert _published_milestone_fingerprints(old_table) == [cleaned if last_step == "finish" else None]
+
+
+@settings(max_examples=5, deadline=None)
+@given(unconfirmed_copies=st.integers(min_value=1, max_value=5))
+def test_an_aborted_build_cannot_publish_aliases_on_an_ambiguous_rebuild(
+    replayable, bills_schema, owner_role, unconfirmed_copies,  # noqa: F811 - fixtures
+) -> None:
+    with _fresh_old_table(replayable, bills_schema) as cleanup:
+        text = "Favorable"
+        alias = DAYS[0]
+        corrected = alias + timedelta(hours=5)
+        milestone_fingerprint = action_fingerprint(corrected, text)
+        [confirmed_id] = _store(cleanup.database, [Copy(MARYLAND, alias, text, hours_in=1)])
+        cleanup.step("install")
+        _record_milestone_alias(cleanup, confirmed_id, milestone_fingerprint)
+
+        cleanup.through_verify()
+        during_first_build = _published_milestone_fingerprints(cleanup)
+        cleanup.step("abort")
+        after_abort = _published_milestone_fingerprints(cleanup)
+        _rebuild_the_unique_index(cleanup.database)
+        _store(cleanup.database, [
+            Copy(MARYLAND, alias, text, fingerprint=f"{number:064x}")
+            for number in range(unconfirmed_copies)
+        ])
+
+        cleanup.through_verify()
+        during_rebuild = _published_milestone_fingerprints(cleanup)
+        cleanup.step("swap")
+
+        assert [row["id"] for row in cleanup.actions()] == [confirmed_id]
+        assert _published_milestone_fingerprints(cleanup) == [None]
+        assert during_first_build == after_abort == during_rebuild == [None]
 
 
 def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
