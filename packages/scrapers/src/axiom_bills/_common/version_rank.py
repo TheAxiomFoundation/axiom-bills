@@ -62,7 +62,9 @@ _STAGE_WORD_RANKS = {
 }
 
 
-def stage_rank(label: str | None, *, jurisdiction: str) -> int:
+def stage_rank(
+    label: str | None, *, jurisdiction: str, verified_bill_text: bool = False
+) -> int:
     """Rank a label in its bill's jurisdiction. Higher means a later stage."""
     if not label:
         return 0
@@ -74,7 +76,7 @@ def stage_rank(label: str | None, *, jurisdiction: str) -> int:
             edition = normalized
         if edition in _FEDERAL_EDITION_RANKS:
             return _FEDERAL_EDITION_RANKS[edition]
-    if jurisdiction == "us-dc" and normalized == "enrollment":
+    if jurisdiction == "us-dc" and normalized == "enrollment" and verified_bill_text:
         return _STAGE_WORD_RANKS["enrolled"]
     # Receipt and desk holds are transmission labels and stay at the default rank.
     return max(

@@ -5,12 +5,15 @@ import json
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call
 
 import httpx
 import pytest
 from axiom_bills._common import diff_precompute, supabase_sync
 from axiom_bills._common.db import connect
+from hypothesis import example, given, settings, strategies as st
 
 from . import test_version_selection
 
@@ -33,7 +36,9 @@ def federal_bill_db(tmp_path, monkeypatch):
     return _create_federal_bill_db(tmp_path / "bills.sqlite")
 
 
-def _create_federal_bill_db(path, *, bill_id="bill", session_id="session"):
+def _create_federal_bill_db(
+    path, *, bill_id="bill", session_id="session", session_name="test"
+):
     db_path = str(path)
     with closing(sqlite3.connect(db_path)) as conn:
         for migration in ("001_init.sql", "004_encodings_and_citations.sql"):
@@ -42,8 +47,8 @@ def _create_federal_bill_db(path, *, bill_id="bill", session_id="session"):
             )
     with connect(db_path) as conn:
         conn.execute(
-            "INSERT INTO sessions (id, jurisdiction, name) VALUES (?, 'us', 'test')",
-            (session_id,),
+            "INSERT INTO sessions (id, jurisdiction, name) VALUES (?, 'us', ?)",
+            (session_id, session_name),
         )
         conn.execute(
             "INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)"
@@ -182,6 +187,58 @@ def remote_tables(monkeypatch):
         ),
     )
     return tables
+
+
+def test_federal_hydration_requires_same_congress(
+    tmp_path, monkeypatch, text_fetcher, http, remote_tables
+):
+    _block_corpus_access(monkeypatch)
+
+    @settings(max_examples=30, database=None, deadline=None)
+    @example(local_congress=120, remote_congress=119)
+    @example(local_congress=119, remote_congress=119)
+    @given(
+        local_congress=st.integers(min_value=100, max_value=150),
+        remote_congress=st.integers(min_value=100, max_value=150),
+    )
+    def check(local_congress, remote_congress):
+        remote_tables.clear()
+        with TemporaryDirectory(dir=tmp_path) as directory:
+            previous = _create_federal_bill_db(
+                Path(directory) / "previous.sqlite",
+                bill_id="remote-bill",
+                session_id="remote-session",
+                session_name=f"{remote_congress}th Congress",
+            )
+            http.get.side_effect = [httpx.Response(200, content=PDF_BODY)]
+            text_fetcher.fetch_for_jurisdiction("us", db_path=previous)
+            supabase_sync.sync(previous)
+
+            current = _create_federal_bill_db(
+                Path(directory) / "current.sqlite",
+                session_name=f"{local_congress}th Congress",
+            )
+            with connect(current) as conn:
+                conn.execute("DELETE FROM bill_versions WHERE label = ?", (PDF_LABEL,))
+            http.get.side_effect = [httpx.Response(200, content=HTML_BODY)]
+            text_fetcher.fetch_for_jurisdiction("us", db_path=current)
+            diff_precompute.precompute_all(db_path=current, jurisdiction="us")
+
+            supabase_sync.hydrate_stored_sections(current)
+
+            with connect(current) as conn:
+                diffs = json.loads(conn.execute("SELECT diffs FROM bills").fetchone()[0])
+            if local_congress == remote_congress:
+                expected_date, expected_text = "2027-01-01", PDF_TEXT
+            else:
+                expected_date, expected_text = "2027-02-01", HTML_TEXT
+            assert diffs["statutory_effective_from"] == expected_date
+            assert (
+                diffs["source_text_sha256"]
+                == hashlib.sha256(expected_text.encode()).hexdigest()
+            )
+
+    check()
 
 
 def test_federal_refresh_preserves_public_law_during_pdf_outage(

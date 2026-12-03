@@ -50,6 +50,28 @@ def connect(path: str = DEFAULT_DB):
         conn.close()
 
 
+def dc_bill_text_editions(
+    conn: sqlite3.Connection, bill_id: str
+) -> set[tuple[str, str]] | None:
+    """Return verified (label, URL) pairs, or None for unclassified bills."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'bill_version_document_roles'"
+    ).fetchone() is None:
+        return None
+    roles = conn.execute(
+        """
+        SELECT v.label, v.source_url, r.is_bill_text
+          FROM bill_version_document_roles AS r
+          JOIN bill_versions AS v ON v.id = r.version_id
+         WHERE v.bill_id = ?
+        """,
+        (bill_id,),
+    ).fetchall()
+    if not roles:
+        return None
+    return {(label, url) for label, url, is_bill_text in roles if is_bill_text}
+
+
 def _new_id() -> str:
     return uuid.uuid4().hex
 

@@ -16,7 +16,9 @@ from unittest.mock import Mock
 import pytest
 from axiom_bills._common import diff_precompute
 from axiom_bills._common.db import connect, write
-from axiom_bills._common.models import Bill, BillVersion, Chamber, ScrapeResult
+from axiom_bills._common.models import Bill, BillVersion, Chamber, ScrapeResult, Session
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
@@ -197,6 +199,110 @@ def _pdf_body(text):
     page[NameObject("/Contents")] = contents
     writer.write(out)
     return out.getvalue()
+
+
+@pytest.mark.parametrize("rescraped", [False, True], ids=["legacy", "rescraped"])
+@settings(database=None, deadline=None)
+@given(
+    attachment_label=st.sampled_from(["enrollment", "ENROLLMENT", "[Enrollment]"]),
+    introduced_url_changed=st.booleans(),
+)
+@example(attachment_label="Enrollment", introduced_url_changed=False)
+def test_dc_enrollment_attachment_cannot_supply_bill_text(
+    tmp_path_factory, rescraped, attachment_label, introduced_url_changed
+):
+    db_path = str(tmp_path_factory.mktemp("dc-editions") / "bills.sqlite")
+    with closing(sqlite3.connect(db_path)) as conn:
+        for migration in ("001_init.sql", "004_encodings_and_citations.sql"):
+            conn.executescript((MIGRATIONS / migration).read_text())
+        if rescraped:
+            conn.executescript(
+                (MIGRATIONS / "063_bill_version_document_roles.sql").read_text()
+            )
+    current_introduced_url = _document_url("intro")
+    initial_introduced_url = (
+        _document_url("old-intro")
+        if rescraped and introduced_url_changed
+        else current_introduced_url
+    )
+    introduced = BillVersion(
+        label="Introduced in Council", source_url=initial_introduced_url, format="html"
+    )
+    attachment = BillVersion(
+        label=attachment_label, source_url=_document_url("memo"), format="pdf"
+    )
+    session = Session(name="26")
+    bill = Bill(
+        jurisdiction="us-dc",
+        session_name=session.name,
+        chamber=Chamber.JOINT,
+        number="B26-0001",
+        source_url=_document_url("B26-0001"),
+        versions=[attachment, introduced],
+    )
+    result = ScrapeResult(jurisdiction="us-dc", session=session, bills=[bill])
+    write(result, db_path)
+
+    if rescraped:
+        with connect(db_path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO bill_texts
+                    (id, bill_id, version_label, source_url, format, text, text_sha256)
+                SELECT ?, id, ?, ?, ?, ?, ? FROM bills
+                """,
+                [
+                    (
+                        version.label,
+                        version.label,
+                        version.source_url,
+                        version.format,
+                        body,
+                        hashlib.sha256(body.encode()).hexdigest(),
+                    )
+                    for version, body in (
+                        (attachment, OTHER_TEXT),
+                        (introduced, SELECTED_TEXT),
+                    )
+                ],
+            )
+        attachment.is_bill_text = False
+        introduced.is_bill_text = True
+        introduced.source_url = current_introduced_url
+        write(result, db_path)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        fetcher = _load_with_unused_parser("axiom_bills._common.text_fetcher", monkeypatch)
+        http = Mock()
+        documents = {
+            attachment.source_url: SimpleNamespace(
+                status_code=200, content=OTHER_TEXT.encode()
+            ),
+            introduced.source_url: SimpleNamespace(
+                status_code=200, content=SELECTED_TEXT.encode()
+            ),
+        }
+        http.get.side_effect = documents.__getitem__
+        monkeypatch.setattr(fetcher, "RateLimitedClient", lambda **kwargs: http)
+        monkeypatch.setattr(fetcher, "_to_text", lambda format_, body: body.decode())
+        counts = fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
+        diff_precompute.precompute_all(db_path=db_path, jurisdiction="us-dc")
+
+    assert counts["fetched"] == 1
+    http.get.assert_called_once_with(introduced.source_url)
+    with connect(db_path) as conn:
+        stored_bill = conn.execute("SELECT diffs FROM bills").fetchone()
+        source = conn.execute(
+            "SELECT source_url FROM bill_texts WHERE version_label = ?",
+            (introduced.label,),
+        ).fetchone()
+    assert source["source_url"] == introduced.source_url
+    payload = json.loads(stored_bill["diffs"])
+    assert payload["statutory_effective_from"] == "2027-02-01"
+    assert (
+        payload["source_text_sha256"]
+        == hashlib.sha256(SELECTED_TEXT.encode()).hexdigest()
+    )
 
 
 @pytest.mark.parametrize(

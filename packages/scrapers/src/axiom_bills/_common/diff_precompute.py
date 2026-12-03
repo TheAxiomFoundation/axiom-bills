@@ -28,7 +28,7 @@ from .amendments import (
 )
 from .citation_scope import is_ancestor, op_affects_encoding
 from .corpus_client import fetch as fetch_corpus
-from .db import DEFAULT_DB
+from .db import DEFAULT_DB, dc_bill_text_editions
 from .effective_date import extract_effective_date
 from .section_preservation import touch_flags
 from .version_rank import stage_rank
@@ -167,17 +167,31 @@ def compute_one_bill(
         # Highest legislative stage wins; fetched_at only breaks ties.
         text_rows = conn.execute(
             """
-            SELECT t.version_label, t.text, t.text_sha256, t.fetched_at, b.jurisdiction
+            SELECT t.version_label, t.source_url, t.text, t.text_sha256,
+                   t.fetched_at, b.jurisdiction
               FROM bill_texts AS t
               JOIN bills AS b ON b.id = t.bill_id
              WHERE t.bill_id = ?
             """,
             (bill_id,),
         ).fetchall()
+        verified_editions = None
+        if text_rows and text_rows[0]["jurisdiction"] == "us-dc":
+            verified_editions = dc_bill_text_editions(conn, bill_id)
+            if verified_editions is not None:
+                text_rows = [
+                    row
+                    for row in text_rows
+                    if (row["version_label"], row["source_url"]) in verified_editions
+                ]
         text_row = max(
             text_rows,
             key=lambda r: (
-                stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
+                stage_rank(
+                    r["version_label"],
+                    jurisdiction=r["jurisdiction"],
+                    verified_bill_text=verified_editions is not None,
+                ),
                 r["fetched_at"] or "",
             ),
             default=None,

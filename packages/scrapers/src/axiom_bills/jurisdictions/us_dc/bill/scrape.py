@@ -150,12 +150,24 @@ def _meeting_action_text(row: dict[str, Any], meeting_action: dict[str, Any]) ->
 def _versions(detail: dict[str, Any]) -> list[BillVersion]:
     versions: list[BillVersion] = []
     seen: set[str] = set()
+    history = detail.get("legislationHistory") or []
+
+    # Read Register provenance before URL deduplication. Keeping the first
+    # label lets a rescrape update an existing version's stored role.
+    register_urls: set[str] = set()
+    for row in history:
+        data = row.get("data") if isinstance(row, dict) else None
+        if isinstance(data, dict):
+            register_url = _absolute_url(_clean_text(data.get("dCRegisterURL")))
+            if register_url:
+                register_urls.add(register_url)
 
     def add(label: str, url: str | None, *, is_bill_text: bool = True) -> None:
         source_url = _absolute_url(_clean_text(url))
         if not source_url or source_url in seen:
             return
         label = _clean_text(label) or "document"
+        is_bill_text = is_bill_text and source_url not in register_urls
         if not is_bill_text and any(
             version.label == label and version.is_bill_text for version in versions
         ):
@@ -171,7 +183,7 @@ def _versions(detail: dict[str, Any]) -> list[BillVersion]:
         )
 
     add("legislation text", detail.get("legislationTextUrl"))
-    for row in detail.get("legislationHistory") or []:
+    for row in history:
         if not isinstance(row, dict):
             continue
         add(_clean_text(row.get("type")) or _clean_text(row.get("actionText")) or "history document", row.get("actionURL"))

@@ -9,7 +9,7 @@ Format handling:
                  text: citations and amendment headers still parse.
 
 We keep one row per (bill, version_label). Re-fetching updates the row
-in place when the SHA changes.
+in place when the SHA or a verified source URL changes.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import uuid
 
 from selectolax.parser import HTMLParser
 
-from .db import DEFAULT_DB, connect
+from .db import DEFAULT_DB, connect, dc_bill_text_editions
 from .http import RateLimitedClient
 from .version_rank import stage_rank
 
@@ -63,16 +63,6 @@ def fetch_for_jurisdiction(
 
     try:
         with connect(db_path) as conn:
-            has_document_roles = (
-                jurisdiction == "us-dc"
-                and conn.execute(
-                    """
-                SELECT 1 FROM sqlite_schema
-                 WHERE type = 'table' AND name = 'bill_version_document_roles'
-                """
-                ).fetchone()
-                is not None
-            )
             # Pick one preferred version per bill so we don't pull all 8
             # textVersions × 4 formats per bill on first pass.
             bills = conn.execute(
@@ -87,7 +77,7 @@ def fetch_for_jurisdiction(
                 bill_id = bill["id"]
                 versions = conn.execute(
                     """
-                    SELECT id, label, source_url, format
+                    SELECT label, source_url, format
                       FROM bill_versions
                      WHERE bill_id = ?
                     """,
@@ -97,33 +87,33 @@ def fetch_for_jurisdiction(
                     continue
                 counts["versions_seen"] += len(versions)
 
-                document_roles = {}
-                if has_document_roles:
-                    document_roles = dict(
-                        conn.execute(
-                            """
-                            SELECT r.version_id, r.is_bill_text
-                              FROM bill_version_document_roles AS r
-                              JOIN bill_versions AS v ON v.id = r.version_id
-                             WHERE v.bill_id = ?
-                            """,
-                            (bill_id,),
-                        )
-                    )
-                if document_roles:
-                    versions = [v for v in versions if document_roles.get(v["id"])]
+                verified_editions = (
+                    dc_bill_text_editions(conn, bill_id)
+                    if jurisdiction == "us-dc"
+                    else None
+                )
+                if verified_editions is not None:
+                    versions = [
+                        v
+                        for v in versions
+                        if (v["label"], v["source_url"]) in verified_editions
+                    ]
 
                 # Try later stages first, then use format preference within a stage.
                 candidates = sorted(
                     (v for v in versions if v["format"].lower() in fmt_pref),
                     key=lambda v: (
-                        -stage_rank(v["label"], jurisdiction=jurisdiction),
+                        -stage_rank(
+                            v["label"],
+                            jurisdiction=jurisdiction,
+                            verified_bill_text=verified_editions is not None,
+                        ),
                         fmt_pref[v["format"].lower()],
                     ),
                 )
                 # D.C. rows scraped before roles were stored may contain
                 # attachments, so retain the single-candidate behavior.
-                if jurisdiction == "us-dc" and not document_roles:
+                if jurisdiction == "us-dc" and verified_editions is None:
                     candidates = candidates[:1]
                 for chosen in candidates:
                     try:
@@ -141,11 +131,15 @@ def fetch_for_jurisdiction(
 
                 sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 existing = conn.execute(
-                    "SELECT id, text_sha256 FROM bill_texts WHERE bill_id = ? AND version_label = ?",
+                    "SELECT id, text_sha256, source_url FROM bill_texts"
+                    " WHERE bill_id = ? AND version_label = ?",
                     (bill_id, chosen["label"]),
                 ).fetchone()
                 if existing:
-                    if existing["text_sha256"] != sha:
+                    if existing["text_sha256"] != sha or (
+                        verified_editions is not None
+                        and existing["source_url"] != chosen["source_url"]
+                    ):
                         conn.execute(
                             """
                             UPDATE bill_texts

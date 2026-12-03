@@ -223,9 +223,11 @@ def _bool(v) -> bool:
 def _remote_session_ids(
     client: httpx.Client, local_rows: list[sqlite3.Row],
 ) -> tuple[dict[str, str], set[str]]:
-    """Map local session ids to remote ones; also return the set of all
-    remote session ids so bill mapping can tell 're-keyed session' apart
-    from 'different session entirely'."""
+    """Map local sessions with the same jurisdiction and name remotely.
+
+    Return all remote session IDs alongside the matches so bill mapping can
+    distinguish a re-keyed session from a different session.
+    """
     remote_rows = _remote_rows_by_in(
         client,
         "sessions",
@@ -238,8 +240,9 @@ def _remote_session_ids(
         for r in remote_rows
     }
     mapping = {
-        r["id"]: existing.get((r["jurisdiction"], r["name"]), r["id"])
+        r["id"]: existing[key]
         for r in local_rows
+        if (key := (r["jurisdiction"], r["name"])) in existing
     }
     return mapping, {r["id"] for r in remote_rows}
 
@@ -415,7 +418,7 @@ def sync(db_path: str) -> dict[str, int]:
         rows = []
         for r in session_rows:
             rows.append({
-                "id": session_id_map[r["id"]],
+                "id": session_id_map.get(r["id"], r["id"]),
                 "jurisdiction": r["jurisdiction"],
                 "name": r["name"],
                 "start_date": r["start_date"],
@@ -1018,6 +1021,13 @@ def _hydrate_stored_sections(
             {**r, "session_id": session_id_map.get(r["session_id"], r["session_id"])}
             for r in pending
         ], known_remote_sessions)
+        # Bill numbers repeat each Congress. Require a session match before
+        # using the bill ID map to look up stored federal text.
+        fallbacks = {
+            r["id"]: fallbacks[r["id"]]
+            for r in pending
+            if r["id"] in fallbacks and r["session_id"] in session_id_map
+        }
         higher_texts = _higher_stored_federal_texts(client, bill_id_map, fallbacks)
         if higher_texts:
             from .diff_precompute import compute_one_bill
