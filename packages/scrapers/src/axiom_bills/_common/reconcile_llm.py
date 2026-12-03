@@ -41,6 +41,7 @@ from .citation_scope import (
     RELATED_CITATIONS_SQL,
     is_session_law_note,
     normalize_citation,
+    related_citations,
 )
 from .corpus_client import _parent_paths, citation_to_path
 from .db import DEFAULT_DB
@@ -260,38 +261,53 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
-    path = citation_to_path(c)
-    row = conn.execute(
-        """
+    note_query = is_session_law_note(c)
+    note_base, _, note_tail = c.partition(" note")
+    legacy_note = f"{note_base}(note){note_tail}" if note_query else c
+    path = None if note_query else citation_to_path(c)
+    paths = [path, *_parent_paths(path)] if path else [c]
+    path_params = {f"path_{rank}": value for rank, value in enumerate(paths)}
+    path_list = ", ".join(f":{key}" for key in path_params)
+    path_ranks = " ".join(
+        f"WHEN :{key} THEN {rank}" for rank, key in enumerate(path_params)
+    )
+    # The cache can label an ancestor row with the requested descendant's
+    # display citation. Rank the canonical path and its parents first.
+    rows = conn.execute(
+        f"""
         SELECT citation, citation_path, heading, body
           FROM corpus_provisions
-         WHERE citation_path = :path OR citation = :citation
-         ORDER BY citation_path = :path DESC
-         LIMIT 1
-        """, {"path": path or c, "citation": c},
-    ).fetchone()
-    if row is None and path is not None:
-        # The corpus may store the text only on a containing provision.
-        # Walk complete path segments to keep the fallback inside the section.
-        for parent_path in _parent_paths(path):
-            row = conn.execute(
-                """
-                SELECT citation, citation_path, heading, body
-                  FROM corpus_provisions
-                 WHERE citation_path = ?
-                """, (parent_path,),
-            ).fetchone()
-            if row is not None:
-                break
-    if row is None:
-        return (f'No provision matching "{c}" is in the local corpus cache. '
-                "Treat as a limitation; do not guess its content.")
-    heading = row["heading"] or ""
-    return f"{row['citation']} — {heading}:\n{_truncate(row['body'] or '')}"
+         WHERE citation_path IN ({path_list}) OR citation IN (:citation, :legacy_note)
+         ORDER BY CASE citation_path {path_ranks} ELSE {len(paths)} END ASC,
+                  citation_path
+        """,
+        {**path_params, "citation": c, "legacy_note": legacy_note},
+    )
+    # Older lookups could label a codified path with the note citation.
+    codified_path = citation_to_path(note_base) if note_query else None
+    codified_paths = (
+        [codified_path, *_parent_paths(codified_path)] if codified_path else []
+    )
+    for row in rows:
+        if is_session_law_note(row["citation"]) != note_query:
+            continue
+        if row["citation_path"] in codified_paths:
+            continue
+        heading = row["heading"] or ""
+        return f"{row['citation']} — {heading}:\n{_truncate(row['body'] or '')}"
+    return (
+        f'No provision matching "{c}" is in the local corpus cache. '
+        "Treat as a limitation; do not guess its content."
+    )
 
 
-def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
-                      bill_id: str | None) -> dict:
+def _encoding_payload(
+    conn: sqlite3.Connection,
+    enc: sqlite3.Row,
+    bill_id: str | None,
+    *,
+    note_query: bool | None,
+) -> dict:
     rules = []
     for r in conn.execute(
         """
@@ -299,6 +315,8 @@ def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
           FROM encoded_rules WHERE encoding_id = ?
         """, (enc["id"],),
     ):
+        if note_query is not None and is_session_law_note(r["rule_source"]) != note_query:
+            continue
         atoms = [
             {"path": a["atom_path"], "kind": a["atom_kind"],
              "corpus_citation_path": a["corpus_citation_path"],
@@ -351,22 +369,36 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
-    # A session-law note is a distinct source, even when cited with a
-    # codified section number. Only an exact note encoding can match it.
-    citation_match = (
-        "citation = :target" if is_session_law_note(c) else RELATED_CITATIONS_SQL
-    )
-    enc_rows = conn.execute(
+    # Include legacy path-derived forms such as 32(a)(note) among the
+    # candidates. The normalized note must match exactly to be accepted.
+    note_query = is_session_law_note(c)
+    target = c.partition(" note")[0] if note_query else c
+    candidates = conn.execute(
         f"""
         SELECT id, repo, citation, file_path
           FROM axiom_encodings
-         WHERE file_path = :target OR {citation_match}
-        """, {"target": c},
-    ).fetchall()
+         WHERE file_path = :query OR citation = :query OR {RELATED_CITATIONS_SQL}
+        """,
+        {"target": target, "query": c},
+    )
+    enc_rows = [
+        row
+        for row in candidates
+        if (c.endswith(".yaml") and row["file_path"] == c)
+        or related_citations(c, normalize_citation(row["citation"]))
+    ]
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '
                 "Treat as not encoded rather than guessing.")
-    payloads = [_encoding_payload(conn, enc, bill_id) for enc in enc_rows[:3]]
+    payloads = [
+        _encoding_payload(
+            conn,
+            enc,
+            bill_id,
+            note_query=None if enc["file_path"] == c else note_query,
+        )
+        for enc in enc_rows[:3]
+    ]
     return _truncate(json.dumps(payloads, indent=2), 8000)
 
 
@@ -801,7 +833,9 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             ).fetchone()
             encoded_model_json = (
                 _truncate(json.dumps(
-                    _encoding_payload(conn, enc, bill_id), indent=2), 8000)
+                    _encoding_payload(
+                        conn, enc, bill_id, note_query=is_session_law_note(citation),
+                    ), indent=2), 8000)
                 if enc is not None else
                 f"(rules for {file_path} are not indexed locally — use "
                 "lookup_rules for related files)"

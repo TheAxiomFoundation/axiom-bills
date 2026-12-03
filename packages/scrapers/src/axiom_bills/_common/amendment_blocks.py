@@ -44,6 +44,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .citation_scope import (
+    USC_NOTE_MARKER_PATTERN,
+    is_session_law_note,
+    normalize_citation,
+)
 from .citations import USC_SECTION_PATTERN
 
 
@@ -270,15 +275,14 @@ ACT_TO_TITLE: dict[str, str] = {
 # "Section 1533(a) of the Endangered Species Act of 1973 (16 U.S.C. 1533(a)) is amended"
 #
 # Section identifiers can carry hyphenated suffixes (300j-12, 285l-3,
-# 300hh-14) common in Title 42 health-related statutes. The trailing
-# optional " note" handles bills like "(42 U.S.C. 300j-12 note)" which
-# point at a session-law note rather than the codified section.
+# 300hh-14) common in Title 42 health-related statutes. Keep the note
+# marker inside the citation so target resolution can preserve the source.
 _USC_PAREN_RE = re.compile(
-    r"\(\s*(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
+    r"\(\s*(?P<citation>(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
     r"(?:Sec\.?\s*|§\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
-    rf"(?P<sect>{USC_SECTION_PATTERN})"
-    r"(?P<sub>(?:\s*\([^)]+\))*)"
-    r"(?:\s+note)?(?:\s+et\s+seq\.?)?\s*\)",
+    rf"(?P<sect>{USC_SECTION_PATTERN})(?P<sub>(?:\s*\([^)]+\))*)"
+    rf"{USC_NOTE_MARKER_PATTERN}?)"
+    r"(?:\s+et\s+seq\.?)?\s*\)",
     re.IGNORECASE,
 )
 
@@ -390,10 +394,9 @@ def _resolve_target(header_text: str, section_with_subs: str,
     matches = list(_USC_PAREN_RE.finditer(header_text))
     if matches:
         m = matches[-1]   # the parenthetical closest to "is amended"
-        title = m.group("title")
-        sect = m.group("sect")
-        sub = _normalize_subscripts(m.group("sub") or "")
-        return f"{title} USC {sect}{sub}"
+        if is_session_law_note(m["citation"]):
+            return normalize_citation(m["citation"])
+        return f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:
@@ -1193,7 +1196,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
                                  chain_title=chain_title)
         if target and not target.startswith("unresolved"):
             mt = re.match(r"(\d+)\s+USC\b", target)
-            if mt:
+            if mt and not is_session_law_note(target):
                 chain_title = mt.group(1)
         else:
             target = _classify_non_usc(header, sect) or target

@@ -27,8 +27,11 @@ from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
 
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
 
+# Consume repeated terminal dots in the same pass as the abbreviation.
+_USC_SPELLING = r"U\.?\s*S\.?\s*C\.*"
+_CFR_SPELLING = r"C\.?\s*F\.?\s*R\.*"
 _CODE_PREFIX = re.compile(
-    r"^(\d+) *(U\.? *S\.? *C\.?|C\.? *F\.? *R\.?)(?=$|[\d .,;:])",
+    rf"^(\d+) *({_USC_SPELLING}|{_CFR_SPELLING})(?=$|[\d .,;:])",
     re.IGNORECASE,
 )
 _SUBDIVISIONS = r"((?: *\( *[0-9A-Za-z]+ *\))*)"
@@ -36,15 +39,21 @@ _NUMBERED_SECTION = {
     "USC": re.compile(rf"({USC_SECTION_PATTERN}){_SUBDIVISIONS}"),
     "CFR": re.compile(rf"((?:\d+\.)*{NUMBERED_SECTION_PATTERN}){_SUBDIVISIONS}"),
 }
+# The note qualifier can be a parenthetical that resembles a subsection.
+USC_NOTE_MARKER_PATTERN = r"(?:\s*\(\s*note\s*\)|(?:\s*,\s*|\s+)note\b)"
 _SESSION_LAW_NOTE = re.compile(
-    rf"^\d+ USC {USC_SECTION_PATTERN}(?: *\([^)]+\))* +note\b",
+    rf"^\s*(?:(?P<title>\d+)\s*{_USC_SPELLING}|IRC\s*(?:section\s+)?)"
+    r"\s*(?:(?:§\s*)+|Sec\.?\s*)?"
+    rf"(?P<section>{USC_SECTION_PATTERN})"
+    r"(?P<subdivisions>(?:\s*\((?!\s*note\s*\))[^)]+\))*)"
+    rf"{USC_NOTE_MARKER_PATTERN}",
     re.IGNORECASE,
 )
 # The Internal Revenue Code is codified verbatim as Title 26.
 _IRC_SECTION = re.compile(r"^IRC +(?:section +)?(?=\d)", re.IGNORECASE)
 
-# SQLite candidate searches use the same literal, case-sensitive boundaries
-# as is_ancestor, in both directions and with equality.
+# SQLite candidate searches use literal, case-sensitive boundaries. Check
+# source identity in Python before accepting a candidate found by prefix.
 RELATED_CITATIONS_SQL = """(
     citation = :target
     OR (citation <> '' AND (
@@ -66,6 +75,18 @@ def normalize_citation(citation: str) -> str:
     """
     if not citation:
         return citation
+    note = _SESSION_LAW_NOTE.match(citation)
+    if note is not None:
+        title = note["title"] or "26"
+        labels = re.findall(r"\(([^)]+)\)", note["subdivisions"])
+        subdivisions = "".join(
+            f"({' '.join(label.replace('§', ' ').split())})" for label in labels
+        )
+        suffix = re.sub(r"\s+", " ", citation[note.end():].replace("§", " ")).strip()
+        if suffix in (".", ",", ";", ":"):
+            suffix = ""
+        return f"{title} USC {note['section']}{subdivisions} note {suffix}".rstrip()
+
     out = re.sub(r"\s+", " ", citation.replace("§", " ")).strip()
     out = _IRC_SECTION.sub("26 USC ", out)
     prefix = _CODE_PREFIX.match(out)
@@ -88,7 +109,7 @@ def normalize_citation(citation: str) -> str:
 
 
 def is_session_law_note(citation: str) -> bool:
-    """Whether a normalized USC citation names a session-law note."""
+    """Whether a raw or normalized USC citation names a note."""
     return _SESSION_LAW_NOTE.match(citation) is not None
 
 
@@ -103,8 +124,14 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
     """
     if not ancestor or not descendant or ancestor == descendant:
         return False
-    return descendant.startswith(ancestor + "(") or \
-        descendant.startswith(ancestor + ".")
+    return descendant.startswith((ancestor + "(", ancestor + ".")) and not (
+        is_session_law_note(ancestor) or is_session_law_note(descendant)
+    )
+
+
+def related_citations(first: str, second: str) -> bool:
+    """Whether canonical citations name the same source or a containing scope."""
+    return first == second or is_ancestor(first, second) or is_ancestor(second, first)
 
 
 def op_affects_encoding(encoding_citation: str, op_target: str,

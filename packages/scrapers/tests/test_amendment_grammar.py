@@ -191,7 +191,8 @@ def test_hyphenated_usc_section():
         "and inserting ``Y''."
     )
     block = parse_bill_amendments(text)[0]
-    assert block.target == "42 USC 300j-12"
+    assert block.target == "42 USC 300j-12 note"
+    assert block.operations[0].target == block.target
 
 
 def test_act_name_with_lowercase_connectors():

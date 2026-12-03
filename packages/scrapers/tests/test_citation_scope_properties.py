@@ -63,6 +63,14 @@ def citation_parts(draw):
     return title, code, section
 
 
+@st.composite
+def malformed_prefix_citations(draw):
+    title, code, section = draw(citation_parts())
+    spelling = draw(st.sampled_from(CODE_SPELLINGS[code]))
+    separator = draw(st.sampled_from(("..", "...", ".,", ".;", " . ", ":", "..§")))
+    return f"{title} {spelling}{separator}{section}"
+
+
 def canonical(parts, subdivisions=()):
     title, code, section = parts
     return f"{title} {code} {section}" + "".join(f"({label})" for label in subdivisions)
@@ -81,8 +89,9 @@ def variants(parts, subdivisions, space):
                 yield f"{space}{stem}{space}{marker}{suffix}{space}"
 
 
-@given(st.text())
+@given(st.one_of(st.text(), malformed_prefix_citations()))
 @example("IRC §§ 1")
+@example("26 U.S.C..32")
 @settings(deadline=None)
 def test_normalization_is_idempotent_and_cleans_whitespace(citation):
     normalized = normalize_citation(citation)
@@ -165,17 +174,20 @@ def test_empty_after_normalization_has_no_scope():
     assert not op_affects_encoding("§", " ", "strike")
 
 
-def assert_sql_matches_python(first, second):
+def assert_sql_matches_python(first, second, *, related=None):
     with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute("CREATE TABLE axiom_encodings (id, repo, file_path, citation)")
         for encoding, target in ((first, second), (second, first)):
             conn.execute("DELETE FROM axiom_encodings")
             conn.execute("INSERT INTO axiom_encodings (citation) VALUES (?)", (encoding,))
-            expected = (
-                encoding == target
-                or is_ancestor(encoding, target)
-                or is_ancestor(target, encoding)
-            )
+            expected = related
+            if expected is None:
+                expected = (
+                    encoding == target
+                    or is_ancestor(encoding, target)
+                    or is_ancestor(target, encoding)
+                )
             assert bool(_encodings_for_section(conn, target)) is expected
             assert _related_encodings_exist(conn, target) is expected
 
@@ -193,3 +205,7 @@ def test_sql_candidates_agree_with_python_for_generated_pairs(parts, labels):
 @pytest.mark.parametrize(("first", "second"), SQL_EDGE_PAIRS)
 def test_sql_candidates_use_literal_citation_prefixes(first, second):
     assert_sql_matches_python(first, second)
+
+
+def test_sql_candidates_keep_notes_outside_codified_scope():
+    assert_sql_matches_python("26 USC 32", "26 USC 32(a) note", related=False)

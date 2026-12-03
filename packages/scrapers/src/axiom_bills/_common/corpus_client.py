@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from .citation_scope import is_session_law_note
 from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
 from .db import DEFAULT_DB, connect
 
@@ -93,6 +94,8 @@ def citation_to_path(citation: str) -> str | None:
     The corpus also splits a CFR part and section into two segments: no
     US regulation row carries a dotted 'part.section' segment.
     """
+    if is_session_law_note(citation):
+        return None
     m = USC_CITATION_RE.match(citation)
     if m:
         title = m.group("title")

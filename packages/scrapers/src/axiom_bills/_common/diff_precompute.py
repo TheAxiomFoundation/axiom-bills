@@ -18,7 +18,12 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from .citation_scope import RELATED_CITATIONS_SQL, is_ancestor, op_affects_encoding
+from .citation_scope import (
+    RELATED_CITATIONS_SQL,
+    is_ancestor,
+    op_affects_encoding,
+    related_citations,
+)
 from .corpus_client import fetch as fetch_corpus
 from .effective_date import extract_effective_date
 from .section_preservation import touch_flags
@@ -135,14 +140,14 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
     exist, the bill is adding provisions inside an encoded program area
     — an encoder-backlog signal, distinct from 'unencoded territory'.
     """
-    return conn.execute(
+    candidates = conn.execute(
         f"""
-        SELECT 1 FROM axiom_encodings
+        SELECT citation FROM axiom_encodings
         WHERE {RELATED_CITATIONS_SQL}
-        LIMIT 1
         """,
         {"target": citation},
-    ).fetchone() is not None
+    )
+    return any(related_citations(candidate, citation) for (candidate,) in candidates)
 
 
 def compute_one_bill(conn: sqlite3.Connection, bill_id: str,

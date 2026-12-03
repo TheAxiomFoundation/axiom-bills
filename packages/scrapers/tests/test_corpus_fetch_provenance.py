@@ -7,11 +7,12 @@ reuse text it never re-checked.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from axiom_bills._common import corpus_client
+from axiom_bills._common import corpus_client, diff_precompute
 from axiom_bills._common.corpus_client import CorpusProvision, _iso_utc, fetch
 from axiom_bills._common.diff_precompute import _op_dict, _section_payload
 
@@ -139,3 +140,46 @@ def test_op_dict_serializes_at_end():
 
     assert _op_dict(op)["at_end"] is True
     assert _op_dict(SimpleNamespace(kind="strike"))["at_end"] is False
+
+
+def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatch):
+    bill_id = "hr1-119"
+    codified_citation = "42 USC 1396u–1"
+    bill_text = (
+        "Section 4 of the Example Assistance Act (42 U.S.C. 1396u–1 note) "
+        "is amended by striking ``eligibility'' and inserting ``coverage''."
+    )
+    codified_provision = _provision(
+        citation_path="us/statute/42/1396u–1",
+        citation=codified_citation,
+        body="The eligibility requirement applies.",
+    )
+
+    def fetch(citation, *, db_path):
+        return codified_provision if citation == codified_citation else None
+
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", fetch)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript((MIGRATIONS / "004_encodings_and_citations.sql").read_text())
+        conn.execute(
+            """INSERT INTO bill_texts (
+                id, bill_id, version_label, source_url, format, text, text_sha256
+            ) VALUES ('t1', ?, 'introduced-txt', 'u', 'txt', ?, 'sha')""",
+            (bill_id, bill_text),
+        )
+        conn.execute(
+            """INSERT INTO axiom_encodings (
+                id, jurisdiction, repo, kind, citation, file_path
+            ) VALUES ('e1', 'us', 'rulespec-us', 'statute', ?, 'statutes/42/1396u–1.yaml')""",
+            (codified_citation,),
+        )
+        (section,) = diff_precompute.compute_one_bill(conn, bill_id)["sections"]
+
+    assert section["applied_ops"] == []
+    assert section["has_rulespec"] is False
+    assert section["current_text"] is None
+    assert section["applied_text"] is None
+    assert section["citation"] == f"{codified_citation} note"
+    (op,) = section["unapplied_ops"]
+    assert op["target"] == section["citation"]

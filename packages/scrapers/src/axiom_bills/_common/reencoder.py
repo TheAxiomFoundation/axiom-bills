@@ -30,14 +30,14 @@ Storage and CLI sit in separate modules so we can unit-test the logic.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from typing import Iterable
 
 import yaml
 
-from .citation_scope import is_ancestor, normalize_citation
+from .citation_scope import is_ancestor, is_session_law_note, normalize_citation
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -122,11 +122,19 @@ def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
     """Scope check: can an op targeting `op_target` change a rule
     grounded in `rule_source`?
 
-    Only enforced when both citations are within the same section and
-    comparable — a rule sourced at 32(a) is out of reach of an op
-    striking text in 32(b). Sources in another format (or empty) stay
-    permissive: value-matching alone decides, as before.
+    Notes require an exact citation match. For codified text, scope is
+    only enforced when both citations are comparable and name the same
+    section. For example, an op striking text in 32(b) cannot reach a rule
+    sourced at 32(a).
     """
+    op_is_note = is_session_law_note(op_target)
+    rule_is_note = is_session_law_note(rule_source)
+    if op_is_note or rule_is_note:
+        return (
+            op_is_note
+            and rule_is_note
+            and normalize_citation(op_target) == normalize_citation(rule_source)
+        )
     if not op_target or not rule_source:
         return True
     # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
