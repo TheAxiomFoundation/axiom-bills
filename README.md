@@ -306,6 +306,47 @@ The status-text → normalized-status map lives per-jurisdiction in
 `jurisdictions/<code>/bill/status.py`, covered by
 `tests/test_status_patterns.py` (24 patterns currently green).
 
+### New York's refresh
+
+The first run for a session chooses a feed cursor before it reads the session's
+bill listing. Later runs read the bill update feed with an overlap and append
+newly discovered bills after the saved pending list. The scraper checks page
+offsets against the returned item count, verifies each detail response's base
+print number and session, and writes each validated bill to SQLite as it
+arrives. This uses the initial-load and bounded-poll pattern in the
+[Open Legislation update guide](https://legislation.nysenate.gov/static/docs/html/keeping_up.html).
+
+The refresh workflow gives the scrape a 28-minute budget inside the job's
+60-minute cap, reserving time for setup, hydration and steps after the scrape.
+Requests, including in-flight response reads, use the remaining budget. New
+York starts requests at least 0.1 seconds apart and treats redirect responses
+as errors. Direct and full-matrix dispatches share the same job concurrency
+group for each jurisdiction.
+
+`hydrate-refresh-state` loads each session's checkpoint. The scrape tries
+earlier sessions with pending bills before the current session under the same
+deadline. The workflow calls `push-refresh-state` only after `sync-supabase`
+succeeds. If sync is interrupted after some batches commit, the next dispatch
+can repeat that work from the previous checkpoint. Hydration requires
+`bills.refresh_state`, which is created by the migration that also corrects
+the chamber labels used to match bills during sync.
+
+`scrape` tells the workflow how the run ended:
+
+| Exit | When | What the workflow does |
+|---|---|---|
+| 0 | The run completed its planned work | Syncs and saves the place |
+| 4 | The budget alone ended the scrape after at least one bill was fetched, with work remaining | Syncs, saves the place and warns |
+| 3 | Some bills failed, a later session's plan failed, or the budget ran out after planning and before any bill was fetched | Syncs completed work, saves the place and fails the job |
+| Any other | The run couldn't plan its first session, or hit an unexpected error | Fails the job before sync |
+
+Any terminal 4xx other than a 404 stops the session's fetches, as do three
+other consecutive failures. The scrape ordinarily treats a 404 as a removal
+and retains the stored row. Ten consecutive 404s stop the session and requeue
+those bills, which can happen again if all ten bills were genuinely removed.
+A `--limit` run bypasses the checkpoint. The reported seconds per bill measure
+scrape throughput, including planning, pacing, retries and SQLite writes.
+
 ## Why not OpenStates
 
 OpenStates is a great normalizer but: (a) free-tier rate limits make
