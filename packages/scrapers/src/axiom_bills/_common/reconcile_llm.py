@@ -37,7 +37,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .citation_scope import RELATED_CITATIONS_SQL, normalize_citation
+from .citation_scope import (
+    RELATED_CITATIONS_SQL,
+    is_session_law_note,
+    normalize_citation,
+)
 from .corpus_client import _parent_paths, citation_to_path
 from .db import DEFAULT_DB
 from .reencoder_llm import DEFAULT_MODEL
@@ -256,34 +260,26 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
+    path = citation_to_path(c)
     row = conn.execute(
         """
         SELECT citation, citation_path, heading, body
           FROM corpus_provisions
-         WHERE citation = ? OR citation_path = ?
-        """, (c, c),
+         WHERE citation_path = :path OR citation = :citation
+         ORDER BY citation_path = :path DESC
+         LIMIT 1
+        """, {"path": path or c, "citation": c},
     ).fetchone()
-    if row is None:
-        row = conn.execute(
-            """
-            SELECT citation, citation_path, heading, body
-              FROM corpus_provisions
-             WHERE ? LIKE citation || '%' OR citation LIKE ? || '%'
-             ORDER BY length(citation) DESC LIMIT 1
-            """, (c, c),
-        ).fetchone()
-    if row is None:
-        # corpus_client-style parent fallback on citation_path: the
-        # corpus often stores body text at section granularity, and the
-        # path form sidesteps any residual citation-string drift.
-        path = citation_to_path(c)
-        for try_path in ([path, *_parent_paths(path)] if path else []):
+    if row is None and path is not None:
+        # The corpus may store the text only on a containing provision.
+        # Walk complete path segments to keep the fallback inside the section.
+        for parent_path in _parent_paths(path):
             row = conn.execute(
                 """
                 SELECT citation, citation_path, heading, body
                   FROM corpus_provisions
                  WHERE citation_path = ?
-                """, (try_path,),
+                """, (parent_path,),
             ).fetchone()
             if row is not None:
                 break
@@ -355,11 +351,16 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
+    # A session-law note is a distinct source, even when cited with a
+    # codified section number. Only an exact note encoding can match it.
+    citation_match = (
+        "citation = :target" if is_session_law_note(c) else RELATED_CITATIONS_SQL
+    )
     enc_rows = conn.execute(
         f"""
         SELECT id, repo, citation, file_path
           FROM axiom_encodings
-         WHERE file_path = :target OR {RELATED_CITATIONS_SQL}
+         WHERE file_path = :target OR {citation_match}
         """, {"target": c},
     ).fetchall()
     if not enc_rows:

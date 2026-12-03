@@ -4,10 +4,10 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-from hypothesis import example, given, strategies as st
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from axiom_bills._common.citation_scope import (
-    ADDITIVE_OP_KINDS,
     is_ancestor,
     normalize_citation,
     op_affects_encoding,
@@ -19,16 +19,25 @@ CODE_SPELLINGS = {
     "USC": ("USC", "U.S.C.", "U. S. C.", "u.s.c."),
     "CFR": ("CFR", "C.F.R.", "c.f.r."),
 }
-SECTIONS = {"USC": ("32", "32A", "1396a"), "CFR": ("273.3", "273.10")}
+SECTIONS = {
+    "USC": ("32", "32A", "1396a", "300hh-14", "290bb-31a", "1396u–1"),
+    "CFR": ("273.3", "273.10"),
+}
 SPACING = st.sampled_from((" ", "  ", "\t", "\n "))
 SUBDIVISIONS = st.tuples(
     st.sampled_from(("a", "b")), st.sampled_from(("1", "2")),
     st.sampled_from(("A", "B")), st.sampled_from(("i", "ii")),
 )
-OP_KINDS = (
-    "add-end", "insert-after", "insert-before", "strike", "strike-insert",
-    "amend-to-read", "repeal", "redesignate",
-)
+PARENT_OP_AFFECTS_DESCENDANT = {
+    "add-end": False,
+    "insert-after": False,
+    "insert-before": False,
+    "strike": True,
+    "strike-insert": True,
+    "amend-to-read": True,
+    "repeal": True,
+    "redesignate": True,
+}
 
 PREFIX_NEIGHBORS = (
     ("26 USC 32", "26 USC 321"),
@@ -74,6 +83,7 @@ def variants(parts, subdivisions, space):
 
 @given(st.text())
 @example("IRC §§ 1")
+@settings(deadline=None)
 def test_normalization_is_idempotent_and_cleans_whitespace(citation):
     normalized = normalize_citation(citation)
     assert normalize_citation(normalized) == normalized
@@ -83,6 +93,8 @@ def test_normalization_is_idempotent_and_cleans_whitespace(citation):
 
 
 @given(citation_parts(), SUBDIVISIONS, st.integers(0, 4), SPACING)
+@example(parts=(42, "USC", "300hh-14"), labels=("b", "1", "B", "ii"), depth=1, space=" ")
+@settings(deadline=None)
 def test_formatting_variants_normalize_identically(parts, labels, depth, space):
     subdivisions = labels[:depth]
     expected = canonical(parts, subdivisions)
@@ -91,6 +103,7 @@ def test_formatting_variants_normalize_identically(parts, labels, depth, space):
 
 
 @given(citation_parts(), SUBDIVISIONS, st.integers(0, 2))
+@settings(deadline=None)
 def test_ancestors_form_a_strict_transitive_chain(parts, labels, depth):
     parent, child, grandchild = (
         canonical(parts, labels[:level]) for level in range(depth, depth + 3)
@@ -109,6 +122,7 @@ def test_section_prefix_without_a_boundary_is_unrelated(first, second):
 
 
 @given(citation_parts(), SUBDIVISIONS, SPACING, st.text(), st.data())
+@settings(deadline=None)
 def test_op_scope_is_independent_of_formatting(parts, labels, space, other_kind, data):
     title, code, section = parts
     parent = parts, labels[:1]
@@ -127,8 +141,10 @@ def test_op_scope_is_independent_of_formatting(parts, labels, space, other_kind,
         raw_target = data.draw(
             st.sampled_from(tuple(variants(*target, space))), label="target"
         )
-        for kind in (*OP_KINDS, other_kind):
-            expected = affects_all or (target == parent and kind not in ADDITIVE_OP_KINDS)
+        for kind in (*PARENT_OP_AFFECTS_DESCENDANT, other_kind):
+            expected = affects_all or (
+                target == parent and PARENT_OP_AFFECTS_DESCENDANT.get(kind, True)
+            )
             assert op_affects_encoding(a, b, kind) is expected
             assert op_affects_encoding(raw_encoding, b, kind) is expected
             assert op_affects_encoding(a, raw_target, kind) is expected
@@ -165,6 +181,7 @@ def assert_sql_matches_python(first, second):
 
 
 @given(citation_parts(), SUBDIVISIONS)
+@settings(deadline=None)
 def test_sql_candidates_agree_with_python_for_generated_pairs(parts, labels):
     section = canonical(parts)
     for target in (

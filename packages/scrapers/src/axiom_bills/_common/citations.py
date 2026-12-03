@@ -14,6 +14,14 @@ import re
 from typing import Callable
 
 
+# USC sections may have several letters and a hyphenated suffix. The corpus
+# can use an en dash in that suffix, so allow the hyphen and dash variants.
+NUMBERED_SECTION_PATTERN = r"\d+[a-zA-Z]{0,3}"
+USC_SECTION_PATTERN = (
+    rf"{NUMBERED_SECTION_PATTERN}(?:[-\u2010-\u2015]{NUMBERED_SECTION_PATTERN})?"
+)
+
+
 Extractor = Callable[[str], list[tuple[str, str]]]
 PatternSpec = str | tuple[re.Pattern[str], Callable[[re.Match[str]], str]]
 

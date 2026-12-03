@@ -13,7 +13,6 @@ corpus ships a new version.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import sqlite3
@@ -23,7 +22,8 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .db import connect, DEFAULT_DB
+from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
+from .db import DEFAULT_DB, connect
 
 
 class CorpusUnavailable(RuntimeError):
@@ -70,19 +70,12 @@ class CorpusProvision:
 # 'us/statute/26/213(a)(1)' is the canonical Axiom citation_path. Our
 # extracted citation is '26 USC 213(a)(1)'. Map back and forth.
 USC_CITATION_RE = re.compile(
-    # Section identifier allows lowercase or uppercase letters (up to 3)
-    # and an optional hyphenated suffix — corpus stores rows for
-    # `2 USC 168a`, `42 USC 300hh-14`, etc. The amendment-block
-    # parser produces these forms; the path normalizer must match.
     r"^(?P<title>\d+)\s+USC\s+"
-    # Corpus renders the suffix separator as an en dash in places
-    # ("1396u\u20131"), so accept the whole hyphen/dash family — a citation
-    # we cannot parse here never reaches corpus at all.
-    r"(?P<section>\d+[a-zA-Z]{0,3}(?:[-\u2010-\u2015]\d+[a-zA-Z]{0,3})?)"
+    rf"(?P<section>{USC_SECTION_PATTERN})"
     r"(?P<sub>(?:\([^)]+\))*)$"
 )
 CFR_CITATION_RE = re.compile(
-    r"^(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>\d+[a-zA-Z]{0,3})"
+    rf"^(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>{NUMBERED_SECTION_PATTERN})"
     r"(?P<sub>(?:\([^)]+\))*)$"
 )
 

@@ -44,6 +44,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .citations import USC_SECTION_PATTERN
+
 
 # ────────────────────────────────────────────────────────────────────
 #  Data model
@@ -274,7 +276,7 @@ ACT_TO_TITLE: dict[str, str] = {
 _USC_PAREN_RE = re.compile(
     r"\(\s*(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
     r"(?:Sec\.?\s*|§\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
-    r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?)"
+    rf"(?P<sect>{USC_SECTION_PATTERN})"
     r"(?P<sub>(?:\s*\([^)]+\))*)"
     r"(?:\s+note)?(?:\s+et\s+seq\.?)?\s*\)",
     re.IGNORECASE,
@@ -515,7 +517,7 @@ _SEP_RE = (
 _BLOCK_HEADER_RE = re.compile(
     r"(?P<header>"
     r"(?-i:Section|SECTION)\s+"
-    r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?(?:\([^)]+\))*)"
+    rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
     # Tempered gap: must not bridge across another "Section N" start.
     # Without this, the bill's own enumerator ("SECTION 1. EXTENSION OF
     # ...") swallowed the real header ("Section 48(c)(1)(E) of the
@@ -540,7 +542,7 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l2>[^)]+)\)\s+of\s+)?"
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l3>[^)]+)\)\s+of\s+)?"
     + r"(?-i:section|Section|SECTION)\s+"
-    + r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?(?:\([^)]+\))*)"
+    + rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
     # Same tempered gap as _BLOCK_HEADER_RE — never bridge a "Section N".
     + r"(?:(?!(?-i:Section|SECTION)\s+\d).){0,200}?"
     + r")"
@@ -1210,7 +1212,6 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
 
         # If the header itself says "is amended to read as follows: ___",
         # the whole block is a single amend-to-read op.
-        atr = _AMEND_TO_READ_RE.search(bill_text[m.start():end])
         if "to read as follows" in m.group(0).lower():
             quoted = _take_quoted(body.lstrip(": \n"))
             if quoted:

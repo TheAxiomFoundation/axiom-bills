@@ -22,12 +22,22 @@ from __future__ import annotations
 
 import re
 
+from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
+
 
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
 
-_NUMBERED_CITATION = re.compile(
-    r"^(\d+) *(U\.? *S\.? *C\.?|C\.? *F\.? *R\.?) *"
-    r"(\d+(?:\.\d+)*[A-Za-z]?)((?: *\( *[0-9A-Za-z]+ *\))*)",
+_CODE_PREFIX = re.compile(
+    r"^(\d+) *(U\.? *S\.? *C\.?|C\.? *F\.? *R\.?)(?=$|[\d .,;:])",
+    re.IGNORECASE,
+)
+_SUBDIVISIONS = r"((?: *\( *[0-9A-Za-z]+ *\))*)"
+_NUMBERED_SECTION = {
+    "USC": re.compile(rf"({USC_SECTION_PATTERN}){_SUBDIVISIONS}"),
+    "CFR": re.compile(rf"((?:\d+\.)*{NUMBERED_SECTION_PATTERN}){_SUBDIVISIONS}"),
+}
+_SESSION_LAW_NOTE = re.compile(
+    rf"^\d+ USC {USC_SECTION_PATTERN}(?: *\([^)]+\))* +note\b",
     re.IGNORECASE,
 )
 # The Internal Revenue Code is codified verbatim as Title 26.
@@ -58,16 +68,28 @@ def normalize_citation(citation: str) -> str:
         return citation
     out = re.sub(r"\s+", " ", citation.replace("§", " ")).strip()
     out = _IRC_SECTION.sub("26 USC ", out)
-    match = _NUMBERED_CITATION.match(out)
-    if not match:
+    prefix = _CODE_PREFIX.match(out)
+    if prefix is None:
         return out
 
-    title, spelling, section, subdivisions = match.groups()
+    title, spelling = prefix.groups()
     code = spelling.replace(".", "").replace(" ", "").upper()
-    suffix = out[match.end():]
+    normalized = f"{title} {code}"
+    suffix = out[prefix.end():]
+    section_citation = suffix.lstrip()
+    match = _NUMBERED_SECTION[code].match(section_citation)
+    if match is not None:
+        section, subdivisions = match.groups()
+        normalized += f" {section}{subdivisions.replace(' ', '')}"
+        suffix = section_citation[match.end():]
     if suffix.strip() in (".", ",", ";", ":"):
         suffix = ""
-    return f"{title} {code} {section}{subdivisions.replace(' ', '')}{suffix}"
+    return normalized + suffix
+
+
+def is_session_law_note(citation: str) -> bool:
+    """Whether a normalized USC citation names a session-law note."""
+    return _SESSION_LAW_NOTE.match(citation) is not None
 
 
 def is_ancestor(ancestor: str, descendant: str) -> bool:
