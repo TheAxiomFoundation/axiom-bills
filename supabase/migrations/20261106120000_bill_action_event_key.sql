@@ -4,10 +4,9 @@
 -- index holds any other writer to the same rule. It hashes the text because action
 -- text can outgrow a btree entry.
 --
--- On production, supabase/manual/bill_action_cleanup.sql adds this index to the
--- table it builds, and this file then does nothing. Building it on the table with
--- the old copies would run for hours and then fail on the first copy, so this file
--- refuses a table that size.
+-- The manual cleanup builds this index on the replacement table. If the index
+-- is absent, the migration uses the estimated row count as a guard before
+-- attempting to build it. Event duplicates would prevent the index from building.
 
 do $$
 begin

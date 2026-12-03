@@ -3,8 +3,7 @@
 Each CI refresh starts from an empty SQLite that gives every bill a new random
 id. The old fingerprint hashed that id, so the sync's unique key
 (bill_id, fingerprint) never matched and every run stored another copy of every
-action: about 125 million rows for about 1.3 million actions. Maryland added a second
-way in: it dated two actions with the time the state wrote its feed.
+action. Maryland also used the feed snapshot time to date two actions.
 
 These properties hold for every input:
 
@@ -18,6 +17,7 @@ These properties hold for every input:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -527,7 +527,7 @@ def _dashed(value):
 
 @dataclass
 class FakeRest:
-    """Enough of PostgREST for sync(): in.() filters, Range pages, upserts.
+    """Enough of PostgREST for sync(): filters, Range pages, writes.
 
     An upsert sets only the columns in its payload, and a new row takes the
     column defaults for the rest. test_bill_action_postgrest.py checks that
@@ -537,6 +537,7 @@ class FakeRest:
     tables: dict[str, list[dict]] = field(default_factory=dict)
     clock: datetime = datetime(2026, 11, 6, tzinfo=UTC)
     posts: dict[str, int] = field(default_factory=dict)
+    patches: list[tuple[str, dict]] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         table = request.url.path.rsplit("/", 1)[-1]
@@ -547,6 +548,14 @@ class FakeRest:
             self.posts[table] = self.posts.get(table, 0) + 1
             self._upsert(request, table, rows)
             return httpx.Response(201)
+        if request.method == "PATCH":
+            update = json.loads(request.content)
+            self.patches.append((table, update))
+            for row in rows:
+                if all(row[c] == _dashed(v.removeprefix("eq."))
+                       for c, v in request.url.params.multi_items()):
+                    row.update(update)
+            return httpx.Response(204)
         if request.method == "DELETE":
             return httpx.Response(204)
         raise AssertionError(f"unexpected {request.method}")
@@ -575,7 +584,8 @@ class FakeRest:
                 None,
             )
             if match is not None:
-                match.update(incoming)
+                if "resolution=ignore-duplicates" not in request.headers.get("Prefer", ""):
+                    match.update(incoming)
                 continue
             self.clock += timedelta(seconds=1)
             rows.append({"id": str(uuid.uuid4()), "ingested_at": self.clock.isoformat(), **incoming})
@@ -681,6 +691,9 @@ def test_a_metadata_fix_updates_the_row_in_place(tmp_path, rest) -> None:
     original = before[changed[0]["fingerprint"]]
     assert changed[0]["id"] == original["id"]
     assert changed[0]["ingested_at"] == original["ingested_at"]
+    assert rest.patches == [("bill_actions", {
+        "chamber": "lower", "normalized_status": None, "source_url": "https://example.test/fixed",
+    })]
 
 
 def test_a_ci_run_adds_nothing_to_actions_held_in_old_copies(tmp_path, rest) -> None:
@@ -722,6 +735,87 @@ def test_maryland_adds_nothing_when_only_the_feed_time_moves(tmp_path, rest) -> 
     assert datetime.fromisoformat(passed[0]["occurred_at"]) == datetime(
         2026, 2, 4, 17, 45, 8, 947000, tzinfo=timezone.utc
     )
+
+
+def test_a_long_lived_sqlite_recovers_a_maryland_snapshot_after_cleanup(rest) -> None:
+    def snapshot(day: int) -> BillAction:
+        bill = parse_maryland({
+            "BillNumber": "HB1", "PassedByMGA": True,
+            "StatusCurrentAsOf": f"2026-06-0{day}T12:00:03",
+        }, "2026", 2026)
+        assert bill is not None
+        assert len(bill.actions) == 1
+        return bill.actions[0]
+
+    first, legacy, latest = [snapshot(day) for day in (1, 2, 3)]
+    text = first.action_text
+    remote = _stored(
+        first.occurred_at.isoformat(), text,
+        fingerprint=action_fingerprint(first.occurred_at, text, undated=True),
+        chamber="lower", normalized_status="enrolled",
+    )
+    rest.tables["bill_actions"] = [remote.copy()]
+
+    local = _local_actions_table()
+    local_id = "2" * 32
+    local.execute("""
+        INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)
+        VALUES (?, 'us-md', 'session', 'lower', 'HB1', 'https://example.test/hb1')
+    """, (local_id,))
+    bills_db._insert_actions(local, local_id, [legacy])
+    old_hash = hashlib.sha256((local_id + legacy.occurred_at.isoformat() + text).encode()).hexdigest()
+    local.execute("UPDATE bill_actions SET fingerprint = ?", (old_hash,))
+    bills_db._insert_actions(local, local_id, [latest])
+
+    with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
+
+    assert rest.posts == {}
+    assert rest.patches == []
+    assert rest.tables["bill_actions"] == [remote]
+
+    bill = parse_maryland({
+        "BillNumber": "HB1", "StatusCurrentAsOf": "2026-06-03T12:00:03",
+        "ReportDateHouseOfOrigin": "2026-06-02T12:00:04", "ReportActionHouseOfOrigin": text,
+    }, "2026", 2026)
+    assert bill is not None
+    [milestone] = bill.actions
+    assert not milestone.undated
+    bills_db._insert_actions(local, local_id, [milestone])
+
+    with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 1
+
+    saved_snapshot, saved_milestone = rest.tables["bill_actions"]
+    assert saved_snapshot == remote
+    assert saved_milestone["fingerprint"] == action_fingerprint(milestone.occurred_at, text)
+    assert datetime.fromisoformat(saved_milestone["occurred_at"]) == milestone.occurred_at
+
+
+def test_two_stale_insert_plans_keep_the_first_maryland_snapshot(rest) -> None:
+    first = _local_actions_table()
+    later = _local_actions_table()
+    for db, day in ((first, 1), (later, 2)):
+        bills_db._insert_actions(db, BILL, [BillAction(
+            occurred_at=datetime(2026, 6, day, tzinfo=UTC), action_text="Passed", undated=True,
+        )])
+
+    def read_before_first_insert(request: httpx.Request) -> httpx.Response:
+        stale_response = rest(request)
+        assert request.method == "GET" or request.method == "POST"
+        if request.method == "GET":
+            assert stale_response.json() == []
+            with supabase_sync._client() as client:
+                assert supabase_sync._sync_actions(client, first, {}) == 1
+        return stale_response
+
+    with httpx.Client(transport=httpx.MockTransport(read_before_first_insert),
+                      base_url="http://rest.test/rest/v1") as client:
+        supabase_sync._sync_actions(client, later, {})
+
+    assert rest.posts["bill_actions"] == 2
+    assert len(rest.tables["bill_actions"]) == 1
+    assert rest.tables["bill_actions"][0]["occurred_at"] == "2026-06-01T00:00:00+00:00"
 
 
 @pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Tokyo"])

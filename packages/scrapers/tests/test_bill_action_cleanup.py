@@ -27,7 +27,7 @@ import importlib.util
 import json
 import re
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -98,8 +98,9 @@ class Cleanup:
     def step(self, step: str, **options):
         return driver.run_step(self.connection, step, say=lambda _: None, **options)
 
-    def through_build(self, **options) -> None:
+    def through_build(self, *, snapshot_ids: Iterable[str] = (), **options) -> None:
         self.step("install")
+        _record_snapshot_evidence(self.database, snapshot_ids)
         self.step("prepare")
         self.step("copy", **options)
         self.step("build")
@@ -136,7 +137,7 @@ def _owned_by_a_plain_role(database: Database) -> Cleanup:
 
 
 def _old_table_in(database: Database) -> Cleanup:
-    """Give the database the state production holds before the cleanup."""
+    """Create the schema expected by prepare, before the event key is added."""
     database.run(f"""
         drop index if exists bills.bill_actions_event_key;
         insert into bills.jurisdictions (code, name, level, source_url) values
@@ -187,6 +188,8 @@ class Copy:
     chamber: str | None = None
     status: str | None = None
     url: str | None = None
+    proven_snapshot: bool = False
+    fingerprint: str | None = None
 
 
 FIRST_REFRESH = datetime(2026, 6, 2, tzinfo=UTC)
@@ -195,7 +198,7 @@ PADDING = "x" * 1500
 
 
 def _store(database: Database, copies: list[Copy]) -> list[str]:
-    """Insert in order, each under a bare hash as the old sync did. Returns the ids."""
+    """Insert in order, using a bare hash by default. Return the row IDs."""
     if not copies:
         return []
     rows = ",\n".join(
@@ -206,7 +209,7 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
             _sql_text(copy.text),
             f"{_sql_text(copy.status)}::bills.normalized_status",
             _sql_text(f"{copy.url}{PADDING}" if copy.url else None),
-            f"md5('{place}') || md5('{place}')",
+            _sql_text(copy.fingerprint) if copy.fingerprint is not None else f"md5('{place}') || md5('{place}')",
             _sql_text((FIRST_REFRESH + timedelta(hours=copy.hours_in)).isoformat()) + "::timestamptz",
         ]) + ")"
         for place, copy in enumerate(copies)
@@ -222,8 +225,14 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
     return out.split()
 
 
-def _snapshot_stamp(moment: datetime) -> bool:
-    return moment.second != 0 or moment.microsecond != 0
+def _record_snapshot_evidence(database: Database, ids: Iterable[str]) -> None:
+    rows = ", ".join(f"({_sql_text(row_id)})" for row_id in ids)
+    if rows:
+        database.run(f"insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values {rows}")
+
+
+def _snapshot_ids(copies: list[Copy], ids: list[str]) -> Iterator[str]:
+    return (row_id for copy, row_id in zip(copies, ids, strict=True) if copy.proven_snapshot)
 
 
 def _model(copies: list[Copy], ids: list[str]) -> list[dict]:
@@ -233,7 +242,7 @@ def _model(copies: list[Copy], ids: list[str]) -> list[dict]:
     """
     kept: dict[tuple, dict] = {}
     for copy, row_id in zip(copies, ids, strict=True):
-        undated = copy.bill == MARYLAND and _snapshot_stamp(copy.occurred)
+        undated = copy.proven_snapshot
         moment = action_instant(copy.occurred)
         key = (copy.bill, copy.text) if undated else (copy.bill, moment, copy.text)
         stored = FIRST_REFRESH + timedelta(hours=copy.hours_in)
@@ -356,8 +365,8 @@ def fingerprint_database(
 
 # --- What the cleanup keeps ----------------------------------------------------
 
-# A small pool, so copies of one action come up often. Times on the minute count
-# as real dates in Maryland, and the rest as the feed's snapshot times.
+# A small pool, so copies of one action come up often. Mark the synthetic
+# Maryland snapshots with their source evidence.
 DAYS = [datetime(2026, 1, day, tzinfo=UTC) for day in (5, 6)]
 HEARING = [datetime(2026, 1, 20, 13, tzinfo=UTC)]
 STAMPS = [
@@ -365,6 +374,7 @@ STAMPS = [
     datetime(2026, 6, 3, 8, 1, 44, 947000, tzinfo=UTC),
     datetime(2026, 8, 13, 10, 15, 9, 30000, tzinfo=UTC),
     datetime(2026, 7, 1, 2, 3, 4, tzinfo=UTC),
+    datetime(2026, 6, 4, 10, 15, tzinfo=UTC),
 ]
 pool_moments = st.sampled_from(DAYS + HEARING + STAMPS)
 pool_texts = st.sampled_from(["Introduced", "Passed by the General Assembly", "Signed"]) | free_text
@@ -380,7 +390,8 @@ copies_of_actions = st.lists(
     max_size=40,
 ).map(lambda rows: [
     # In the order they arrive, so heap order and ingest order agree.
-    Copy(bill, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url)
+    Copy(bill, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url,
+         proven_snapshot=bill == MARYLAND and moment in STAMPS)
     for place, (bill, moment, text, chamber, status, url) in enumerate(rows)
 ])
 
@@ -397,7 +408,7 @@ def test_the_kept_rows_match_the_model(
     with _fresh_old_table(replayable, bills_schema) as cleanup:
         ids = _store(cleanup.database, copies)
 
-        cleanup.through_verify(pages=pages)
+        cleanup.through_verify(pages=pages, snapshot_ids=_snapshot_ids(copies, ids))
         status = cleanup.step("status")
         problems = cleanup.step("problems")
         cleanup.step("swap")
@@ -429,17 +440,17 @@ def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
 def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
     copies = [
         Copy(MARYLAND, DAYS[0], "First reading", hours_in=0),
-        Copy(MARYLAND, STAMPS[0], "Passed by the General Assembly", hours_in=0),
+        Copy(MARYLAND, STAMPS[0], "Passed by the General Assembly", hours_in=0, proven_snapshot=True),
         Copy(MARYLAND, DAYS[0], "First reading", hours_in=1),
-        Copy(MARYLAND, STAMPS[1], "Passed by the General Assembly", hours_in=1),
-        Copy(MARYLAND, STAMPS[2], "Passed by the General Assembly", hours_in=2),
-        # The same stamps in another state are real times, so they stay.
+        Copy(MARYLAND, STAMPS[1], "Passed by the General Assembly", hours_in=1, proven_snapshot=True),
+        Copy(MARYLAND, STAMPS[2], "Passed by the General Assembly", hours_in=2, proven_snapshot=True),
+        # These rows carry no snapshot evidence.
         Copy(OTHER, STAMPS[0], "Work Session held.", hours_in=0),
         Copy(OTHER, STAMPS[1], "Work Session held.", hours_in=1),
     ]
-    _store(old_table.database, copies)
+    ids = _store(old_table.database, copies)
 
-    old_table.through_verify()
+    old_table.through_verify(snapshot_ids=_snapshot_ids(copies, ids))
     old_table.step("swap")
 
     rows = _parsed(old_table.actions())
@@ -454,6 +465,100 @@ def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
     assert by_bill[OTHER] == [("Work Session held.", STAMPS[0]), ("Work Session held.", STAMPS[1])]
     passed = next(r for r in rows if r["action_text"].startswith("Passed"))
     assert passed["fingerprint"] == action_fingerprint(STAMPS[0], passed["action_text"], undated=True)
+
+
+@pytest.mark.parametrize("current_fingerprints", [False, True], ids=["legacy", "explicit"])
+@pytest.mark.parametrize("collapse", [False, True], ids=["preserved", "collapsed"])
+def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
+    old_table, current_fingerprints, collapse,
+) -> None:
+    bill = parse_maryland({
+        **MARYLAND_ROW,
+        "ReportDateHouseOfOrigin": "2026-02-02T12:00:03",
+        "ReportActionHouseOfOrigin": "Amended",
+        "SecondReadingDateHouseOfOrigin": "2026-02-03T12:00:04",
+        "SecondReadingActionHouseOfOrigin": "Amended",
+    }, "2026", 2026)
+    assert bill is not None
+    amended = [action for action in bill.actions if action.action_text == "Amended"]
+    assert len(amended) == 2 and all(not action.undated for action in amended)
+    expected = {action_fingerprint(action.occurred_at, action.action_text) for action in amended}
+    _store(old_table.database, [
+        Copy(
+            MARYLAND, action.occurred_at, action.action_text,
+            fingerprint=action_fingerprint(action.occurred_at, action.action_text)
+            if current_fingerprints else None,
+        )
+        for action in amended
+    ])
+    old_table.through_build()
+
+    if collapse:
+        # Simulate the earlier cleanup's single u1 row at the first date.
+        earlier, later = sorted(action_instant(action.occurred_at) for action in amended)
+        undated = action_fingerprint(earlier, "Amended", undated=True)
+        old_table.database.run(f"""
+            delete from {NEW} where occurred_at = {_sql_text(later.isoformat())}::timestamptz;
+            update {NEW} set fingerprint = {_sql_text(undated)};
+        """)
+        assert old_table.step("verify")["rows_missing"] == 2
+        with pytest.raises(RuntimeError, match="verify found 2 rows"):
+            old_table.step("swap")
+    else:
+        assert old_table.step("verify")["rows_missing"] == 0
+        old_table.step("swap")
+        assert {row["fingerprint"] for row in old_table.actions()} == expected
+
+
+def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> None:
+    moment = STAMPS[0]
+    text = "Passed by the General Assembly"
+    dated = action_fingerprint(moment, text)
+    _store(old_table.database, [
+        Copy(MARYLAND, moment, text, fingerprint=dated),
+        Copy(MARYLAND, moment, text, fingerprint=action_fingerprint(moment, text, undated=True)),
+    ])
+
+    old_table.through_verify()
+    assert old_table.step("status")["rows_missing"] == 0
+    old_table.step("swap")
+
+    assert [row["fingerprint"] for row in old_table.actions()] == [dated]
+
+
+def test_prepare_rejects_dated_rows_as_legacy_snapshot_evidence(old_table) -> None:
+    ids = _store(old_table.database, [
+        Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=action_fingerprint(STAMPS[0], "Amended")),
+    ])
+    old_table.step("install")
+    _record_snapshot_evidence(old_table.database, ids)
+
+    with pytest.raises(RuntimeError, match="snapshot evidence must reference a legacy Maryland action"):
+        old_table.step("prepare")
+
+
+def test_prepared_cleanup_freezes_snapshot_evidence(old_table) -> None:
+    ids = _store(old_table.database, [Copy(MARYLAND, STAMPS[0], "A status snapshot")])
+    old_table.step("install")
+    _record_snapshot_evidence(old_table.database, ids)
+    old_table.step("prepare")
+
+    with pytest.raises(PsqlError, match="snapshot evidence is frozen"):
+        _record_snapshot_evidence(old_table.database, ids)
+    with pytest.raises(PsqlError, match="snapshot evidence is frozen"):
+        old_table.database.run("truncate bill_action_cleanup.legacy_snapshot_rows")
+
+    old_table.step("abort")
+    assert old_table.database.run("select count(*) from bill_action_cleanup.legacy_snapshot_rows") == "0"
+
+
+def test_install_refuses_to_resume_the_previous_snapshot_ledger(old_table) -> None:
+    old_table.step("install")
+    old_table.step("prepare")
+    old_table.database.run("create table bill_action_cleanup.undated_bills (bill_id uuid primary key)")
+
+    with pytest.raises(RuntimeError, match="previous cleanup is active"):
+        old_table.step("install")
 
 
 def test_the_latest_ingest_wins_within_a_batch_even_when_the_heap_disagrees(old_table) -> None:
@@ -670,6 +775,23 @@ def test_a_bill_delete_fails_loudly_while_the_old_table_stays(old_table) -> None
         old_table.database.run(f"delete from bills.bills where id = '{OTHER}'")
 
 
+@pytest.mark.parametrize("write", [
+    "delete from bills.bill_actions",
+    "truncate bills.bill_actions",
+    "update bills.bill_actions set occurred_at = occurred_at + interval '1 day'",
+])
+def test_the_replacement_refuses_destructive_writes_until_finish(old_table, write) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
+    old_table.step("swap")
+    before = old_table.actions()
+
+    with pytest.raises(PsqlError, match="frozen"):
+        old_table.database.as_role("service_role", write)
+
+    assert old_table.actions() == before
+
+
 # --- Who can read what ---------------------------------------------------------
 
 
@@ -718,6 +840,9 @@ def test_the_api_reads_the_same_actions_through_every_step(old_table, role) -> N
     assert read() == before
 
 
+ROLLBACK_TRIGGERS = ["bill_actions_freeze_destructive", "bill_actions_record_post_swap_write"]
+
+
 def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     before = _catalog(old_table.database)
@@ -728,6 +853,8 @@ def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table) -> No
     after = _catalog(old_table.database)
     event_key = after["indexes"].pop("bill_actions_event_key")
     assert "md5(action_text)" in event_key and "UNIQUE" in event_key
+    assert after["triggers"] == ROLLBACK_TRIGGERS
+    after["triggers"] = []
     assert after == before
 
 
@@ -757,6 +884,24 @@ BREAKS = {
     "an extra index": (f"create index stray on {NEW} (source_url)", "indexes only on the new table"),
     "a missing primary key": (f"alter table {NEW} drop constraint bill_actions_pkey", "constraints missing"),
     "a missing foreign key": (f"alter table {NEW} drop constraint bill_actions_bill_id_fkey", "constraints missing"),
+    "a missing fingerprint key": (
+        f"alter table {NEW} drop constraint bill_actions_bill_id_fingerprint_key",
+        "missing or invalid keys on the new table: bill_actions_bill_id_fingerprint_key",
+    ),
+    "a missing event key": (
+        "drop index bill_action_cleanup.bill_actions_event_key",
+        "missing or invalid keys on the new table: bill_actions_event_key",
+    ),
+    "a deferrable fingerprint key": (
+        f"alter table {NEW} drop constraint bill_actions_bill_id_fingerprint_key,"
+        " add constraint bill_actions_bill_id_fingerprint_key unique (bill_id, fingerprint) deferrable",
+        "missing or invalid keys on the new table: bill_actions_bill_id_fingerprint_key",
+    ),
+    "an event key with different columns": (
+        "drop index bill_action_cleanup.bill_actions_event_key;"
+        f"create unique index bill_actions_event_key on {NEW} (bill_id, occurred_at)",
+        "missing or invalid keys on the new table: bill_actions_event_key",
+    ),
     "an extra constraint": (f"alter table {NEW} add constraint stray check (action_text <> '')",
                             "constraints only on the new table"),
     "an extra column": (f"alter table {NEW} add column stray text", "columns differ"),
@@ -832,8 +977,8 @@ def test_verify_finds_an_action_the_new_table_lost(old_table) -> None:
 
 
 def test_verify_finds_a_maryland_row_dated_after_the_old_one(old_table) -> None:
-    _store(old_table.database, [Copy(MARYLAND, STAMPS[0], "Passed")])
-    old_table.through_build()
+    snapshots = _store(old_table.database, [Copy(MARYLAND, STAMPS[0], "Passed")])
+    old_table.through_build(snapshot_ids=snapshots)
     old_table.database.run(f"update {NEW} set occurred_at = occurred_at + interval '1 day'")
 
     assert old_table.step("verify")["rows_missing"] == 1
@@ -903,6 +1048,36 @@ def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
     assert _rows_exactly(old_table.database) == rows
 
 
+def test_swap_back_preserves_post_swap_inserts_and_metadata_changes(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=i) for i in range(2)])
+    original = {row["id"]: row for row in old_table.actions()}
+    old_table.through_verify()
+    old_table.step("swap")
+    (kept,) = old_table.actions()
+    fingerprint = action_fingerprint(DAYS[1], "Referred")
+    updated_url = "https://example.test/updated"
+    new_id = old_table.database.run(f"""
+        set role service_role;
+        insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
+        values ('{OTHER}', '{DAYS[1].isoformat()}', 'Referred', '{fingerprint}')
+        returning id
+    """)
+    old_table.database.run(f"""
+        set role service_role;
+        update bills.bill_actions set source_url = '{updated_url}'
+        where id in ('{kept["id"]}', '{new_id}')
+    """)
+    new_row = next(row for row in old_table.actions() if row["id"] == new_id)
+
+    old_table.step("swap-back")
+    old_table.step("abort")
+    _rebuild_the_unique_index(old_table.database)
+
+    original[kept["id"]]["source_url"] = updated_url
+    original[new_id] = new_row
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
 def test_abort_refuses_after_the_swap(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
@@ -920,6 +1095,8 @@ def test_finish_leaves_only_the_new_table(old_table) -> None:
 
     assert old_table.step("finish") == {"rows_now": 1}
 
+    assert catalog["triggers"] == ROLLBACK_TRIGGERS
+    catalog["triggers"] = []
     assert _catalog(old_table.database) == catalog
     assert old_table.database.run(
         "select count(*) from pg_namespace where nspname in ('bill_action_cleanup', 'bill_action_cleanup_old')"
@@ -1030,8 +1207,9 @@ def test_the_migration_leaves_a_cleaned_table_alone(old_table) -> None:
 
 
 def test_the_migration_refuses_a_table_still_holding_its_copies(old_table) -> None:
+    # Synthetic estimate just above the migration's size guard.
     old_table.database.run(
-        "update pg_class set reltuples = 122000000 where oid = 'bills.bill_actions'::regclass"
+        "update pg_class set reltuples = 6000000 where oid = 'bills.bill_actions'::regclass"
     )
 
     with pytest.raises(PsqlError, match="still holds its old copies"):
@@ -1085,17 +1263,27 @@ def test_a_maryland_sync_after_the_swap_adds_nothing(
         assert bill is not None
         return bill
 
-    # Three runs of the old sync, as production holds them.
+    # Simulate three runs of the old sync.
+    stamps = ["2026-02-04T17:45:08.947", "2026-02-05T09:12:44.103", "2026-02-06T08:01:02.500"]
+    scrapes = [scrape(stamp) for stamp in stamps]
     with monkeypatch.context() as old_code:
         old_code.setattr(supabase_sync, "_sync_actions", _old_sync_actions)
-        for run, stamp in enumerate(
-            ["2026-02-04T17:45:08.947", "2026-02-05T09:12:44.103", "2026-02-06T08:01:02.500"]
-        ):
-            _ci_run(tmp_path, [scrape(stamp)], f"old-{run}", jurisdiction="us-md")
-    actions = len(scrape("2026-02-04T17:45:08.947").actions)
-    assert len(live_rest.actions()) == 3 * actions
+        for run, bill in enumerate(scrapes):
+            _ci_run(tmp_path, [bill], f"old-{run}", jurisdiction="us-md")
+    actions = len(scrapes[0].actions)
+    stored = live_rest.actions()
+    assert len(stored) == len(scrapes) * actions
+    proven_events = {
+        (action_instant(action.occurred_at), action.action_text)
+        for bill in scrapes for action in bill.actions if action.undated
+    }
+    snapshot_ids = [
+        row["id"] for row in stored
+        if (datetime.fromisoformat(row["occurred_at"]), row["action_text"]) in proven_events
+    ]
+    assert len(snapshot_ids) == sum(action.undated for bill in scrapes for action in bill.actions)
     cleanup = _owned_by_a_plain_role(live_rest.database)
-    cleanup.through_verify()
+    cleanup.through_verify(snapshot_ids=snapshot_ids)
     cleanup.step("swap")
     kept = live_rest.actions()
     assert len(kept) == actions

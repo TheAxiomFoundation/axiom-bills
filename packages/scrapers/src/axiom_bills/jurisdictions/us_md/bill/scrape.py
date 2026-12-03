@@ -1,6 +1,6 @@
 """Maryland bill scraper.
 
-Maryland publishes an hourly open legislative data JSON file for each
+Maryland publishes an open legislative data JSON file for each
 regular session. It includes bill metadata, current status, subjects,
 sponsors, and enough dated milestones to build a useful action history.
 
@@ -154,10 +154,8 @@ def _parse_datetime(raw) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        # The feed's times carry no zone, and astimezone would read them in the
-        # machine's. The refresh runs on UTC machines, so every stored Maryland
-        # action reads them as UTC. An action's identity includes its moment, so
-        # any other reading would store each dated action again.
+        # Interpret zone-less times as UTC, matching a scrape on a UTC runner.
+        # This keeps the dated identity independent of the machine's time zone.
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(ET)

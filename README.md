@@ -155,22 +155,25 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
-`bills.bill_actions` holds one row per action on a bill: the same moment and
-text, or the same text where the source gives no date. The sync writes only the
-differences, so a repeat sync writes nothing and a stored row keeps the time we
-first stored it. `packages/scrapers/tests/test_bill_action_identity.py` states
+Once the manual cleanup is complete, `bills.bill_actions` holds one row per
+action identity on a bill. Dated actions use the moment and text. Actions known
+to come from an undated snapshot use text alone. Legacy rows without evidence
+of a snapshot retain their moment and text. The sync writes only differences,
+so a repeat sync writes nothing and a stored row keeps the time we first stored
+it. `packages/scrapers/tests/test_bill_action_identity.py` states
 these rules as properties. `test_bill_action_postgrest.py` and two tests in
 `test_bill_action_cleanup.py` check them on whole syncs through real PostgREST,
 and also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
 it they skip, except when `CI` is set, where they fail. CI downloads PostgREST
 v14.18.
 
-Refreshes before November 2026 stored another copy of every action on each run.
-`supabase/manual/bill_action_cleanup.py` removes those copies from a
-database that holds them: it builds a new table in batches, checks it and swaps
-it in, with a way back at each step. Migrations don't run it, and its docstring
-lists the commands. Run it before re-enabling the refresh crons, because reading
-the old copies is what timed those out.
+Earlier refreshes hashed a new local bill ID on each run, so each run could
+store another copy of an action already in Supabase. The manual runbook in
+`supabase/manual/bill_action_cleanup.py` builds a replacement table in batches,
+verifies it and swaps it in. Until cleanup is complete, reads can still time
+out on databases with many copies. A timeout stops the sync at the failing
+group. Earlier groups may already have written their actions. Both refresh
+workflows use manual dispatch, and cleanup is a separate manual operation.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
@@ -248,7 +251,7 @@ is a no-op — LLM proposals survive. When an engrossed/enrolled text
 changes the ops, the variant recomputes, the stale proposal is cleared
 with a note, and the next `propose-llm-variants` re-drafts it.
 
-The hourly federal refresh workflow runs the whole chain (it checks out
+The federal refresh workflow runs the whole chain (it checks out
 rulespec-us and indexes it each run). Downstream consumers read the
 `bills.current_rule_patches` view in Supabase (latest patched YAML per
 bill/file with bill status attached) or use `export-variants` locally.
@@ -266,8 +269,8 @@ row per bill × citation × reason) from three staleness signals:
   the baseline encoding itself is stale.
 
 Rows are enqueue-once: a later scan never resurrects an existing row,
-so a dismissed row stays dismissed. CI runs the enqueue-only scan
-hourly; the pending count surfaces on the bill page ("N citations
+so a dismissed row stays dismissed. The federal refresh runs the enqueue-only
+scan. The pending count surfaces on the bill page ("N citations
 queued for re-encode").
 
 Running the queue is local and human-gated:
@@ -324,7 +327,7 @@ mapping per state — that's what determines when Pipeline B fires the
 ## Status
 
 Prototype, but broad: the registry wires federal plus all 51
-state-level jurisdictions (50 states + DC), and the hourly federal
+state-level jurisdictions (50 states + DC), and the manual federal
 refresh runs the full encoding loop in CI. Schema and scraper base
 class are stable enough that tuning a jurisdiction is a per-directory
 change under `jurisdictions/<code>/`.

@@ -8,8 +8,11 @@ explains the steps and how to reverse them.
 Before you start:
 - Confirm no refresh is running, and hold off starting one until the swap:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
-- Note the disk: Studio's Compute and Disk page, or the Management API's
-  /config/disk/util. prepare frees 17 GB of it.
+- After swap, refreshes can insert actions and update metadata. Until finish,
+  deletions, including cascades from bills, and changes to stored action
+  identities or first-seen timestamps are blocked so swap-back can reconcile
+  writes to the original table.
+- Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
 environment):
@@ -45,8 +48,7 @@ from pathlib import Path
 SQL_FILE = Path(__file__).with_name("bill_action_cleanup.sql")
 
 REBUILD_UNIQUE_INDEX = """\
--- Run these over a direct connection, one at a time, before any sync writes. On the
--- full table they take hours, and the sort can cross the disk's 90% line.
+-- Run these over a direct connection, one at a time, before any sync writes.
 set statement_timeout = 0;
 create unique index concurrently bill_actions_bill_id_fingerprint_key
   on bills.bill_actions (bill_id, fingerprint);
@@ -203,7 +205,7 @@ def run_step(
         return database.call("select bill_action_cleanup.swap()")
     if step == "swap-back":
         status = database.call("select bill_action_cleanup.swap_back()")
-        say("The old table refuses writes until you run abort, which drops the new table.")
+        say("Post-swap writes are reconciled. Run abort and rebuild the original table's unique key before refreshing.")
         return status
     if step == "abort":
         status = database.call("select bill_action_cleanup.abort()")

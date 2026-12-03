@@ -5,8 +5,8 @@ file checks what the stand-in assumes, and that these tests can see the bug:
 
 - Two runs of the old sync store every action twice.
 - A repeat run of the new sync touches no row: id, ingested_at and xmin stay put.
-- A payload without id and ingested_at takes their defaults on insert and leaves
-  them alone on conflict.
+- An insert takes the defaults for id and ingested_at, and a metadata update keeps
+  them. A concurrent insert with the same key leaves the first row intact.
 - A read pages past PostgREST's 1,000-row limit.
 
 These tests need the Postgres URL the row-level security tests use, plus the
@@ -39,7 +39,7 @@ from axiom_bills._common import supabase_sync
 from axiom_bills._common.models import BillAction
 from axiom_bills.jurisdictions.us_md.bill.scrape import parse_bill as parse_maryland
 
-from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run
+from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run, _scraped
 from .test_supabase_row_level_security import (
     IN_CI,
     MIGRATIONS,
@@ -99,7 +99,7 @@ def live_rest(
             pytest.fail("CI is set, but AXIOM_BILLS_TEST_POSTGREST isn't, so these checks can't run")
         pytest.skip("AXIOM_BILLS_TEST_POSTGREST is not set")
     database = replayable.create_database(template=bills_schema)
-    # Production holds the old table, without the key that only the cleanup adds.
+    # Simulate the schema before the cleanup adds the event key.
     database.run("drop index if exists bills.bill_actions_event_key")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -235,6 +235,24 @@ def test_a_metadata_fix_keeps_the_id_and_first_stored_time(tmp_path, live_rest) 
     assert row["id"] == original["id"]
     assert row["ingested_at"] == original["ingested_at"]
     assert row["occurred_at"] == original["occurred_at"]
+
+
+def test_a_concurrent_insert_on_the_same_undated_key_keeps_the_first_row(tmp_path, live_rest) -> None:
+    _ci_run(tmp_path, [_bill([])], "parent-bill")
+    live_rest.database.run_file(MIGRATIONS / "20261106120000_bill_action_event_key.sql")
+    bill_id = live_rest.database.run("select id from bills.bills")
+    first, later = [supabase_sync._action_changes([_scraped(
+        f"2026-06-0{day}T00:00:00+00:00", undated=True, bill_id=bill_id,
+    )], []) for day in (1, 2)]
+
+    with supabase_sync._client() as client:
+        supabase_sync._write_action_changes(client, first, [])
+        stored = live_rest.actions()
+        supabase_sync._write_action_changes(client, later, [])
+
+    assert len(stored) == 1
+    assert stored[0]["occurred_at"] == "2026-06-01T00:00:00+00:00"
+    assert live_rest.actions() == stored
 
 
 def test_maryland_keeps_one_row_and_its_first_date_when_the_feed_moves(tmp_path, live_rest) -> None:
