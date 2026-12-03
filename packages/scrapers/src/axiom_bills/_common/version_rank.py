@@ -6,15 +6,15 @@ badly alphabetically ("Engrossed in House" < "Introduced in House"), so
 story depends on always encoding against the latest stage: enrolled
 beats engrossed beats introduced.
 
-Recognizes Congress.gov editions ("Engrossed in Senate", "Enrolled
-Bill", "Public Law") and common state stage words. Unknown labels rank 0.
+Recognizes common stage words and applies Congress.gov edition ranks
+to federal bills. Unknown labels rank 0.
 """
+
 from __future__ import annotations
 
 import re
 
-
-_EDITION_RANKS = {
+_FEDERAL_EDITION_RANKS = {
     "public law": 90,
     "private law": 90,
     "statutes at large public law": 90,
@@ -62,16 +62,19 @@ _STAGE_WORD_RANKS = {
 }
 
 
-def stage_rank(label: str | None) -> int:
-    """Higher = later in the legislative process. Unknown → 0."""
+def stage_rank(label: str | None, *, jurisdiction: str) -> int:
+    """Rank a label in its bill's jurisdiction. Higher means a later stage."""
     if not label:
         return 0
     normalized = re.sub(r"[\W_]+", " ", label.lower()).strip()
-    edition, _, suffix = normalized.rpartition(" ")
-    if suffix not in _FORMAT_SUFFIXES:
-        edition = normalized
-    # Attachment titles can contain edition phrases. Require a full label match.
-    if edition in _EDITION_RANKS:
-        return _EDITION_RANKS[edition]
+    # State and D.C. labels can include attachment titles from their scrapers.
+    if jurisdiction == "us":
+        edition, _, suffix = normalized.rpartition(" ")
+        if suffix not in _FORMAT_SUFFIXES:
+            edition = normalized
+        if edition in _FEDERAL_EDITION_RANKS:
+            return _FEDERAL_EDITION_RANKS[edition]
     # Receipt and desk holds are transmission labels and stay at the default rank.
-    return max((_STAGE_WORD_RANKS.get(word, 0) for word in normalized.split()), default=0)
+    return max(
+        (_STAGE_WORD_RANKS.get(word, 0) for word in normalized.split()), default=0
+    )

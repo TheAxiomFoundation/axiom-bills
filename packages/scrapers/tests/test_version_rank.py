@@ -5,7 +5,6 @@ from __future__ import annotations
 from itertools import combinations
 
 import pytest
-
 from axiom_bills._common.version_rank import stage_rank
 
 
@@ -18,7 +17,7 @@ def test_federal_stage_order():
         "Enrolled Bill",
         "Public Law",
     ]
-    ranks = [stage_rank(x) for x in labels]
+    ranks = [stage_rank(label, jurisdiction="us") for label in labels]
     assert ranks == sorted(ranks), ranks
     assert len(set(ranks)) == len(ranks)
 
@@ -27,14 +26,16 @@ def test_alphabetical_trap():
     """The bug: 'Engrossed in House' < 'Introduced in House'
     alphabetically, so ORDER BY label picked the engrossed text even
     after enrollment — and vice versa for other label pairs."""
-    assert stage_rank("Enrolled Bill") > stage_rank("Engrossed in Senate")
-    assert stage_rank("Engrossed in Senate") > stage_rank("Introduced in House")
+    enrolled = stage_rank("Enrolled Bill", jurisdiction="us")
+    engrossed = stage_rank("Engrossed in Senate", jurisdiction="us")
+    introduced = stage_rank("Introduced in House", jurisdiction="us")
+    assert enrolled > engrossed > introduced
 
 
 def test_unknown_labels_rank_zero():
-    assert stage_rank("Some Novel Label") == 0
-    assert stage_rank(None) == 0
-    assert stage_rank("") == 0
+    assert stage_rank("Some Novel Label", jurisdiction="us") == 0
+    assert stage_rank(None, jurisdiction="us") == 0
+    assert stage_rank("", jurisdiction="us") == 0
 
 
 @pytest.mark.parametrize(
@@ -47,7 +48,7 @@ def test_unknown_labels_rank_zero():
     ],
 )
 def test_edition_phrases_in_attachment_titles_rank_zero(label):
-    assert stage_rank(label) == 0
+    assert stage_rank(label, jurisdiction="us") == 0
 
 
 # Baseline ranks from main for the audited stored labels and spelling variants.
@@ -142,24 +143,33 @@ _EXPECTED_STORED_RANKS = _MAIN_STORED_RANKS | {
 }
 
 
+def _rank_audited_label(label):
+    jurisdiction = "us-dc" if label == "SignedEnacted" else "us"
+    return stage_rank(label, jurisdiction=jurisdiction)
+
+
 @pytest.mark.parametrize(("label", "rank"), _EXPECTED_STORED_RANKS.items())
 def test_stored_label_rank(label, rank):
-    assert stage_rank(label) == rank
+    assert _rank_audited_label(label) == rank
 
 
 def test_stored_label_pair_order():
     """Keep main's pairwise order, including ties, subject to _RANK_CHANGES."""
-    actual_ranks = {label: stage_rank(label) for label in _MAIN_STORED_RANKS}
+    actual_ranks = {label: _rank_audited_label(label) for label in _MAIN_STORED_RANKS}
     for left, right in combinations(_MAIN_STORED_RANKS, 2):
         expected_left = _EXPECTED_STORED_RANKS[left]
         expected_right = _EXPECTED_STORED_RANKS[right]
         actual_left = actual_ranks[left]
         actual_right = actual_ranks[right]
-        expected_order = (expected_left > expected_right) - (expected_left < expected_right)
+        expected_order = (expected_left > expected_right) - (
+            expected_left < expected_right
+        )
         actual_order = (actual_left > actual_right) - (actual_left < actual_right)
         assert actual_order == expected_order, (left, right)
 
 
 @pytest.mark.parametrize("chamber", ["house", "senate"])
 def test_stored_referral_precedes_report(chamber):
-    assert stage_rank(f"referred-in-{chamber}-html") < stage_rank(f"reported-in-{chamber}-html")
+    assert stage_rank(f"referred-in-{chamber}-html", jurisdiction="us") < stage_rank(
+        f"reported-in-{chamber}-html", jurisdiction="us"
+    )

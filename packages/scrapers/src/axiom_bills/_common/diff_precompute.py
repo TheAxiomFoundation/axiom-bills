@@ -10,6 +10,7 @@ to local SQLite (so the next ``sync-supabase`` pushes it). Keeping the
 write path local-first means we can recompute without round-tripping
 Supabase, which is friendlier when iterating on parser changes.
 """
+
 from __future__ import annotations
 
 import json
@@ -17,21 +18,19 @@ import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
-from typing import Any
 
-from .citation_scope import is_ancestor, op_affects_encoding
-from .corpus_client import fetch as fetch_corpus
-from .effective_date import extract_effective_date
-from .section_preservation import touch_flags
-from .version_rank import stage_rank
+from .amendment_blocks import apply_block, parse_bill_amendments
 from .amendments import (
     normalize_legal_text,
     slice_subsection,
     unified_diff,
 )
-from .amendment_blocks import apply_block, parse_bill_amendments
+from .citation_scope import is_ancestor, op_affects_encoding
+from .corpus_client import fetch as fetch_corpus
 from .db import DEFAULT_DB
-
+from .effective_date import extract_effective_date
+from .section_preservation import touch_flags
+from .version_rank import stage_rank
 
 AXIOM_APP_URL = os.environ.get(
     "AXIOM_APP_URL", "https://app.axiom-foundation.org"
@@ -154,20 +153,28 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
     ).fetchone() is not None
 
 
-def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
-                     db_path: str = DEFAULT_DB) -> dict:
+def compute_one_bill(
+    conn: sqlite3.Connection, bill_id: str, db_path: str = DEFAULT_DB
+) -> dict:
     """Compute the same JSON shape the API returned for /bills/{id}/diffs."""
     # Highest legislative stage wins; fetched_at only breaks ties.
     # Ordering by fetched_at alone let an older-stage text shadow an
     # enrolled one whenever their fetch times interleaved.
     text_rows = conn.execute(
-        "SELECT version_label, text, text_sha256, fetched_at"
-        "  FROM bill_texts WHERE bill_id = ?",
+        """
+        SELECT t.version_label, t.text, t.text_sha256, t.fetched_at, b.jurisdiction
+          FROM bill_texts AS t
+          JOIN bills AS b ON b.id = t.bill_id
+         WHERE t.bill_id = ?
+        """,
         (bill_id,),
     ).fetchall()
     text_row = max(
         text_rows,
-        key=lambda r: (stage_rank(r["version_label"]), r["fetched_at"] or ""),
+        key=lambda r: (
+            stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
+            r["fetched_at"] or "",
+        ),
         default=None,
     )
     bill_text = text_row["text"] if text_row else ""

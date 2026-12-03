@@ -11,6 +11,7 @@ Format handling:
 We keep one row per (bill, version_label). Re-fetching updates the row
 in place when the SHA changes.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -19,7 +20,7 @@ import uuid
 
 from selectolax.parser import HTMLParser
 
-from .db import connect, DEFAULT_DB
+from .db import DEFAULT_DB, connect
 from .http import RateLimitedClient
 from .version_rank import stage_rank
 
@@ -38,6 +39,7 @@ def _to_text(format_: str, body: bytes) -> str | None:
     if fmt == "pdf":
         try:
             from pypdf import PdfReader
+
             reader = PdfReader(io.BytesIO(body))
             pages = [page.extract_text() or "" for page in reader.pages]
         except Exception:
@@ -56,6 +58,7 @@ def fetch_for_jurisdiction(
     db_path: str = DEFAULT_DB,
 ) -> dict[str, int]:
     counts = {"bills_seen": 0, "versions_seen": 0, "fetched": 0, "skipped": 0}
+    fmt_pref = {fmt: i for i, fmt in enumerate(prefer_format)}
     http = RateLimitedClient(min_interval_per_host=0.3)
 
     try:
@@ -84,35 +87,25 @@ def fetch_for_jurisdiction(
                     continue
                 counts["versions_seen"] += len(versions)
 
-                # Pick the LATEST legislative stage that has a fetchable
-                # format. Iterating "ORDER BY label" picked a version
-                # alphabetically — which text the whole diff/variant
-                # pipeline ran on was label-spelling luck.
-                fmt_pref = {fmt: i for i, fmt in enumerate(prefer_format)}
-                fetchable = [
-                    v for v in versions
-                    if v["format"].lower() in fmt_pref
-                ]
-                if not fetchable:
-                    counts["skipped"] += 1
-                    continue
-                chosen = min(
-                    fetchable,
-                    key=lambda v: (-stage_rank(v["label"]),
-                                   fmt_pref[v["format"].lower()]),
+                # Try later stages first, then use format preference within a stage.
+                candidates = sorted(
+                    (v for v in versions if v["format"].lower() in fmt_pref),
+                    key=lambda v: (
+                        -stage_rank(v["label"], jurisdiction=jurisdiction),
+                        fmt_pref[v["format"].lower()],
+                    ),
                 )
-
-                try:
-                    response = http.get(chosen["source_url"])
-                except Exception:
-                    counts["skipped"] += 1
-                    continue
-                if response.status_code != 200:
-                    counts["skipped"] += 1
-                    continue
-
-                text = _to_text(chosen["format"], response.content)
-                if not text:
+                for chosen in candidates:
+                    try:
+                        response = http.get(chosen["source_url"])
+                        if response.status_code != 200:
+                            continue
+                        text = _to_text(chosen["format"], response.content)
+                    except Exception:
+                        continue
+                    if text:
+                        break
+                else:
                     counts["skipped"] += 1
                     continue
 
@@ -131,8 +124,11 @@ def fetch_for_jurisdiction(
                              WHERE id = ?
                             """,
                             (
-                                chosen["source_url"], chosen["format"],
-                                text, sha, existing["id"],
+                                chosen["source_url"],
+                                chosen["format"],
+                                text,
+                                sha,
+                                existing["id"],
                             ),
                         )
                 else:
@@ -144,8 +140,13 @@ def fetch_for_jurisdiction(
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            uuid.uuid4().hex, bill_id, chosen["label"],
-                            chosen["source_url"], chosen["format"], text, sha,
+                            uuid.uuid4().hex,
+                            bill_id,
+                            chosen["label"],
+                            chosen["source_url"],
+                            chosen["format"],
+                            text,
+                            sha,
                         ),
                     )
                 counts["fetched"] += 1
