@@ -18,14 +18,10 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from .citation_scope import (
-    RELATED_CITATIONS_SQL,
-    is_ancestor,
-    op_affects_encoding,
-    related_citations,
-)
+from .citation_scope import is_ancestor, normalize_citation, op_affects_encoding
 from .corpus_client import fetch as fetch_corpus
 from .effective_date import extract_effective_date
+from .encodings import find_related_encodings
 from .section_preservation import touch_flags
 from .version_rank import stage_rank
 from .amendments import (
@@ -77,59 +73,40 @@ def _encoding_for(conn: sqlite3.Connection, citation: str,
                   ops: list | None = None) -> dict | None:
     """Pick the encoded file that represents this section, if any.
 
-    Candidates are found by bidirectional prefix match; the pick is
-    op-aware: a file is only eligible if at least one of the section's
-    ops can affect it (an add-end against §2015 can't touch a nested
+    A file is eligible if at least one of the section's ops can affect
+    it (an add-end against §2015 can't touch a nested
     statutes/7/2015/d/2/B.yaml). Preference order: exact citation, then
     nearest ancestor (the file that *contains* the target), then the
     deepest affected descendant.
     """
-    rows = conn.execute(
-        f"""
-        SELECT jurisdiction, repo, kind, citation, file_path
-        FROM axiom_encodings
-        WHERE {RELATED_CITATIONS_SQL}
-        """,
-        {"target": citation},
-    ).fetchall()
-    if not rows:
-        return None
-
+    citation = normalize_citation(citation)
     op_list = [
         (getattr(op, "target", "") or citation, getattr(op, "kind", ""))
         for op in (ops or [])
     ]
 
-    def eligible(row) -> bool:
-        if not op_list:
-            # No parsed ops: only exact/ancestor files may represent the
-            # section — a child file can't stand in for its parent.
-            return row["citation"] == citation or \
-                is_ancestor(row["citation"], citation)
-        return any(
-            op_affects_encoding(row["citation"], target, kind)
-            for target, kind in op_list
-        )
+    def scope_order(row: sqlite3.Row) -> tuple[int, int]:
+        source = normalize_citation(row["citation"])
+        if source == citation:
+            return 0, 0
+        return (1 if is_ancestor(source, citation) else 2), -len(source)
 
-    exact = [r for r in rows if r["citation"] == citation]
-    ancestors = sorted(
-        (r for r in rows if is_ancestor(r["citation"], citation)),
-        key=lambda r: -len(r["citation"]),
-    )
-    descendants = sorted(
-        (r for r in rows if is_ancestor(citation, r["citation"])),
-        key=lambda r: -len(r["citation"]),
-    )
-    for pool in (exact, ancestors, descendants):
-        for row in pool:
-            if eligible(row):
-                return {
-                    "repo": row["repo"],
-                    "kind": row["kind"],
-                    "citation": row["citation"],
-                    "file_path": row["file_path"],
-                    "github_url": f"https://github.com/TheAxiomFoundation/{row['repo']}/blob/main/{row['file_path']}",
-                }
+    for row in sorted(find_related_encodings(conn, citation), key=scope_order):
+        if op_list:
+            eligible = any(
+                op_affects_encoding(row["citation"], target, kind) for target, kind in op_list
+            )
+        else:
+            # Without a parsed operation, the encoding must contain the target.
+            eligible = scope_order(row)[0] < 2
+        if eligible:
+            return {
+                "repo": row["repo"],
+                "kind": row["kind"],
+                "citation": row["citation"],
+                "file_path": row["file_path"],
+                "github_url": f"https://github.com/TheAxiomFoundation/{row['repo']}/blob/main/{row['file_path']}",
+            }
     return None
 
 
@@ -140,14 +117,7 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
     exist, the bill is adding provisions inside an encoded program area
     — an encoder-backlog signal, distinct from 'unencoded territory'.
     """
-    candidates = conn.execute(
-        f"""
-        SELECT citation FROM axiom_encodings
-        WHERE {RELATED_CITATIONS_SQL}
-        """,
-        {"target": citation},
-    )
-    return any(related_citations(candidate, citation) for (candidate,) in candidates)
+    return bool(find_related_encodings(conn, citation))
 
 
 def compute_one_bill(conn: sqlite3.Connection, bill_id: str,

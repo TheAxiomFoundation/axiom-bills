@@ -31,20 +31,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .citation_scope import (
-    RELATED_CITATIONS_SQL,
-    is_session_law_note,
-    normalize_citation,
-    related_citations,
-)
-from .corpus_client import _parent_paths, citation_to_path
+from .citation_scope import is_session_law_note, normalize_citation
+from .corpus_client import USC_CITATION_RE, _parent_paths, citation_to_path
 from .db import DEFAULT_DB
+from .encodings import find_related_encodings
 from .reencoder_llm import DEFAULT_MODEL
 
 
@@ -254,6 +251,31 @@ def _truncate(s: str, n: int = 6000) -> str:
     return s if len(s) <= n else f"{s[:n]}\n…[truncated; {len(s)} chars total]"
 
 
+_CORPUS_FETCH_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00")
+
+
+def _cached_provision_citation(row: sqlite3.Row) -> str:
+    """Recover the codified citation when the old loader fetched an ancestor."""
+    citation = row["citation"]
+    # The old loader treated (note) as a subsection and put the requested
+    # label on ancestor hits. It wrote an ISO UTC fetch stamp explicitly;
+    # rows inserted with SQLite's default timestamp lack that evidence.
+    if (
+        not is_session_law_note(citation)
+        or row["jurisdiction"] != "us"
+        or row["doc_type"] != "statute"
+        or not USC_CITATION_RE.fullmatch(citation)
+        or not _CORPUS_FETCH_STAMP.fullmatch(row["fetched_at"])
+    ):
+        return citation
+    path = row["citation_path"]
+    base_path = citation_to_path(normalize_citation(citation).partition(" note")[0])
+    if not base_path or path not in [base_path, *_parent_paths(base_path)]:
+        return citation
+    _, _, title, section, *subsections = path.split("/")
+    return f"{title} USC {section}" + "".join(f"({label})" for label in subsections)
+
+
 def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     # Stored citations are normalized at ingestion; the LLM's aren't
     # ('26 U.S.C. 32', 'IRC section 32') — un-normalized comparisons
@@ -275,7 +297,7 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     # display citation. Rank the canonical path and its parents first.
     rows = conn.execute(
         f"""
-        SELECT citation, citation_path, heading, body
+        SELECT citation, citation_path, jurisdiction, doc_type, fetched_at, heading, body
           FROM corpus_provisions
          WHERE citation_path IN ({path_list}) OR citation IN (:citation, :legacy_note)
          ORDER BY CASE citation_path {path_ranks} ELSE {len(paths)} END ASC,
@@ -289,12 +311,13 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
         [codified_path, *_parent_paths(codified_path)] if codified_path else []
     )
     for row in rows:
-        if is_session_law_note(row["citation"]) != note_query:
+        cached_citation = _cached_provision_citation(row)
+        if is_session_law_note(cached_citation) != note_query:
             continue
         if row["citation_path"] in codified_paths:
             continue
         heading = row["heading"] or ""
-        return f"{row['citation']} — {heading}:\n{_truncate(row['body'] or '')}"
+        return f"{cached_citation} — {heading}:\n{_truncate(row['body'] or '')}"
     return (
         f'No provision matching "{c}" is in the local corpus cache. '
         "Treat as a limitation; do not guess its content."
@@ -369,24 +392,8 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
-    # Include legacy path-derived forms such as 32(a)(note) among the
-    # candidates. The normalized note must match exactly to be accepted.
     note_query = is_session_law_note(c)
-    target = c.partition(" note")[0] if note_query else c
-    candidates = conn.execute(
-        f"""
-        SELECT id, repo, citation, file_path
-          FROM axiom_encodings
-         WHERE file_path = :query OR citation = :query OR {RELATED_CITATIONS_SQL}
-        """,
-        {"target": target, "query": c},
-    )
-    enc_rows = [
-        row
-        for row in candidates
-        if (c.endswith(".yaml") and row["file_path"] == c)
-        or related_citations(c, normalize_citation(row["citation"]))
-    ]
+    enc_rows = find_related_encodings(conn, c, match_file_path=True)
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '
                 "Treat as not encoded rather than guessing.")

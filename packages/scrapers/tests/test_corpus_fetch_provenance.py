@@ -12,9 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
 from axiom_bills._common import corpus_client, diff_precompute
 from axiom_bills._common.corpus_client import CorpusProvision, _iso_utc, fetch
 from axiom_bills._common.diff_precompute import _op_dict, _section_payload
+from axiom_bills._common.reconcile_llm import _resolve_provision
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
 
@@ -183,3 +187,49 @@ def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatc
     assert section["citation"] == f"{codified_citation} note"
     (op,) = section["unapplied_ops"]
     assert op["target"] == section["citation"]
+
+
+@given(
+    title=st.integers(min_value=1, max_value=54),
+    section=st.sampled_from(("32", "168a", "300hh-14", "1396u–1")),
+    labels=st.lists(st.sampled_from(("a", "1", "A", "ii")), max_size=3),
+    note_parent=st.sampled_from(("", "(b)")),
+)
+@example(title=26, section="32", labels=["a"], note_parent="")
+@settings(deadline=None)
+def test_reconciliation_recovers_old_loader_codified_body(title, section, labels, note_parent):
+    citation = f"{title} USC {section}" + "".join(f"({label})" for label in labels)
+    path = "/".join(("us", "statute", str(title), section, *labels))
+    note = f"{citation}{note_parent}(note)"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript((MIGRATIONS / "005_corpus_provisions.sql").read_text())
+        # The explicit example is the row emitted by d34158d6's fetch()
+        # when only the codified parent was present in the mocked corpus.
+        conn.execute(
+            """
+            INSERT INTO corpus_provisions
+            (citation_path, citation, jurisdiction, doc_type, body, fetched_at)
+            VALUES (?, ?, 'us', 'statute', 'Codified subsection body',
+                    '2026-07-02T13:58:48+00:00')
+            """,
+            (path, note),
+        )
+        for query in (citation, f"{citation}(2)", path):
+            result = _resolve_provision(conn, query)
+            assert result.startswith(f"{citation} — ")
+            assert "Codified subsection body" in result
+        assert _resolve_provision(conn, note).startswith("No provision matching")
+
+        note_path = f"{path}{'/b' if note_parent else ''}/note"
+        conn.execute(
+            """
+            INSERT INTO corpus_provisions
+            (citation_path, citation, jurisdiction, doc_type, body, fetched_at)
+            VALUES (?, ?, 'us', 'statute', 'Session law body',
+                    '2026-07-02T13:58:48+00:00')
+            """,
+            (note_path, note),
+        )
+        assert "Session law body" in _resolve_provision(conn, note)
+        assert _resolve_provision(conn, note_path).startswith("No provision matching")

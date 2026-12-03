@@ -28,10 +28,10 @@ from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
 
 # Consume repeated terminal dots in the same pass as the abbreviation.
-_USC_SPELLING = r"U\.?\s*S\.?\s*C\.*"
+USC_ABBREVIATION_PATTERN = r"U\.?\s*S\.?\s*C\.*"
 _CFR_SPELLING = r"C\.?\s*F\.?\s*R\.*"
 _CODE_PREFIX = re.compile(
-    rf"^(\d+) *({_USC_SPELLING}|{_CFR_SPELLING})(?=$|[\d .,;:])",
+    rf"^(\d+) *({USC_ABBREVIATION_PATTERN}|{_CFR_SPELLING})(?=$|[\d .,;:])",
     re.IGNORECASE,
 )
 _SUBDIVISIONS = r"((?: *\( *[0-9A-Za-z]+ *\))*)"
@@ -42,8 +42,8 @@ _NUMBERED_SECTION = {
 # The note qualifier can be a parenthetical that resembles a subsection.
 USC_NOTE_MARKER_PATTERN = r"(?:\s*\(\s*note\s*\)|(?:\s*,\s*|\s+)note\b)"
 _SESSION_LAW_NOTE = re.compile(
-    rf"^\s*(?:(?P<title>\d+)\s*{_USC_SPELLING}|IRC\s*(?:section\s+)?)"
-    r"\s*(?:(?:§\s*)+|Sec\.?\s*)?"
+    rf"^\s*(?:(?P<title>\d+)\s*{USC_ABBREVIATION_PATTERN}|IRC\s*(?:section\s+)?)"
+    r"\s*(?:Sec\.?\s*)?"
     rf"(?P<section>{USC_SECTION_PATTERN})"
     r"(?P<subdivisions>(?:\s*\((?!\s*note\s*\))[^)]+\))*)"
     rf"{USC_NOTE_MARKER_PATTERN}",
@@ -75,19 +75,17 @@ def normalize_citation(citation: str) -> str:
     """
     if not citation:
         return citation
-    note = _SESSION_LAW_NOTE.match(citation)
+    out = re.sub(r"\s+", " ", citation.replace("§", " ")).strip()
+    note = _SESSION_LAW_NOTE.match(out)
     if note is not None:
         title = note["title"] or "26"
         labels = re.findall(r"\(([^)]+)\)", note["subdivisions"])
-        subdivisions = "".join(
-            f"({' '.join(label.replace('§', ' ').split())})" for label in labels
-        )
-        suffix = re.sub(r"\s+", " ", citation[note.end():].replace("§", " ")).strip()
+        subdivisions = "".join(f"({label.strip()})" for label in labels)
+        suffix = out[note.end():].strip()
         if suffix in (".", ",", ";", ":"):
             suffix = ""
         return f"{title} USC {note['section']}{subdivisions} note {suffix}".rstrip()
 
-    out = re.sub(r"\s+", " ", citation.replace("§", " ")).strip()
     out = _IRC_SECTION.sub("26 USC ", out)
     prefix = _CODE_PREFIX.match(out)
     if prefix is None:
@@ -110,7 +108,7 @@ def normalize_citation(citation: str) -> str:
 
 def is_session_law_note(citation: str) -> bool:
     """Whether a raw or normalized USC citation names a note."""
-    return _SESSION_LAW_NOTE.match(citation) is not None
+    return _SESSION_LAW_NOTE.match(citation.replace("§", " ")) is not None
 
 
 def is_ancestor(ancestor: str, descendant: str) -> bool:

@@ -45,6 +45,7 @@ import re
 from dataclasses import dataclass, field
 
 from .citation_scope import (
+    USC_ABBREVIATION_PATTERN,
     USC_NOTE_MARKER_PATTERN,
     is_session_law_note,
     normalize_citation,
@@ -278,8 +279,8 @@ ACT_TO_TITLE: dict[str, str] = {
 # 300hh-14) common in Title 42 health-related statutes. Keep the note
 # marker inside the citation so target resolution can preserve the source.
 _USC_PAREN_RE = re.compile(
-    r"\(\s*(?P<citation>(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
-    r"(?:Sec\.?\s*|§\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
+    rf"\(\s*(?P<citation>(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
+    r"(?:Sec\.?\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
     rf"(?P<sect>{USC_SECTION_PATTERN})(?P<sub>(?:\s*\([^)]+\))*)"
     rf"{USC_NOTE_MARKER_PATTERN}?)"
     r"(?:\s+et\s+seq\.?)?\s*\)",
@@ -367,7 +368,7 @@ def _classify_non_usc(header_text: str, sect: str) -> str | None:
 _WHOLE_ACT_AMEND_RE = re.compile(
     r"(?P<header>"
     r"The\s+(?P<act>[A-Z][^.\n]{5,150}?(?:Act|Code))"
-    r"(?:[^.\n]*?\((?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?[^)]*\))?"
+    rf"(?:[^.\n]*?\((?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}[^)]*\))?"
     r"[^.\n]*?)"
     r"\s+is\s+amended\s+by\s+adding\s+at\s+the\s+end\s+the\s+following"
     r"\s+new\s+section\s*:",
@@ -391,9 +392,18 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
-    matches = list(_USC_PAREN_RE.finditer(header_text))
-    if matches:
-        m = matches[-1]   # the parenthetical closest to "is amended"
+    citation_header = header_text.replace("§", " ")
+    matches = list(_USC_PAREN_RE.finditer(citation_header))
+    m = matches[-1] if matches else None
+    trailing_header = citation_header[m.end():] if m else citation_header
+    # An explicit note can have a trailer the full parenthetical grammar
+    # does not recognize. Leave that target unresolved before guessing a title.
+    if any(
+        is_session_law_note(trailing_header[opening.end():])
+        for opening in re.finditer(r"\(", trailing_header)
+    ):
+        return None
+    if m:
         if is_session_law_note(m["citation"]):
             return normalize_citation(m["citation"])
         return f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"

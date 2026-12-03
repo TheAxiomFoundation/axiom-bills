@@ -71,6 +71,16 @@ def malformed_prefix_citations(draw):
     return f"{title} {spelling}{separator}{section}"
 
 
+@st.composite
+def note_citations(draw):
+    spelling = draw(st.sampled_from(CODE_SPELLINGS["USC"]))
+    section = draw(st.sampled_from(SECTIONS["USC"]))
+    spaces = draw(SPACING)
+    subsection = draw(st.sampled_from(("", "(a)", " ( a ) (1)")))
+    qualifier = draw(st.sampled_from((" note", " (note)", ", Note")))
+    return f"§{spaces}26 {spelling} {section}{subsection}{qualifier}"
+
+
 def canonical(parts, subdivisions=()):
     title, code, section = parts
     return f"{title} {code} {section}" + "".join(f"({label})" for label in subdivisions)
@@ -89,9 +99,10 @@ def variants(parts, subdivisions, space):
                 yield f"{space}{stem}{space}{marker}{suffix}{space}"
 
 
-@given(st.one_of(st.text(), malformed_prefix_citations()))
+@given(st.one_of(st.text(), malformed_prefix_citations(), note_citations()))
 @example("IRC §§ 1")
 @example("26 U.S.C..32")
+@example("§ 26 U.S.C. 32 (note)")
 @settings(deadline=None)
 def test_normalization_is_idempotent_and_cleans_whitespace(citation):
     normalized = normalize_citation(citation)
@@ -209,3 +220,14 @@ def test_sql_candidates_use_literal_citation_prefixes(first, second):
 
 def test_sql_candidates_keep_notes_outside_codified_scope():
     assert_sql_matches_python("26 USC 32", "26 USC 32(a) note", related=False)
+
+
+@given(st.integers(1, 54), st.sampled_from(SECTIONS["USC"]), SUBDIVISIONS, st.integers(0, 4))
+@settings(deadline=None)
+def test_sql_candidates_match_legacy_and_canonical_notes(title, section, labels, depth):
+    stem = canonical((title, "USC", section), labels[:depth])
+    legacy_note = f"{stem}(note)"
+    canonical_note = f"{stem} note"
+    assert_sql_matches_python(legacy_note, canonical_note, related=True)
+    for note in (legacy_note, canonical_note):
+        assert_sql_matches_python(stem, note, related=False)

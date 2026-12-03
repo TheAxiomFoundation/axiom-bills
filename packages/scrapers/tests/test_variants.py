@@ -19,6 +19,8 @@ from textwrap import dedent
 
 import pytest
 
+from axiom_bills._common import diff_precompute
+from axiom_bills._common.encodings import parse_citation_from_path
 from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
 
 
@@ -61,14 +63,14 @@ BASELINE_YAML = dedent("""\
 
 
 def _diffs_payload(needle: str = "$600", payload: str = "$750",
-                   text_sha: str = "sha-v1") -> str:
+                   text_sha: str = "sha-v1", *, citation: str = "26 USC 32(a)") -> str:
     return json.dumps({
         "source_text_sha256": text_sha,
         "sections": [{
-            "citation": "26 USC 32(a)",
+            "citation": citation,
             "applied_ops": [{
                 "kind": "strike-insert",
-                "target": "26 USC 32(a)",
+                "target": citation,
                 "needle": needle,
                 "payload": payload,
             }],
@@ -131,6 +133,59 @@ def _variant(conn) -> sqlite3.Row:
     return conn.execute(
         "SELECT * FROM rule_variants WHERE bill_id='b1'"
     ).fetchone()
+
+
+def _index_note(conn):
+    file_path = "statutes/26/32/a/note.yaml"
+    kind, citation = parse_citation_from_path(Path(file_path))
+    conn.execute(
+        """
+        INSERT INTO axiom_encodings (id, jurisdiction, repo, kind, citation, file_path)
+        VALUES ('note', 'us', 'rulespec-us', ?, ?, ?)
+        """,
+        (kind, citation, file_path),
+    )
+    return file_path, citation
+
+
+def test_diff_finds_exact_note_using_path_derived_index_citation(conn, monkeypatch):
+    file_path, _ = _index_note(conn)
+    conn.execute(
+        """INSERT INTO bill_texts (
+            id, bill_id, version_label, source_url, format, text, text_sha256
+        ) VALUES ('t1', 'b1', 'introduced-txt', 'u', 'txt', ?, 'sha')""",
+        (
+            "Section 32(a) of the Internal Revenue Code of 1986 (26 U.S.C. 32(a)(note)) "
+            "is amended by striking ``$600'' and inserting ``$750''.",
+        ),
+    )
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", lambda citation, *, db_path: None)
+
+    (section,) = diff_precompute.compute_one_bill(conn, "b1")["sections"]
+
+    assert section["citation"] == "26 USC 32(a) note"
+    assert section["has_rulespec"] is True
+    assert section["encoding"]["file_path"] == file_path
+
+
+def test_recompute_preserves_variant_for_exact_note(conn):
+    file_path, legacy_citation = _index_note(conn)
+    conn.execute(
+        "UPDATE bills SET diffs=? WHERE id='b1'",
+        (_diffs_payload(citation=legacy_citation),),
+    )
+    compute_for_bill(conn, "b1")
+    before = _variant(conn)
+    assert before["file_path"] == file_path
+
+    conn.execute(
+        "UPDATE bills SET diffs=? WHERE id='b1'",
+        (_diffs_payload(citation="26 USC 32(a) note"),),
+    )
+    counts = compute_for_bill(conn, "b1")
+
+    assert counts.get("removed_stale", 0) == 0
+    assert _variant(conn)["id"] == before["id"]
 
 
 def test_initial_compute_records_fingerprint_and_provenance(conn):

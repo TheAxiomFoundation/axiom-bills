@@ -24,8 +24,9 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from .citation_scope import RELATED_CITATIONS_SQL, op_affects_encoding, related_citations
+from .citation_scope import op_affects_encoding
 from .db import DEFAULT_DB
+from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
 
 
@@ -111,15 +112,7 @@ def _load_atoms(conn: sqlite3.Connection, encoding_id: str) -> list[Atom]:
 
 
 def _encodings_for_section(conn: sqlite3.Connection, citation: str) -> list[sqlite3.Row]:
-    candidates = conn.execute(
-        f"""
-        SELECT id, repo, file_path, citation
-          FROM axiom_encodings
-         WHERE {RELATED_CITATIONS_SQL}
-        """,
-        {"target": citation},
-    )
-    return [row for row in candidates if related_citations(row["citation"], citation)]
+    return find_related_encodings(conn, citation)
 
 
 def _effective_from_for_bill(row: sqlite3.Row,
