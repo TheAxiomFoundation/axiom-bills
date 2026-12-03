@@ -17,6 +17,7 @@ from axiom_bills.jurisdictions.us_ny.bill.scrape import (
     API_ROOT,
     ET,
     FEED_MARGIN,
+    NewYorkScraper,
     PAGE_SIZE,
     REQUEST_TIMEOUT,
     _ApiCallFailed,
@@ -124,6 +125,37 @@ def test_each_bill_comes_from_its_own_request_without_its_full_text(monkeypatch)
         ["Tony Avella"],
     ]
     assert result.session.name == "2025-2026 Regular Session"
+
+
+def test_progress_reports_scrape_throughput_including_planning(monkeypatch, capsys) -> None:
+    api = FakeOpenLeg(print_nos=["S1"], latency=0.5)
+    install(monkeypatch, api)
+
+    bills, failure = drain(scraper_for())
+
+    assert failure is None
+    assert len(bills) == 1
+    assert "1.000s per bill (scrape throughput)" in capsys.readouterr().err
+
+
+def test_an_even_year_uses_the_session_it_belongs_to(monkeypatch) -> None:
+    even_year_listing = httpx.Response(
+        200,
+        json={
+            "success": True,
+            "total": 1,
+            "offsetEnd": 1,
+            "result": {"items": [{"basePrintNo": "S1", "session": 2025}]},
+        },
+    )
+    api = FakeOpenLeg(print_nos=["S1"], replies={"/bills/2026": even_year_listing})
+    install(monkeypatch, api)
+
+    result = NewYorkScraper(session_year=2026).scrape()
+
+    assert result.session.name == "2025-2026 Regular Session"
+    assert [bill.number for bill in result.bills] == ["S1"]
+    assert api.bill_names() == ["S1"]
 
 
 @pytest.mark.parametrize(
@@ -292,6 +324,66 @@ def test_a_listing_that_fails_on_a_later_page_fetches_no_bill(monkeypatch) -> No
     assert api.bill_requests() == []
 
 
+@pytest.mark.parametrize("use_feed", [False, True], ids=["listing", "feed"])
+@pytest.mark.parametrize("past_total", [False, True], ids=["missing-items", "past-total"])
+@given(item_count=st.integers(1, 12), gap=st.integers(1, 8))
+def test_page_positions_must_account_for_every_returned_item(
+    use_feed, past_total, item_count, gap
+) -> None:
+    offset_end = item_count + gap
+    total = item_count if past_total else offset_end
+    names = list(numbered("S", offset_end if past_total else item_count))
+    path = "/bills/updates/2026-11-06T08:00:00/2026-11-06T09:58:00" if use_feed else BILL_LIST
+    items = [{"basePrintNo": name, "session": 2025} for name in names]
+    if use_feed:
+        items = [{"id": item} for item in items]
+    reply = httpx.Response(
+        200,
+        json={
+            "success": True,
+            "total": total,
+            "offsetStart": 1,
+            "offsetEnd": offset_end,
+            "result": {"items": items},
+        },
+    )
+    api = FakeOpenLeg(print_nos=names, replies={path: reply})
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, api)
+        scraper = scraper_for()
+        if use_feed:
+            scraper.refresh_state = _state(*names)
+
+        bills, failure = drain(scraper)
+
+    assert failure is not None
+    assert bills == []
+    assert scraper.next_refresh_state() is None
+    assert api.bill_requests() == []
+
+
+def test_a_page_start_must_match_the_requested_offset(monkeypatch) -> None:
+    reply = httpx.Response(
+        200,
+        json={
+            "success": True,
+            "total": 1,
+            "offsetStart": 2,
+            "offsetEnd": 1,
+            "result": {"items": [{"basePrintNo": "S1"}]},
+        },
+    )
+    api = FakeOpenLeg(print_nos=["S1"], replies={BILL_LIST: reply})
+    install(monkeypatch, api)
+    scraper = scraper_for(limit=1)
+
+    bills, failure = drain(scraper)
+
+    assert failure is not None
+    assert bills == []
+    assert scraper.next_refresh_state() is None
+
+
 def test_an_empty_page_before_the_end_of_a_listing_fetches_no_bill(monkeypatch) -> None:
     first_page = httpx.Response(
         200,
@@ -345,7 +437,7 @@ def test_a_list_that_shrinks_as_we_page_ends_at_the_documented_empty_page(monkey
 # --- The update feed ---------------------------------------------------------
 
 
-def test_a_later_run_reads_the_feed_and_fetches_changes_then_pending(monkeypatch) -> None:
+def test_a_later_run_reads_the_feed_and_fetches_pending_then_new_changes(monkeypatch) -> None:
     api = FakeOpenLeg(print_nos=["S1", "S2", "S3", "S4"])
     api.changes = [
         ("2026-11-06T08:30:00", "S3", 2025),
@@ -360,7 +452,7 @@ def test_a_later_run_reads_the_feed_and_fetches_changes_then_pending(monkeypatch
     bills, failure = drain(scraper)
 
     assert failure is None
-    assert [bill.number for bill in bills] == ["S3", "S1", "S2", "S4"]
+    assert [bill.number for bill in bills] == ["S4", "S2", "S3", "S1"]
     feed = [r for r in api.requests if "/updates/" in r.url.path]
     end = (clock.utc() - FEED_MARGIN).astimezone(ET).replace(tzinfo=None, microsecond=0)
     assert [r.url.path for r in feed] == [
@@ -369,6 +461,34 @@ def test_a_later_run_reads_the_feed_and_fetches_changes_then_pending(monkeypatch
     assert dict(feed[0].url.params) == {"key": KEY, "limit": str(PAGE_SIZE), "offset": "1"}
     assert _listing_requests(api) == []
     assert scraper.next_refresh_state() == RefreshState(feed_cursor=end.isoformat(), pending=[])
+
+
+@given(start=st.integers(1, 100), healthy_count=st.integers(1, 8))
+def test_overlapping_feed_failures_cannot_jump_ahead_of_saved_pending(start, healthy_count) -> None:
+    failing = list(numbered("S", 3, start))
+    healthy = list(numbered("S", healthy_count, start + len(failing)))
+    api = FakeOpenLeg(
+        print_nos=[*failing, *healthy],
+        replies={name: status(500) for name in failing},
+        changes=[("2026-11-06T09:57:00", name, 2025) for name in failing],
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        clock = install(mp, api)
+        state = _state(*healthy, *failing)
+        fetched = []
+        for _ in range(3):
+            scraper = scraper_for()
+            scraper.refresh_state = state
+
+            bills, failure = drain(scraper)
+
+            assert failure is not None
+            fetched.extend(bill.number for bill in bills)
+            state = scraper.next_refresh_state()
+            clock.now += 30 * 60
+
+    assert fetched == healthy
+    assert state.pending == failing
 
 
 def test_a_real_client_sends_the_feed_range_as_the_docs_show_it(monkeypatch) -> None:
@@ -668,6 +788,28 @@ def test_an_answer_we_cant_read_fails_the_bill(monkeypatch, reply) -> None:
     assert scraper.next_refresh_state().pending == ["S1"]
 
 
+@pytest.mark.parametrize("field", ["basePrintNo", "session"])
+@given(number=st.integers(1, 100), include_field=st.booleans())
+def test_detail_identity_must_match_the_requested_bill(field, number, include_field) -> None:
+    print_no = f"S{number}"
+    result = full_bill(f"A{number}") if field == "basePrintNo" else full_bill(print_no)
+    if field == "session":
+        result["session"] = 2023
+    if not include_field:
+        del result[field]
+    reply = httpx.Response(200, json={"success": True, "result": result})
+    api = FakeOpenLeg(print_nos=[print_no, "R1"], replies={print_no: reply})
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, api)
+        scraper = scraper_for()
+
+        bills, failure = drain(scraper)
+
+    assert failure is not None
+    assert [bill.number for bill in bills] == ["R1"]
+    assert scraper.next_refresh_state().pending == [print_no]
+
+
 def test_a_404_counts_as_a_removal_not_a_failure(monkeypatch, capsys) -> None:
     api = FakeOpenLeg(print_nos=["S1", "S3"])
     install(monkeypatch, api)
@@ -855,6 +997,24 @@ def test_requests_start_at_least_a_tenth_of_a_second_apart(monkeypatch) -> None:
     assert all(later - earlier >= 0.1 - 1e-9 for earlier, later in zip(starts, starts[1:]))
 
 
+@settings(deadline=None)
+@given(redirect=st.sampled_from([301, 302, 303, 307, 308]))
+def test_redirects_do_not_send_an_unpaced_request(redirect) -> None:
+    api = FakeOpenLeg(
+        print_nos=["S1", "S2"],
+        replies={"S1": httpx.Response(redirect, headers={"Location": "/api/3/bills/2025/S2"})},
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, api, real_httpx=True)
+        scraper = scraper_for()
+        bills, failure = drain(scraper)
+
+    assert api.bill_names() == ["S1", "S2"]
+    assert [bill.number for bill in bills] == ["S2"]
+    assert failure is not None
+    assert scraper.next_refresh_state().pending == ["S1"]
+
+
 # --- The time budget ----------------------------------------------------------
 
 
@@ -903,7 +1063,7 @@ def test_a_retry_that_would_cross_the_budget_ends_the_run(monkeypatch) -> None:
 
 
 def test_running_out_of_budget_before_any_bill_fails_the_run(monkeypatch) -> None:
-    api = FakeOpenLeg(print_nos=["S1", "S2"], latency=20.0)
+    api = FakeOpenLeg(print_nos=["S1", "S2"], latency_by_path={"/bills/2025/S1": 20.0})
     install(monkeypatch, api)
     scraper = scraper_for(time_budget=10.0)
 
@@ -1159,13 +1319,17 @@ def test_every_bill_a_run_names_ends_up_exactly_one_way(
                 kept.append(bill.number)
         except ScrapeFailed as error:
             failure = error
+        finally:
+            scraper.close()
 
-    # A run stops within its budget and one more request: the pacing wait, then
-    # a request that takes as long as any request here takes.
-    if budget is not None:
-        assert clock.now - start <= budget + latency + 0.1 + 1e-6
-
+    # The fake transport advances its clock by a whole response at a time.
+    # The scraper cannot accept a response that arrives after the deadline.
     state = scraper.next_refresh_state()
+    if budget is not None:
+        assert clock.now - start <= budget + latency + 1e-6
+        if clock.now - start >= budget:
+            assert state is None or scraper.out_of_time
+
     if state is None:
         # Only a run that never got its work list has no state, and it kept nothing.
         assert failure is not None
@@ -1238,19 +1402,15 @@ def test_runs_converge_on_the_latest_version_of_every_bill(count, runs) -> None:
 
 
 BUDGET_SECONDS = 28 * 60
-# The longest a run can pass its budget: one request that takes the whole
-# connect and read timeouts.
-LONGEST_OVERRUN = REQUEST_TIMEOUT.connect + REQUEST_TIMEOUT.read
 
 
 @pytest.mark.parametrize(
     "bills_in_session, budget, latency, runs_needed",
     [
-        # The real numbers.
+        # The configured budget with a simulated large session.
         (25_500, BUDGET_SECONDS, 0.3, 5),
-        # A tenth of the bills and a tenth of the budget give the same run counts
-        # as the real numbers, in a tenth of the test's time. The pacing sets a
-        # run's length when the API answers faster than 0.1 seconds.
+        # Smaller simulations expose how response latency and the 0.1-second
+        # pacing interval affect the number of runs.
         (2_550, BUDGET_SECONDS / 10, 0.05, 2),
         (2_550, BUDGET_SECONDS / 10, 0.5, 8),
     ],
@@ -1269,7 +1429,7 @@ def test_a_full_load_spreads_across_runs_that_each_fit_the_budget(
         clock.now += 3_600
         bills, failure, state, took = _run(api, state, budget)
         assert failure is None
-        assert took <= budget + LONGEST_OVERRUN
+        assert took <= budget + latency
         fetched.extend(bill.number for bill in bills)
         run_count += 1
         assert run_count <= runs_needed

@@ -254,8 +254,7 @@ def test_hydrating_nothing_leaves_a_first_run_to_load_the_session(monkeypatch, f
 def test_hydrating_without_the_table_stops_the_run_and_names_the_migration(
     monkeypatch, fresh_db, body
 ) -> None:
-    # The same migration fixes the chamber labels. A run that carried on would
-    # insert a second copy of 2,352 New York bills.
+    # The same migration fixes the chamber labels used to match existing bills.
     _serve(monkeypatch, FakeRefreshStateTable(error=httpx.Response(404, json=body)))
 
     with pytest.raises(RuntimeError, match=REFRESH_STATE_MIGRATION):

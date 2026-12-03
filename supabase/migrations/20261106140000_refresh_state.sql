@@ -6,14 +6,10 @@
 -- sync matches bills on jurisdiction, session, chamber and number, so it would
 -- insert a second row for each of those bills if the old labels remained. The
 -- refresh workflow reads bills.refresh_state before it scrapes New York and stops
--- when the table is missing, so no run can reach the sync ahead of the relabel.
+-- when the table is missing.
 --
--- In production, 2,352 rows carry those prefixes, and every sponsor on them sits
--- in the Senate. The other prefixes keep their labels: S is upper, and A, K, C and
--- E are lower.
---
--- This file can run more than once: a later run creates nothing and changes no
--- row. To reverse it, drop the table and set those rows back to 'lower'.
+-- The update matches only lower-chamber New York prints beginning with J, R or
+-- B followed by a digit. It leaves their IDs and sponsor rows in place.
 
 begin;
 set local lock_timeout = '2s';

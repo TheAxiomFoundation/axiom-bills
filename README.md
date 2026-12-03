@@ -298,41 +298,44 @@ The status-text → normalized-status map lives per-jurisdiction in
 
 ### New York's refresh
 
-The New York scraper follows the Open Legislation API's
-[guide to keeping up with changes](https://legislation.nysenate.gov/static/docs/html/keeping_up.html).
-The first run for a session notes the time, lists every bill and fetches each
-one, starting at most one request every 0.1 seconds. Each later run asks the
-update feed what changed since the last noted time, then fetches those bills
-and any the last run left behind. Both kinds of run write each bill as it
-arrives.
+The first run for a session chooses a feed cursor before it reads the session's
+bill listing. Later runs read the bill update feed with an overlap and append
+newly discovered bills after the saved pending list. The scraper checks page
+offsets against the returned item count, verifies each detail response's base
+print number and session, and writes each validated bill to SQLite as it
+arrives. This uses the initial-load and bounded-poll pattern in the
+[Open Legislation update guide](https://legislation.nysenate.gov/static/docs/html/keeping_up.html).
 
 The refresh workflow gives the scrape a 28-minute budget inside the job's
-60-minute cap. When the budget runs out, the scraper stops fetching and saves
-its place in `refresh_state`, and the next run continues from there. At 0.1
-seconds a request a run fetches at most 16,800 bills, so a session's first load
-takes at least two runs.
+60-minute cap, reserving time for setup, hydration and steps after the scrape.
+Requests, including in-flight response reads, use the remaining budget. New
+York starts requests at least 0.1 seconds apart and treats redirect responses
+as errors. Direct and full-matrix dispatches share the same job concurrency
+group for each jurisdiction.
 
-The workflow copies the saved place down with `hydrate-refresh-state`. It saves
-the place back with `push-refresh-state` only after `sync-supabase` succeeds, so
-a bill leaves the saved list only once it has reached Supabase. The hydrate step
-stops the job when `bills.refresh_state` doesn't exist, because the migration
-that creates the table also corrects the chamber labels the sync matches bills
-on.
+`hydrate-refresh-state` loads each session's checkpoint. The scrape tries
+earlier sessions with pending bills before the current session under the same
+deadline. The workflow calls `push-refresh-state` only after `sync-supabase`
+succeeds. If sync is interrupted after some batches commit, the next dispatch
+can repeat that work from the previous checkpoint. Hydration requires
+`bills.refresh_state`, which is created by the migration that also corrects
+the chamber labels used to match bills during sync.
 
 `scrape` tells the workflow how the run ended:
 
 | Exit | When | What the workflow does |
 |---|---|---|
-| 0 | The run fetched every bill it set out to | Syncs and saves the place |
-| 4 | The budget ran out with bills left, after at least one came back | Syncs, saves the place and warns |
-| 3 | Some bills failed, or the budget ran out before the first came back | Syncs the rest, saves the place and fails the job |
-| Any other | The run couldn't read the bill list or the feed to the end, or hit an unexpected error | Fails the job and syncs nothing |
+| 0 | The run completed its planned work | Syncs and saves the place |
+| 4 | The budget alone ended the scrape after at least one bill was fetched, with work remaining | Syncs, saves the place and warns |
+| 3 | Some bills failed, a later session's plan failed, or the budget ran out after planning and before any bill was fetched | Syncs completed work, saves the place and fails the job |
+| Any other | The run couldn't plan its first session, or hit an unexpected error | Fails the job before sync |
 
-Any 4xx but a 404 stops the run at once, because every later request would meet
-the same answer. Three other failures in a row stop it too. The run treats a 404
-as a removal, logs the print number and leaves the row in place, and ten in a row
-stop the run and keep those bills for the next one. A `--limit` run ignores the
-saved place and saves none.
+Any terminal 4xx other than a 404 stops the session's fetches, as do three
+other consecutive failures. The scrape ordinarily treats a 404 as a removal
+and retains the stored row. Ten consecutive 404s stop the session and requeue
+those bills, which can happen again if all ten bills were genuinely removed.
+A `--limit` run bypasses the checkpoint. The reported seconds per bill measure
+scrape throughput, including planning, pacing, retries and SQLite writes.
 
 ## Why not OpenStates
 

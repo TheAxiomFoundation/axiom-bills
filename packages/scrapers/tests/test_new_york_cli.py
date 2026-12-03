@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import sqlite3
 import traceback
-from datetime import date
+from datetime import date, datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
 from click.testing import CliRunner, Result
+from hypothesis import given, settings, strategies as st
 
 from axiom_bills import cli
 from axiom_bills._common import db as db_module
@@ -16,7 +19,8 @@ from axiom_bills._common.db import read_refresh_state, write_refresh_state
 from axiom_bills._common.models import Bill, Chamber, RefreshState, ScrapeResult, Session
 from axiom_bills.jurisdictions.us_ny.bill import scrape as ny_module
 
-from .new_york_fakes import KEY, SESSION, FakeOpenLeg, install, make_db, numbered, status
+from . import new_york_fakes
+from .new_york_fakes import KEY, SESSION, FakeOpenLeg, full_bill, install, make_db, numbered, status
 
 A_CURSOR = "2026-11-06T09:00:00"
 # Where a run on the fake's clock noted the time, before any latency.
@@ -119,9 +123,9 @@ def test_a_removed_bill_counts_as_done_and_stays_in_the_database(db, monkeypatch
 
 def test_a_budget_stop_exits_4_keeps_the_bills_and_saves_the_rest(db, monkeypatch) -> None:
     names = list(numbered("S", 10))
-    install(monkeypatch, FakeOpenLeg(print_nos=names, latency=20.0))
+    install(monkeypatch, FakeOpenLeg(print_nos=names, latency=19.0))
 
-    # A minute: 20 seconds for the listing, then two bills.
+    # The listing and two details fit inside one minute.
     result = scrape("--time-budget-minutes", "1")
 
     assert result.exit_code == cli.EXIT_OUT_OF_TIME == 4, result.output
@@ -151,6 +155,120 @@ def test_runs_in_turn_finish_a_load_that_no_run_could_finish_alone(db, monkeypat
     assert saved(db).pending == []
     # Only the first run reads the whole list.
     assert sum(r.url.path == f"/api/3{BILL_LIST}" for r in api.requests) == 1
+
+
+def _january_api() -> dict[str, httpx.Response]:
+    return {
+        "/bills/2027": httpx.Response(200, json={
+            "total": 1, "offsetStart": 1, "offsetEnd": 1,
+            "result": {"items": [{"basePrintNo": "S7", "session": 2027}]},
+        }),
+        "/bills/2027/S7": httpx.Response(200, json={
+            "result": {**full_bill("S7"), "session": 2027},
+        }),
+    }
+
+
+@settings(max_examples=12)
+@given(count=st.integers(3, 6), fetched=st.integers(1, 2))
+def test_january_dispatch_drains_a_partial_december_load(tmp_path_factory, count, fetched) -> None:
+    with (
+        TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as temp,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        path = make_db(Path(temp))
+        mp.setattr(cli, "DEFAULT_DB", path)
+        mp.setattr(new_york_fakes, "EPOCH", datetime(2026, 12, 31, 15, tzinfo=timezone.utc))
+        names = list(numbered("S", count))
+        api = FakeOpenLeg(
+            print_nos=names, latency=15,
+            replies={names[fetched]: status(503, retry_after="30")},
+        )
+        clock = install(mp, api)
+        mp.setattr(ny_module, "_current_session_year", lambda: 2025)
+
+        budget = 15 * (fetched + 1) + 1
+        december = scrape("--time-budget-minutes", str(budget / 60))
+
+        assert december.exit_code == 4, december.output
+        assert saved(path).pending == names[fetched:]
+
+        clock.now += 86_400
+        api.latency = 0
+        api.requests.clear()
+        api.replies.clear()
+        api.replies.update(_january_api())
+        mp.setattr(ny_module, "_current_session_year", lambda: 2027)
+        january_started = clock.now
+
+        january = scrape("--time-budget-minutes", "1")
+
+        assert january.exit_code == 0, january.output
+        assert saved(path).pending == []
+        assert api.requests[0].url.path.startswith("/api/3/bills/updates/")
+        assert [r.url.path for r in api.requests[1:]] == [
+            *(f"/api/3/bills/2025/{name}" for name in names[fetched:]),
+            "/api/3/bills/2027", "/api/3/bills/2027/S7",
+        ]
+        assert clock.now - january_started == pytest.approx(0.1 * (len(api.requests) - 1))
+        assert stored(path) == [*names, "S7"]
+        with db_module.connect(path) as conn:
+            assert [tuple(row) for row in conn.execute(
+                "SELECT name, is_current FROM sessions WHERE jurisdiction = 'us-ny' ORDER BY name"
+            )] == [(SESSION, 0), ("2027-2028 Regular Session", 1)]
+
+
+@pytest.mark.parametrize("current_list_finishes", [False, True], ids=["list", "detail"])
+def test_january_dispatch_shares_its_budget_across_sessions(
+    db, monkeypatch, current_list_finishes,
+) -> None:
+    save(db, "S1")
+    api = FakeOpenLeg(print_nos=["S1"], latency=15, replies=_january_api())
+    install(monkeypatch, api)
+    monkeypatch.setattr(ny_module, "_current_session_year", lambda: 2027)
+
+    budget = 46 if current_list_finishes else 31
+    january = scrape("--time-budget-minutes", str(budget / 60))
+
+    assert january.exit_code == 4, january.output
+    assert stored(db) == ["S1"]
+    assert saved(db).pending == []
+    current = read_refresh_state("us-ny", "2027-2028 Regular Session", db)
+    if current_list_finishes:
+        assert current.pending == ["S7"]
+    else:
+        assert current is None
+
+
+def test_january_dispatch_preserves_drained_work_when_current_listing_is_empty(
+    db, monkeypatch,
+) -> None:
+    save(db, "S1")
+    empty_listing = httpx.Response(200, json={
+        "total": 0, "offsetStart": 1, "offsetEnd": 0, "result": {"items": []},
+    })
+    install(monkeypatch, FakeOpenLeg(print_nos=["S1"], replies={"/bills/2027": empty_listing}))
+    monkeypatch.setattr(ny_module, "_current_session_year", lambda: 2027)
+
+    january = scrape("--time-budget-minutes", "1")
+
+    assert january.exit_code == cli.EXIT_BILLS_FAILED, january.output
+    assert "came back empty" in january.stderr
+    assert stored(db) == ["S1"]
+    assert saved(db).pending == []
+    assert read_refresh_state("us-ny", "2027-2028 Regular Session", db) is None
+
+
+def test_session_rolls_over_at_new_york_midnight(monkeypatch) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = datetime(2027, 1, 1, 4, 59, tzinfo=timezone.utc)
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(ny_module, "datetime", Clock)
+
+    assert ny_module._current_session_year() == 2025
 
 
 # --- Exit 3: something failed, with progress to keep -------------------------
@@ -188,7 +306,8 @@ def test_a_revoked_key_partway_exits_3_and_saves_every_bill_it_didnt_finish(db, 
 
 
 def test_running_out_of_time_before_any_bill_exits_3(db, monkeypatch) -> None:
-    install(monkeypatch, FakeOpenLeg(print_nos=["S1", "S2"], latency=120.0))
+    api = FakeOpenLeg(print_nos=["S1", "S2"], latency_by_path={"/bills/2025/S1": 120.0})
+    install(monkeypatch, api)
 
     result = scrape("--time-budget-minutes", "1")
 

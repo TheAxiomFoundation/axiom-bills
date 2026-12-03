@@ -7,6 +7,7 @@ minimum interval client-side, and when a response says how long to wait
 """
 from __future__ import annotations
 
+import asyncio
 import random
 import threading
 import time
@@ -32,11 +33,7 @@ class RetryPolicy:
     whose API does publish them passes its own policy.
     """
 
-    # 6 attempts wait 1, 2, 4, 8 and 16 seconds between them, and each attempt
-    # can take the client's whole timeout, so a default client rides out about
-    # 3.5 minutes of stalled requests. 4 attempts capped at 30s killed a
-    # 58-minute full federal refresh when Congress.gov had a slow spell — one
-    # lost run costs far more than a few minutes of patience.
+    # Six attempts have base waits of 1, 2, 4, 8 and 16 seconds between them.
     attempts: int = 6
     # A response that asks for a longer wait than this gets no retry: we won't
     # come back sooner than it asks, and one request can't hold a run that long.
@@ -57,7 +54,7 @@ class RetryPolicy:
 
 
 class RetryDeadlineReached(Exception):
-    """A retry would have slept past the deadline its caller set."""
+    """The caller's deadline ended an HTTP request or its wait."""
 
 
 def retry_after_seconds(response: httpx.Response) -> float | None:
@@ -114,18 +111,24 @@ class RateLimitedClient:
         verify: bool = True,
         retry_policy: RetryPolicy = RetryPolicy(),
     ) -> None:
-        self._client = httpx.Client(
-            timeout=timeout,
-            headers={"User-Agent": user_agent, **(headers or {})},
-            follow_redirects=True,
-            verify=verify,
-        )
+        self._options = {
+            "timeout": timeout,
+            "headers": {"User-Agent": user_agent, **(headers or {})},
+            "follow_redirects": True,
+            "verify": verify,
+        }
+        self._client = httpx.Client(**self._options)
+        self._async_http: tuple[asyncio.Runner, httpx.AsyncClient] | None = None
         self._min_interval = min_interval_per_host
         self._last_request: dict[str, float] = {}
         self._lock = threading.Lock()
         self._retry_policy = retry_policy
-        # time.monotonic() value a retry may not sleep past. None means no limit.
+        # Absolute time.monotonic() deadline for requests, pacing and retries.
         self.retry_deadline: float | None = None
+
+    def _check_deadline(self, delay: float = 0.0) -> None:
+        if self.retry_deadline is not None and time.monotonic() + delay >= self.retry_deadline:
+            raise RetryDeadlineReached("the time budget ran out") from None
 
     def _wait_for(self, url: str) -> None:
         host = urlsplit(url).netloc
@@ -133,8 +136,24 @@ class RateLimitedClient:
             last = self._last_request.get(host, 0.0)
             wait = self._min_interval - (time.monotonic() - last)
             if wait > 0:
+                self._check_deadline(wait)
                 time.sleep(wait)
+            self._check_deadline()
             self._last_request[host] = time.monotonic()
+
+    async def _send_before_deadline(
+        self, client: httpx.AsyncClient, deadline: float, method: str, url: str, **kwargs
+    ) -> httpx.Response:
+        # HTTPX's read timeout applies to each read. Scope cancellation around
+        # the full request to bound a response that keeps producing bytes.
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()):
+                self._check_deadline()
+                response = await client.request(method, url, **kwargs)
+        except TimeoutError:
+            raise RetryDeadlineReached("the time budget ran out") from None
+        self._check_deadline()
+        return response
 
     def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
         """Send a request, retrying what the policy allows.
@@ -145,10 +164,21 @@ class RateLimitedClient:
         """
         policy = self._retry_policy
         attempt = 1
+        deadline = self.retry_deadline
+        async_http = self._async_http
+        if deadline is not None and async_http is None:
+            self._check_deadline()
+            async_http = self._async_http = asyncio.Runner(), httpx.AsyncClient(**self._options)
         while True:
             self._wait_for(url)
             try:
-                response = self._client.request(method, url, **kwargs)
+                if deadline is None or async_http is None:
+                    response = self._client.request(method, url, **kwargs)
+                else:
+                    runner, client = async_http
+                    response = runner.run(
+                        self._send_before_deadline(client, deadline, method, url, **kwargs)
+                    )
                 if not policy.retries_status(response.status_code):
                     return response
                 raise _status_error(response)
@@ -157,6 +187,7 @@ class RateLimitedClient:
                 if delay is None:
                     raise
             except httpx.TransportError as error:
+                self._check_deadline()
                 if attempt >= policy.attempts or not policy.resends(error):
                     raise
                 delay = _retry_delay(error, attempt, policy)
@@ -178,6 +209,13 @@ class RateLimitedClient:
 
     def close(self) -> None:
         self._client.close()
+        if self._async_http is not None:
+            runner, client = self._async_http
+            self._async_http = None
+            try:
+                runner.run(client.aclose())
+            finally:
+                runner.close()
 
     def __enter__(self) -> "RateLimitedClient":
         return self

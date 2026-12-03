@@ -15,7 +15,6 @@ import pytest
 import yaml
 
 from axiom_bills import cli
-from axiom_bills.jurisdictions.us_ny.bill.scrape import REQUEST_TIMEOUT
 
 WORKFLOW = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "refresh-state-bills.yml"
 DOWNSTREAM = ["reclassify", "reclassify-kinds", "extract-citations", "sync-supabase"]
@@ -136,7 +135,7 @@ def test_a_run_with_failed_bills_syncs_saves_its_place_and_fails_the_job(run_ste
 
     assert run.exit_code == cli.EXIT_BILLS_FAILED, run.output
     assert run.commands == ["hydrate-refresh-state", "scrape", *DOWNSTREAM, "push-refresh-state"]
-    assert "::error::us-ny: some bills failed" in run.output
+    assert "::error::us-ny: the scrape did not finish. This run synced its progress and saved the checkpoint." in run.output
 
 
 @pytest.mark.parametrize("status", [1, 2, 5, 137])
@@ -247,6 +246,16 @@ def test_the_job_keeps_its_60_minute_cap() -> None:
     assert _workflow()["jobs"]["refresh"]["timeout-minutes"] == 60
 
 
+def test_the_job_serializes_a_jurisdiction_across_dispatch_modes() -> None:
+    workflow = _workflow()
+    concurrency = workflow["jobs"]["refresh"]["concurrency"]
+
+    assert concurrency == {
+        "group": "refresh-bills-job-${{ matrix.state }}",
+        "cancel-in-progress": False,
+    }
+
+
 def test_the_step_runs_in_bash() -> None:
     assert _refresh_step()["shell"] == "bash"
 
@@ -256,11 +265,4 @@ def test_the_budget_leaves_room_for_everything_else_inside_the_cap() -> None:
     assert match is not None
     budget = float(match.group(1))
     cap = _workflow()["jobs"]["refresh"]["timeout-minutes"]
-    # Measured on the workflow's successful New York jobs in June 2026: under a
-    # minute before the refresh step, and at most 28 minutes for the steps after a
-    # scrape of 25,309 bills. A budgeted run holds fewer bills than that.
-    before_the_scrape = 1
-    after_the_scrape = 28
-    request_in_flight = (REQUEST_TIMEOUT.connect + REQUEST_TIMEOUT.read) / 60
-
-    assert before_the_scrape + budget + request_in_flight + after_the_scrape <= cap
+    assert 0 < budget <= cap - 32

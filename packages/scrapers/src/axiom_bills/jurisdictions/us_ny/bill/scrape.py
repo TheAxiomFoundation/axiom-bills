@@ -78,17 +78,16 @@ FEED_MARGIN = timedelta(minutes=2)
 # repeated hour can carry an earlier time than a range we already read.
 FEED_OVERLAP = timedelta(hours=1)
 
-# This many failures in a row means the API is down, not that some bills are bad.
+# Stop after a streak of failures to limit requests during an outage.
 MAX_FAILURES_IN_A_ROW = 3
-# The API says a 404 means the bill was removed, but a run of them more likely
-# means we're asking for the wrong thing.
+# A streak of 404s can indicate a bad endpoint. Keep those bills pending.
 MAX_REMOVALS_IN_A_ROW = 10
 PROGRESS_EVERY = 500
 
 
 def _current_session_year() -> int:
     """NY biennial sessions start on odd years."""
-    y = datetime.now().year
+    y = datetime.now(ET).year
     return y if y % 2 == 1 else y - 1
 
 
@@ -115,9 +114,9 @@ class _ApiCallFailed(Exception):
 
     @property
     def stops_the_run(self) -> bool:
-        # Every later request would meet the same thing: a revoked key, a request
-        # the API now refuses, or a rate limit that outlasted our retries. A 404
-        # speaks for one bill, and _record_failure deals with it before asking this.
+        # A client error can affect subsequent requests, for example when the key
+        # is revoked or a rate limit outlasts our retries. _record_failure handles
+        # 404s separately.
         return self.status is not None and 400 <= self.status < 500
 
 
@@ -149,7 +148,8 @@ class NewYorkScraper(BillScraper):
                 "https://legislation.nysenate.gov/"
             )
         self.api_key = key
-        self.session_year = session_year or _current_session_year()
+        year = session_year or _current_session_year()
+        self.session_year = year if year % 2 else year - 1
         self.http.close()
         self.http = RateLimitedClient(
             min_interval_per_host=self.min_interval_per_host,
@@ -160,6 +160,9 @@ class NewYorkScraper(BillScraper):
         self._deadline: float | None = None
         # What the last run saved. None loads the whole session.
         self.refresh_state: RefreshState | None = None
+        self._reset_progress()
+
+    def _reset_progress(self) -> None:
         # True once the time budget ended the run with bills still to fetch.
         self.out_of_time = False
         self._feed_cursor: str | None = None
@@ -178,7 +181,7 @@ class NewYorkScraper(BillScraper):
             name=f"{self.session_year}-{self.session_year + 1} Regular Session",
             start_date=date(self.session_year, 1, 1),
             end_date=date(self.session_year + 1, 12, 31),
-            is_current=True,
+            is_current=self.session_year == _current_session_year(),
         )
 
     def scrape(self) -> ScrapeResult:
@@ -188,11 +191,13 @@ class NewYorkScraper(BillScraper):
             bills=list(self.bills_iter()),
         )
 
-    def bills_iter(self) -> Iterator[Bill]:
+    def bills_iter(self, *, previous_bills: int | None = None) -> Iterator[Bill]:
+        """Yield bills, sharing the existing deadline when continuing a dispatch."""
         started = time.monotonic()
-        if self.time_budget is not None:
+        if previous_bills is None and self.time_budget is not None:
             self._deadline = started + self.time_budget
         self.http.retry_deadline = self._deadline
+        self._reset_progress()
         self._plan()
         planned = len(self._unfinished)
         for print_no in list(self._unfinished):
@@ -220,7 +225,7 @@ class NewYorkScraper(BillScraper):
             self._removals_in_a_row = 0
             if self._fetched % PROGRESS_EVERY == 0:
                 self._report(started, f"of {planned}")
-        self._finish(started)
+        self._finish(started, previous_bills or 0)
 
     def _past_deadline(self) -> bool:
         return self._deadline is not None and time.monotonic() >= self._deadline
@@ -247,8 +252,9 @@ class NewYorkScraper(BillScraper):
             if saved is None:
                 names = self._list_session_bills()
             else:
-                names = [*self._changed_bills(saved.feed_cursor, end), *saved.pending]
+                names = [*saved.pending, *self._changed_bills(saved.feed_cursor, end)]
         except (_ApiCallFailed, RetryDeadlineReached) as error:
+            self.out_of_time = isinstance(error, RetryDeadlineReached)
             what = "the bill list" if saved is None else "the update feed"
             raise ScrapeFailed(f"Couldn't read {what} to the end: {error}") from None
         if saved is None and not names:
@@ -288,21 +294,28 @@ class NewYorkScraper(BillScraper):
         offset = 1
         while True:
             if self._past_deadline():
-                raise _ApiCallFailed(f"the time budget ran out at item {offset}")
+                raise RetryDeadlineReached(f"the time budget ran out at item {offset}")
             payload = self._get_api(path, {**params, "limit": PAGE_SIZE, "offset": offset})
             total = payload.get("total")
             items = payload["result"].get("items")
-            if type(total) is not int or not isinstance(items, list):
-                raise _ApiCallFailed("a list page with no total or items")
+            if type(total) is not int or total < 0 or not isinstance(items, list):
+                raise _ApiCallFailed("a list page with invalid total or items")
             if not items:
                 if offset > total:
                     return
                 raise _ApiCallFailed(f"an empty list page at {offset} of {total}")
-            yield from items
+            offset_start = payload.get("offsetStart", offset)
             offset_end = payload.get("offsetEnd")
-            if type(offset_end) is not int or offset_end < offset:
-                raise _ApiCallFailed(f"a list page at {offset} with no usable offsetEnd")
-            if offset_end >= total:
+            if (
+                type(offset_start) is not int
+                or offset_start != offset
+                or type(offset_end) is not int
+                or offset_end != offset + len(items) - 1
+                or offset_end > total
+            ):
+                raise _ApiCallFailed(f"a list page at {offset} with inconsistent offsets")
+            yield from items
+            if offset_end == total:
                 return
             offset = offset_end + 1
 
@@ -310,7 +323,8 @@ class NewYorkScraper(BillScraper):
         """The JSON body of one successful API call, or _ApiCallFailed."""
         query = {"key": self.api_key, **params}
         try:
-            response = self.http.get(f"{API_ROOT}{path}", params=query)
+            # An automatic redirect would send a second request without pacing.
+            response = self.http.get(f"{API_ROOT}{path}", params=query, follow_redirects=False)
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             raise _ApiCallFailed(f"HTTP {status}", status=status) from None
@@ -335,9 +349,15 @@ class NewYorkScraper(BillScraper):
 
     def _fetch_bill(self, print_no: str) -> Bill:
         path = f"/bills/{self.session_year}/{print_no}"
-        payload = self._get_api(path, {"view": "no_fulltext"})
+        result = self._get_api(path, {"view": "no_fulltext"})["result"]
+        base_print_no = result.get("basePrintNo")
+        if not isinstance(base_print_no, str) or base_print_no.upper() != print_no.upper():
+            raise _ApiCallFailed("a bill with a missing or mismatched base print number")
+        session = result.get("session")
+        if type(session) is not int or session != self.session_year:
+            raise _ApiCallFailed("a bill with a missing or mismatched session")
         try:
-            return self._bill_from(payload["result"], print_no)
+            return self._bill_from(result, print_no)
         except Exception as error:
             # A shape we can't read fails this bill, and the run reports it.
             raise _ApiCallFailed(f"a bill we can't read: {type(error).__name__}") from None
@@ -377,7 +397,7 @@ class NewYorkScraper(BillScraper):
         self._failures_in_a_row += 1
         self._removals_in_a_row = 0
         if failure.stops_the_run:
-            self._stop_reason = f"{failure} on {print_no} would stop any later request too"
+            self._stop_reason = f"{failure} on {print_no}"
         elif self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
             self._stop_reason = f"{MAX_FAILURES_IN_A_ROW} bills in a row failed"
 
@@ -385,12 +405,12 @@ class NewYorkScraper(BillScraper):
         elapsed = time.monotonic() - started
         pace = elapsed / self._fetched if self._fetched else 0.0
         print(
-            f"  [{self._fetched} {of}] {elapsed:.0f}s, {pace:.3f}s a bill",
+            f"  [{self._fetched} {of}] {elapsed:.0f}s, {pace:.3f}s per bill (scrape throughput)",
             file=sys.stderr,
             flush=True,
         )
 
-    def _finish(self, started: float) -> None:
+    def _finish(self, started: float, previous_bills: int) -> None:
         pending = len(self._unfinished) + len(self._failed)
         self._report(
             started,
@@ -413,7 +433,7 @@ class NewYorkScraper(BillScraper):
                 f"Bills that failed: {len(self._failed)}, starting with "
                 f"{', '.join(self._failed[:5])}. Reasons: {reasons}.{stopped}"
             )
-        if self.out_of_time and not self._fetched:
+        if self.out_of_time and not (self._fetched or previous_bills):
             raise ScrapeFailed("The time budget ran out before the run fetched a bill")
 
     def _actions(self, result: dict):

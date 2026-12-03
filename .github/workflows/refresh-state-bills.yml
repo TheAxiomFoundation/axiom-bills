@@ -33,9 +33,10 @@ jobs:
   refresh:
     needs: prepare
     runs-on: ubuntu-latest
-    # Cap runtime so a wedged run can't hold the (cancel-in-progress: false)
-    # queue for hours. A cancelled job syncs nothing, so a scrape that can't
-    # finish inside the cap has to stop itself: see the time budget below.
+    # A direct dispatch and a matrix dispatch can use the same key and checkpoint.
+    concurrency:
+      group: refresh-bills-job-${{ matrix.state }}
+      cancel-in-progress: false
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -92,17 +93,15 @@ jobs:
           scrape_status=0
           if [[ "$STATE" == "us-ny" ]]; then
             uv run --project packages/scrapers axiom-bills hydrate-refresh-state --jurisdiction "$STATE"
-            # The budget leaves 32 of the job's 60 minutes: under a minute to get
-            # here, 2.25 for the request in flight when time runs out, and 28 for
-            # the steps below, the longest they took after a full New York scrape
-            # in June 2026. A budget this size also caps a run at 16,800 bills.
+            # Reserve the rest of the job's 60 minutes for setup, hydration, and
+            # the steps after the scrape.
             uv run --project packages/scrapers axiom-bills scrape --jurisdiction "$STATE" --time-budget-minutes 28 || scrape_status=$?
           else
             uv run --project packages/scrapers axiom-bills scrape --jurisdiction "$STATE"
           fi
 
-          # Exit 3 (some bills failed) and exit 4 (out of time) both leave bills
-          # worth syncing and a saved place. Anything else stops here, unsynced.
+          # Exit 3 (incomplete scrape) and exit 4 (budget stop after progress)
+          # both leave a checkpoint.
           if [[ "$scrape_status" != 0 && "$scrape_status" != 3 && "$scrape_status" != 4 ]]; then
             echo "::error::$STATE: the scrape failed with exit $scrape_status, so this run synced nothing."
             exit "$scrape_status"
@@ -112,14 +111,14 @@ jobs:
           uv run --project packages/scrapers axiom-bills reclassify-kinds --jurisdiction "$STATE"
           uv run --project packages/scrapers axiom-bills extract-citations --jurisdiction "$STATE"
           uv run --project packages/scrapers axiom-bills sync-supabase
-          # Only after the sync: the saved state says these bills reached Supabase.
+          # Advance the checkpoint only after sync succeeds.
           if [[ "$STATE" == "us-ny" ]]; then
             uv run --project packages/scrapers axiom-bills push-refresh-state --jurisdiction "$STATE"
           fi
           echo "Finished $STATE at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           if [[ "$scrape_status" == 3 ]]; then
-            echo "::error::$STATE: some bills failed. This run synced the rest, and the next run retries the failures."
+            echo "::error::$STATE: the scrape did not finish. This run synced its progress and saved the checkpoint."
             exit 3
           fi
           if [[ "$scrape_status" == 4 ]]; then

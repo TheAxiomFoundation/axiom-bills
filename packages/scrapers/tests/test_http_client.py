@@ -1,6 +1,8 @@
 """The shared client's retries, on a simulated clock with no network."""
 from __future__ import annotations
 
+import asyncio
+import time
 import types
 from collections.abc import Callable
 
@@ -59,6 +61,11 @@ def _install(
     client = RateLimitedClient(min_interval_per_host=min_interval, retry_policy=policy)
     client._client.close()
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
+    async_client = httpx.AsyncClient
+    mp.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
     return client, clock
 
 
@@ -207,7 +214,7 @@ def test_a_retry_stops_before_it_would_sleep_past_the_deadline(monkeypatch) -> N
     client, clock = _install(monkeypatch, handler)
     client.retry_deadline = clock.now + 29
 
-    with pytest.raises(RetryDeadlineReached):
+    with client, pytest.raises(RetryDeadlineReached):
         client.get(URL)
 
     assert len(handler.seen) == 1
@@ -219,9 +226,84 @@ def test_a_retry_that_fits_before_the_deadline_goes_ahead(monkeypatch) -> None:
     client, clock = _install(monkeypatch, handler)
     client.retry_deadline = clock.now + 31
 
-    assert client.get(URL).status_code == 200
+    with client:
+        assert client.get(URL).status_code == 200
 
     assert clock.sleeps == [30.0]
+
+
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_deadline_cancels_an_in_flight_response(monkeypatch, phase) -> None:
+    chunks = []
+    closed = []
+    body = (b" ",) * 19 + (b"{}",)
+
+    class Drip(httpx.SyncByteStream, httpx.AsyncByteStream):
+        def __iter__(self):
+            for chunk in body:
+                chunks.append(1)
+                yield chunk
+                time.sleep(0.03)
+
+        async def __aiter__(self):
+            for chunk in body:
+                chunks.append(1)
+                yield chunk
+                await asyncio.sleep(0.03)
+
+        async def aclose(self):
+            closed.append(True)
+
+    def sync_handler(request):
+        if phase == "headers":
+            time.sleep(0.6)
+        return httpx.Response(200, stream=Drip())
+
+    async def async_handler(request):
+        if phase == "headers":
+            await asyncio.sleep(0.6)
+        return httpx.Response(200, stream=Drip())
+
+    sync_client, async_client = httpx.Client, httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: sync_client(transport=httpx.MockTransport(sync_handler), **kwargs)
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(async_handler), **kwargs),
+    )
+    with RateLimitedClient(timeout=2.0) as client:
+        client.retry_deadline = time.monotonic() + 0.25
+        with pytest.raises(RetryDeadlineReached):
+            client.get(URL)
+
+    # Even while fresh bytes arrive within the read timeout, the wall-clock
+    # deadline interrupts the response and releases it.
+    if phase == "body":
+        assert 0 < len(chunks) < len(body)
+        assert closed == [True]
+    else:
+        assert chunks == []
+
+
+@CLIENT_EXAMPLES
+@given(min_interval=st.integers(1, 5), remaining=st.integers(0, 5))
+def test_rate_limit_wait_cannot_start_a_request_at_or_past_the_deadline(min_interval, remaining) -> None:
+    handler = _serve(_status(200), _status(200))
+    with pytest.MonkeyPatch.context() as mp:
+        client, clock = _install(mp, handler, min_interval=min_interval)
+        with client:
+            client.get(URL)
+            client.retry_deadline = clock.now + remaining
+            if remaining <= min_interval:
+                with pytest.raises(RetryDeadlineReached):
+                    client.get(URL)
+                assert len(handler.seen) == 1
+                assert clock.sleeps == []
+            else:
+                assert client.get(URL).status_code == 200
+                assert len(handler.seen) == 2
+                assert clock.sleeps == [min_interval]
 
 
 def test_post_takes_the_same_retries(monkeypatch) -> None:

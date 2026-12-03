@@ -8,6 +8,8 @@ axiom-bills list
 """
 from __future__ import annotations
 
+import re
+from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -20,6 +22,7 @@ from ._common.db import (
     connect,
     last_successful_scrape,
     read_refresh_state,
+    refresh_states,
     write,
     write_refresh_state,
     write_streaming,
@@ -530,6 +533,9 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     scraper = cls(**kwargs)
     # A --limit run is a smoke test: it starts from nothing and saves nothing.
     keeps_state = cls.supports_refresh_state and limit is None
+    if keeps_state and not dry_run:
+        _scrape_new_york(scraper)
+        return
     if keeps_state:
         scraper.refresh_state = read_refresh_state(
             jurisdiction, scraper.session().name, DEFAULT_DB
@@ -546,7 +552,6 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         click.echo(f"Dry run: {len(bills)} bills (not writing).")
         return
 
-    failure: ScrapeFailed | None = None
     try:
         # Federal and New York scrapers stream bills one at a time and we
         # commit per bill so a network blip can't lose 6500-bill of work.
@@ -558,25 +563,79 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         else:
             result = scraper.scrape()
             counts = write(result)
-    except ScrapeFailed as error:
-        failure = error
+    except ScrapeFailed as failure:
+        click.echo(f"Scrape failed: {failure}", err=True)
+        raise SystemExit(1) from None
     finally:
         scraper.close()
 
-    state = scraper.next_refresh_state() if keeps_state else None
-    if state is not None:
-        write_refresh_state(jurisdiction, scraper.session().name, state, DEFAULT_DB)
-    if failure is not None:
-        click.echo(f"Scrape failed: {failure}", err=True)
-        raise SystemExit(EXIT_BILLS_FAILED if state is not None else 1)
+    _echo_scrape_counts(counts)
 
+
+def _scrape_new_york(scraper: NewYorkScraper) -> None:
+    current_year = scraper.session_year
+    counts: Counter[str] = Counter()
+    status = 0
+    try:
+        states = refresh_states(scraper.jurisdiction, DEFAULT_DB)
+        earlier_years = []
+        for name, state in states.items():
+            match = re.fullmatch(r"([0-9]{4})-([0-9]{4}) Regular Session", name)
+            if state.pending and match:
+                year, end = map(int, match.groups())
+                if year % 2 == 1 and year < current_year and end == year + 1:
+                    earlier_years.append(year)
+
+        # One client and one deadline cover the entire dispatch, even at rollover.
+        for index, year in enumerate([*sorted(earlier_years), current_year]):
+            scraper.session_year = year
+            session = scraper.session()
+            scraper.refresh_state = states.get(session.name)
+            bills = scraper.bills_iter(previous_bills=counts["bills_seen"] if index else None)
+            failure = None
+            try:
+                counts.update(write_streaming(
+                    scraper.jurisdiction, session, bills, db_path=DEFAULT_DB,
+                ))
+            except ScrapeFailed as error:
+                failure = error
+
+            state = scraper.next_refresh_state()
+            if state is None:
+                # A failed plan leaves this session's checkpoint untouched.
+                # Earlier completed plans can still be synced and saved.
+                if index == 0 or not scraper.out_of_time:
+                    click.echo(f"Scrape failed: {failure}", err=True)
+                    if index == 0:
+                        raise SystemExit(1)
+                    status = EXIT_BILLS_FAILED
+                else:
+                    click.echo(f"The time budget ran out while planning {session.name}.", err=True)
+                    status = status or (EXIT_OUT_OF_TIME if counts["bills_seen"] else EXIT_BILLS_FAILED)
+                break
+
+            write_refresh_state(scraper.jurisdiction, session.name, state, DEFAULT_DB)
+            if failure is not None:
+                click.echo(f"Scrape failed: {failure}", err=True)
+                status = EXIT_BILLS_FAILED
+            if scraper.out_of_time:
+                click.echo(f"The time budget ran out. Bills still pending: {len(state.pending)}.", err=True)
+                status = status or EXIT_OUT_OF_TIME
+                break
+    finally:
+        scraper.close()
+
+    if status != EXIT_BILLS_FAILED:
+        _echo_scrape_counts(counts)
+    if status:
+        raise SystemExit(status)
+
+
+def _echo_scrape_counts(counts: dict[str, int]) -> None:
     click.echo(
         f"Wrote: bills_seen={counts['bills_seen']} "
         f"bills_new={counts['bills_new']} actions_new={counts['actions_new']}"
     )
-    if keeps_state and scraper.out_of_time:
-        click.echo(f"The time budget ran out. Bills still pending: {len(state.pending)}.", err=True)
-        raise SystemExit(EXIT_OUT_OF_TIME)
 
 
 def _parse_since_cursor(value: str) -> datetime:

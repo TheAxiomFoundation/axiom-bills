@@ -98,13 +98,14 @@ class FakeOpenLeg:
     versions: dict[str, int] = field(default_factory=dict)
     clock: SimClock | None = None
     latency: float = 0.0
+    latency_by_path: dict[str, float] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if self.clock is not None:
-            self.clock.now += self.latency
         path = request.url.path.removeprefix("/api/3")
+        if self.clock is not None:
+            self.clock.now += self.latency_by_path.get(path, self.latency)
         name = path.rsplit("/", 1)[-1]
         for key in (name, path):
             if key in self.replies:
@@ -197,6 +198,14 @@ class _DirectClient:
         pass
 
 
+class _DirectAsyncClient(_DirectClient):
+    async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+        return super().request(method, url, **kwargs)
+
+    async def aclose(self) -> None:
+        self.close()
+
+
 def install(mp: pytest.MonkeyPatch, api: FakeOpenLeg, *, real_httpx: bool = False) -> SimClock:
     """Route the New York scraper to the fake, on a simulated clock."""
     clock = api.clock or SimClock()
@@ -209,14 +218,20 @@ def install(mp: pytest.MonkeyPatch, api: FakeOpenLeg, *, real_httpx: bool = Fals
         http_module, "random", types.SimpleNamespace(uniform=lambda low, high: low)
     )
     if real_httpx:
-        real_client = httpx.Client
+        real_client, async_client = httpx.Client, httpx.AsyncClient
         mp.setattr(
             http_module.httpx,
             "Client",
-            lambda **kwargs: real_client(transport=httpx.MockTransport(api)),
+            lambda **kwargs: real_client(transport=httpx.MockTransport(api), **kwargs),
+        )
+        mp.setattr(
+            http_module.httpx,
+            "AsyncClient",
+            lambda **kwargs: async_client(transport=httpx.MockTransport(api), **kwargs),
         )
     else:
         mp.setattr(http_module.httpx, "Client", lambda **kwargs: _DirectClient(api, kwargs))
+        mp.setattr(http_module.httpx, "AsyncClient", lambda **kwargs: _DirectAsyncClient(api, kwargs))
     return clock
 
 
@@ -225,12 +240,15 @@ def scraper_for(**kwargs) -> NewYorkScraper:
 
 
 def drain(scraper: NewYorkScraper) -> tuple[list[Bill], ScrapeFailed | None]:
+    """Read the stream, capture a scrape failure and close its client."""
     bills: list[Bill] = []
     try:
         for bill in scraper.bills_iter():
             bills.append(bill)
     except ScrapeFailed as failure:
         return bills, failure
+    finally:
+        scraper.close()
     return bills, None
 
 
