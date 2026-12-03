@@ -1,4 +1,4 @@
-"""Replay the SQLite migration files in filename order."""
+"""Replay SQLite migrations with one schema and row transaction per file."""
 
 import sqlite3
 import sys
@@ -66,8 +66,8 @@ def migrate(db_path: str) -> None:
             pending = statements(path)
             is_initial = path.name == "001_init.sql"
             if is_initial:
-                # The opening foreign_keys and journal_mode pragmas need
-                # to run before the file's transaction.
+                # Enable foreign keys and switch to WAL before the transaction.
+                # Rolling back the file's schema and row changes leaves WAL in effect.
                 for _ in range(2):
                     apply_statement(db, path, next(pending))
 

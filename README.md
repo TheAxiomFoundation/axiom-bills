@@ -21,10 +21,12 @@ axiom-bills/
 
 The CLI registry (`axiom-bills list`) wires the federal scraper plus 51
 state-level jurisdictions — all 50 states and DC — each with its own
-scraper, status vocabulary, kind classifier, and citation extractor. A
-sample of the sources (the registry in `cli.py` is authoritative):
+scraper, status vocabulary, kind classifier, and citation extractor.
+The `coverage` column describes scraper implementation. The dashboard
+reports recorded ingestion using stored bills and their scrape timestamps.
+A sample of the sources (the registry in `cli.py` is authoritative):
 
-| Code    | Source                        | Status      |
+| Code    | Source                        | Scraper     |
 |---------|-------------------------------|-------------|
 | `us`    | Congress.gov API              | Full impl   |
 | `us-al` | alison.legislature.state.al.us official GraphQL | Full impl   |
@@ -67,7 +69,7 @@ make migrate
 export CONGRESS_API_KEY=...   # https://api.congress.gov/sign-up/
 export NYSENATE_API_KEY=...   # https://legislation.nysenate.gov/
 
-# 5. Pull some bills (~30 sec each)
+# 5. Pull some bills
 make scrape-federal
 make scrape-ny
 make scrape-co
@@ -90,6 +92,11 @@ make web    # http://127.0.0.1:5180
 
 You can also open `db/axiom_bills.sqlite` in any SQLite browser to poke
 at the data directly.
+
+If `make migrate` encounters an unexpected SQL error, it rolls back the
+failing file's transactional schema and row changes. Earlier files stay
+applied. The initial migration switches SQLite to WAL before its transaction,
+so WAL can remain enabled after a failure.
 
 ## Deploy (Supabase + Vercel)
 

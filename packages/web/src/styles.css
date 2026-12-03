@@ -316,9 +316,7 @@ h3 {
   text-transform: uppercase;
 }
 
-/* Coverage state on a jurisdiction card. The accent stripe shifts hue
-   so "live" cards read as the canonical surface and stubs/planned are
-   visually demoted without losing the top-rail rhythm. */
+/* The accent stripe reflects scraper implementation coverage. */
 .card--stub::before    { background: var(--color-ink-muted); }
 .card--planned::before { background: var(--color-rule); }
 
@@ -448,6 +446,7 @@ h3 {
 .coverage-list--stub    .coverage-state-code { color: var(--color-ink); }
 .coverage-list--planned .coverage-state-code { color: var(--color-ink-muted); }
 .coverage-state-name { color: var(--color-ink-secondary); }
+.coverage-state-ingestion { color: var(--color-ink-muted); font-size: 11px; }
 
 /* ───────── filter pills (editorial pill bar) ───────── */
 .filters {

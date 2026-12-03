@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type Jurisdiction } from "../lib/api";
 import { errorMessage } from "../lib/errors";
+import { hasRecordedIngestion } from "../lib/ingestion";
 import { retry } from "../lib/retry";
 
 export function Home() {
@@ -16,9 +17,7 @@ export function Home() {
   if (!data) return <p>Loading…</p>;
 
   const federal = data.filter((j) => j.level === "federal");
-  // Only show state cards for jurisdictions we actually scrape; the rest live
-  // in the coverage section as a roll-up.
-  const wiredStates = data.filter(
+  const coveredStates = data.filter(
     (j) => j.level === "state" && j.coverage !== "planned",
   );
 
@@ -27,9 +26,7 @@ export function Home() {
       <p className="page-eyebrow">§ 01 · jurisdictions</p>
       <h1>Where law happens.</h1>
       <p className="hint">
-        Each jurisdiction publishes its own bill stream. The enacted count is
-        the feed Axiom subscribes to when deciding whether a RuleSpec needs
-        re-encoding.
+        Explore tracked bills and enacted legislation by jurisdiction.
       </p>
 
       <h2>Federal</h2>
@@ -37,26 +34,29 @@ export function Home() {
         {federal.map((j) => <JurisdictionCard key={j.code} j={j} />)}
       </div>
 
-      <h2>States (active)</h2>
+      <h2>States with scraper coverage</h2>
       <div className="grid">
-        {wiredStates.map((j) => <JurisdictionCard key={j.code} j={j} />)}
+        {coveredStates.map((j) => <JurisdictionCard key={j.code} j={j} />)}
       </div>
 
       <p className="hint" style={{ marginTop: 28 }}>
-        See <Link to="/coverage">Coverage</Link> for the full state wire-up roadmap.
+        See <Link to="/coverage">Coverage</Link> for implementation and ingestion status across all states.
       </p>
     </div>
   );
 }
 
-function JurisdictionCard({ j }: { j: Jurisdiction }) {
+export function JurisdictionCard({ j }: { j: Jurisdiction }) {
+  const implementation = j.coverage === "full" ? "Scraper implemented" : j.coverage;
+  const status = hasRecordedIngestion(j) ? "Ingestion recorded" : implementation;
+
   return (
     <Link to={`/j/${j.code}`} className={`card card--${j.coverage}`}>
       <div className="card-eyebrow">
         <span className="kicker-mark">§</span>
         <span>{j.level}</span>
         <span className={`coverage-pill coverage-pill--${j.coverage}`}>
-          {j.coverage === "full" ? "live" : j.coverage}
+          {status}
         </span>
       </div>
       <h3>{j.name}</h3>
