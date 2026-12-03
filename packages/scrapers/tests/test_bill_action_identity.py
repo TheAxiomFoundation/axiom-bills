@@ -1,9 +1,8 @@
 """A repeat scrape must add no row to bills.bill_actions.
 
 Each CI refresh starts from an empty SQLite that gives every bill a new random
-id. The old fingerprint hashed that id, so the sync's unique key
-(bill_id, fingerprint) never matched and every run stored another copy of every
-action. Maryland also used the feed snapshot time to date two actions.
+id. The old fingerprint hashed that id, allowing later refreshes to insert
+copies of the same action. Maryland uses a snapshot time for synthesized actions.
 
 These properties hold for every input:
 
@@ -333,6 +332,18 @@ def _scraped(moment: str, text: str = "Passed", *, undated: bool = False, **colu
     }
 
 
+def test_competing_copies_pick_the_same_fingerprint_in_either_order() -> None:
+    moment = "2026-06-01T00:00:00+00:00"
+    first = _stored(moment, fingerprint="a" * 64)
+    second = _stored(moment, fingerprint="b" * 64)
+
+    for undated in (False, True):
+        local = _scraped(moment, undated=undated, chamber="lower")
+        for copies in ([first, second], [second, first]):
+            [write] = supabase_sync._action_changes([local], copies)
+            assert write["fingerprint"] == first["fingerprint"]
+
+
 def test_a_change_goes_to_the_latest_copy_of_an_old_action() -> None:
     remote = [
         _stored("2026-03-01T00:00:00+00:00", fingerprint="a" * 64,
@@ -541,6 +552,8 @@ class FakeRest:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         table = request.url.path.rsplit("/", 1)[-1]
+        if table == "bill_action_snapshot_evidence" and table not in self.tables:
+            return httpx.Response(404, json={"code": "PGRST202"})
         rows = self.tables.setdefault(table, [])
         if request.method == "GET":
             return self._read(request, rows)
@@ -566,12 +579,16 @@ class FakeRest:
             if value.startswith("in.("):
                 wanted = {_dashed(v) for v in value[4:-1].split(",")}
                 found = [row for row in found if row.get(column) in wanted]
+            if column == "bill_ids":
+                wanted = {_dashed(v) for v in value[1:-1].split(",")}
+                found = [row for row in found if row["bill_id"] in wanted]
         columns = request.url.params["order"].split(",")
         found = sorted(found, key=lambda row: [str(row.get(c.split(".")[0])) for c in columns])
         start, end = (int(part) for part in request.headers["range"].split("-"))
         page = found[start:end + 1]
-        selected = request.url.params["select"].split(",")
-        return httpx.Response(200, json=[{c: row.get(c) for c in selected} for row in page])
+        if select := request.url.params.get("select"):
+            page = [{c: row.get(c) for c in select.split(",")} for row in page]
+        return httpx.Response(200, json=page)
 
     def _upsert(self, request: httpx.Request, table: str, rows: list[dict]) -> None:
         conflict = request.url.params["on_conflict"].split(",")
@@ -733,8 +750,31 @@ def test_maryland_adds_nothing_when_only_the_feed_time_moves(tmp_path, rest) -> 
     passed = [r for r in before if r["action_text"] == "Passed by the General Assembly"]
     assert len(passed) == 1
     assert datetime.fromisoformat(passed[0]["occurred_at"]) == datetime(
-        2026, 2, 4, 17, 45, 8, 947000, tzinfo=timezone.utc
+        2026, 2, 4, 22, 45, 8, 947000, tzinfo=timezone.utc
     )
+
+
+def _maryland_local() -> tuple[sqlite3.Connection, str]:
+    local = _local_actions_table()
+    local_id = "2" * 32
+    local.execute("""
+        INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)
+        VALUES (?, 'us-md', 'session', 'lower', 'HB1', 'https://example.test/hb1')
+    """, (local_id,))
+    return local, local_id
+
+
+def _store_legacy_action(local: sqlite3.Connection, local_id: str, action: BillAction) -> str:
+    moment = action.occurred_at.isoformat()
+    text = action.action_text
+    fingerprint = hashlib.sha256((local_id + moment + text).encode()).hexdigest()
+    local.execute("""
+        INSERT INTO bill_actions (id, bill_id, occurred_at, chamber, action_text,
+                                  normalized_status, source_url, fingerprint)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (uuid.uuid4().hex, local_id, moment, action.chamber, text, action.normalized_status,
+          action.source_url, fingerprint))
+    return fingerprint
 
 
 def test_a_long_lived_sqlite_recovers_a_maryland_snapshot_after_cleanup(rest) -> None:
@@ -747,7 +787,7 @@ def test_a_long_lived_sqlite_recovers_a_maryland_snapshot_after_cleanup(rest) ->
         assert len(bill.actions) == 1
         return bill.actions[0]
 
-    first, legacy, latest = [snapshot(day) for day in (1, 2, 3)]
+    first, legacy = [snapshot(day) for day in (1, 2)]
     text = first.action_text
     remote = _stored(
         first.occurred_at.isoformat(), text,
@@ -756,18 +796,12 @@ def test_a_long_lived_sqlite_recovers_a_maryland_snapshot_after_cleanup(rest) ->
     )
     rest.tables["bill_actions"] = [remote.copy()]
 
-    local = _local_actions_table()
-    local_id = "2" * 32
-    local.execute("""
-        INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)
-        VALUES (?, 'us-md', 'session', 'lower', 'HB1', 'https://example.test/hb1')
-    """, (local_id,))
-    bills_db._insert_actions(local, local_id, [legacy])
-    old_hash = hashlib.sha256((local_id + legacy.occurred_at.isoformat() + text).encode()).hexdigest()
-    local.execute("UPDATE bill_actions SET fingerprint = ?", (old_hash,))
-    bills_db._insert_actions(local, local_id, [latest])
+    local, local_id = _maryland_local()
+    old_hash = _store_legacy_action(local, local_id, legacy)
+    rest.tables["bill_action_snapshot_evidence"] = [{"bill_id": BILL, "legacy_fingerprint": old_hash}]
 
     with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
         assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
 
     assert rest.posts == {}
@@ -790,6 +824,89 @@ def test_a_long_lived_sqlite_recovers_a_maryland_snapshot_after_cleanup(rest) ->
     assert saved_snapshot == remote
     assert saved_milestone["fingerprint"] == action_fingerprint(milestone.occurred_at, text)
     assert datetime.fromisoformat(saved_milestone["occurred_at"]) == milestone.occurred_at
+
+
+def test_maryland_snapshots_do_not_hide_a_dated_legacy_report(rest) -> None:
+    text = "Amended"
+    first = datetime(2026, 6, 1, 16, tzinfo=UTC)
+    rest.tables["bill_actions"] = [_stored(
+        first.isoformat(), text, fingerprint=action_fingerprint(first, text, undated=True),
+    )]
+    bill = parse_maryland({
+        "BillNumber": "HB1", "ReportDateHouseOfOrigin": "2026-06-02T12:00:03",
+        "ReportActionHouseOfOrigin": text,
+    }, "2026", 2026)
+    assert bill is not None
+    [report] = bill.actions
+    local, local_id = _maryland_local()
+    _store_legacy_action(local, local_id, report)
+    # Another SQLite lineage supplied a registered snapshot at the same event.
+    other_hash = hashlib.sha256(("3" * 32 + report.occurred_at.isoformat() + text).encode()).hexdigest()
+    rest.tables["bill_action_snapshot_evidence"] = [{"bill_id": BILL, "legacy_fingerprint": other_hash}]
+    bills_db._insert_actions(local, local_id, [BillAction(
+        occurred_at=datetime(2026, 6, 3, 16, tzinfo=UTC), action_text=text, undated=True,
+    )])
+
+    with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 1
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
+
+    assert [(row["occurred_at"], row["fingerprint"]) for row in rest.tables["bill_actions"]] == [
+        (first.isoformat(), action_fingerprint(first, text, undated=True)),
+        ("2026-06-02T16:00:03+00:00", action_fingerprint(report.occurred_at, text)),
+    ]
+
+
+@pytest.mark.parametrize("legacy_hour", [13, 18], ids=["utc-host", "eastern-host"])
+def test_maryland_milestones_keep_their_stored_legacy_instants(rest, legacy_hour) -> None:
+    bill = parse_maryland(MARYLAND_ROW, "2026", 2026)
+    assert bill is not None
+    milestones = [action for action in bill.actions if not action.undated]
+    assert [action.action_text for action in milestones] == ["First reading", "Hearing"]
+    local, local_id = _maryland_local()
+    local.executescript((SQLITE_MIGRATIONS / "063_bill_action_legacy_time.sql").read_text())
+    old_times = [datetime(2026, 1, 14, legacy_hour - 13, tzinfo=UTC),
+                 datetime(2026, 1, 20, legacy_hour, tzinfo=UTC)]
+    remote = []
+    for action, old_time in zip(milestones, old_times, strict=True):
+        fingerprint = _store_legacy_action(local, local_id, action.model_copy(update={"occurred_at": old_time}))
+        remote.append(_stored(
+            old_time.isoformat(), action.action_text, fingerprint=fingerprint,
+            chamber=action.chamber.value, normalized_status=action.normalized_status.value,
+        ))
+    rest.tables["bill_actions"] = [row.copy() for row in remote]
+    bills_db._insert_actions(local, local_id, milestones)
+
+    with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
+
+    assert rest.tables["bill_actions"] == remote
+
+
+def test_a_restored_snapshot_does_not_match_a_dated_maryland_alias(rest) -> None:
+    text = "Amended"
+    old_utc = "2026-06-02T12:00:03+00:00"
+    fingerprint = hashlib.sha256(("3" * 32 + old_utc + text).encode()).hexdigest()
+    old_snapshot = _stored(old_utc, text, fingerprint=fingerprint, chamber="lower")
+    rest.tables["bill_actions"] = [old_snapshot.copy()]
+    rest.tables["bill_action_snapshot_evidence"] = [{"bill_id": BILL, "legacy_fingerprint": fingerprint}]
+    local, local_id = _maryland_local()
+    local.executescript((SQLITE_MIGRATIONS / "063_bill_action_legacy_time.sql").read_text())
+    bill = parse_maryland({
+        "BillNumber": "HB1", "ReportDateHouseOfOrigin": "2026-06-02T12:00:03",
+        "ReportActionHouseOfOrigin": text,
+    }, "2026", 2026)
+    assert bill is not None
+    bills_db._insert_actions(local, local_id, bill.actions)
+
+    with supabase_sync._client() as client:
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 1
+        assert supabase_sync._sync_actions(client, local, {local_id: BILL}) == 0
+
+    snapshot, report = rest.tables["bill_actions"]
+    assert snapshot == old_snapshot
+    assert report["occurred_at"] == "2026-06-02T16:00:03+00:00"
 
 
 def test_two_stale_insert_plans_keep_the_first_maryland_snapshot(rest) -> None:
@@ -818,6 +935,34 @@ def test_two_stale_insert_plans_keep_the_first_maryland_snapshot(rest) -> None:
     assert rest.tables["bill_actions"][0]["occurred_at"] == "2026-06-01T00:00:00+00:00"
 
 
+def test_an_event_key_conflict_replans_the_whole_insert_batch(rest) -> None:
+    moment = datetime(2026, 6, 1, tzinfo=UTC)
+    snapshot = _apply([], [_scraped(moment.isoformat(), undated=True)])[0]
+    local = _local_actions_table()
+    bills_db._insert_actions(local, BILL, [
+        BillAction(occurred_at=moment, action_text="Passed"),
+        BillAction(occurred_at=moment, action_text="Signed"),
+    ])
+
+    def race(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and not rest.tables["bill_actions"]:
+            assert {row["action_text"] for row in json.loads(request.content)} == {"Passed", "Signed"}
+            rest.tables["bill_actions"].append(snapshot.copy())
+            return httpx.Response(409, json={
+                "code": "23505",
+                "message": 'duplicate key value violates unique constraint "bill_actions_event_key"',
+            })
+        return rest(request)
+
+    with httpx.Client(transport=httpx.MockTransport(race), base_url="http://rest.test") as client:
+        assert supabase_sync._sync_actions(client, local, {}) == 1
+        assert supabase_sync._sync_actions(client, local, {}) == 0
+
+    kept, unrelated = rest.tables["bill_actions"]
+    assert kept == snapshot
+    assert unrelated["action_text"] == "Signed"
+
+
 @pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Tokyo"])
 def test_a_maryland_action_keeps_its_identity_on_any_machine(zone, monkeypatch) -> None:
     def fingerprints() -> set[str]:
@@ -829,8 +974,8 @@ def test_a_maryland_action_keeps_its_identity_on_any_machine(zone, monkeypatch) 
         }
 
     expected = {
-        action_fingerprint(datetime(2026, 1, 14), "First reading"),
-        action_fingerprint(datetime(2026, 1, 20, 13), "Hearing"),
+        action_fingerprint(datetime(2026, 1, 14, 5, tzinfo=UTC), "First reading"),
+        action_fingerprint(datetime(2026, 1, 20, 18, tzinfo=UTC), "Hearing"),
     }
     try:
         with monkeypatch.context() as machine:

@@ -6,7 +6,8 @@ file checks what the stand-in assumes, and that these tests can see the bug:
 - Two runs of the old sync store every action twice.
 - A repeat run of the new sync touches no row: id, ingested_at and xmin stay put.
 - An insert takes the defaults for id and ingested_at, and a metadata update keeps
-  them. A concurrent insert with the same key leaves the first row intact.
+  them. Concurrent inserts leave the first row intact even if their fingerprints
+  differ, and unrelated inserts in the same batch still succeed.
 - A read pages past PostgREST's 1,000-row limit.
 
 These tests need the Postgres URL the row-level security tests use, plus the
@@ -255,6 +256,52 @@ def test_a_concurrent_insert_on_the_same_undated_key_keeps_the_first_row(tmp_pat
     assert live_rest.actions() == stored
 
 
+@pytest.mark.parametrize("first_is_undated", [False, True], ids=["dated-first", "undated-first"])
+def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
+    tmp_path, live_rest, monkeypatch, first_is_undated,
+) -> None:
+    _ci_run(tmp_path, [_bill([])], "parent-bill")
+    live_rest.database.run_file(MIGRATIONS / "20261106120000_bill_action_event_key.sql")
+    first = BillAction(
+        occurred_at=datetime(2026, 6, 1), action_text="Amended", undated=first_is_undated,
+    )
+    competing = first.model_copy(update={"undated": not first_is_undated})
+    unrelated = BillAction(occurred_at=datetime(2026, 6, 2), action_text="Reported")
+    first_rows = []
+    racing = False
+    original_client = supabase_sync._client
+
+    def insert_first(request: httpx.Request) -> None:
+        nonlocal racing, first_rows
+        if racing or request.method != "POST" or request.url.path != "/bill_actions":
+            return
+        racing = True
+        # The competing request has planned both inserts from an empty read.
+        payload = {row["action_text"]: row for row in json.loads(request.content)}
+        assert payload.keys() == {competing.action_text, unrelated.action_text}
+        assert _ci_run(tmp_path, [_bill([first])], "first")["bill_actions"] == 1
+        first_rows = live_rest.actions()
+        assert len(first_rows) == 1
+        assert payload[competing.action_text]["occurred_at"] == first_rows[0]["occurred_at"]
+        assert payload[competing.action_text]["fingerprint"] != first_rows[0]["fingerprint"]
+
+    def client_with_race() -> httpx.Client:
+        client = original_client()
+        client.event_hooks["request"].append(insert_first)
+        return client
+
+    monkeypatch.setattr(supabase_sync, "_client", client_with_race)
+    both_actions = _bill([competing, unrelated])
+    _ci_run(tmp_path, [both_actions], "competing")
+
+    stored = live_rest.actions()
+    assert len(stored) == 2
+    assert {row["action_text"] for row in stored} == {first.action_text, unrelated.action_text}
+    assert first_rows[0] in stored
+    assert _ci_run(tmp_path, [both_actions], "repeat")["bill_actions"] == 0
+    assert live_rest.actions() == stored
+
+
 def test_maryland_keeps_one_row_and_its_first_date_when_the_feed_moves(tmp_path, live_rest) -> None:
     row = {**MARYLAND_ROW, "PassedByMGA": True}
 
@@ -272,7 +319,7 @@ def test_maryland_keeps_one_row_and_its_first_date_when_the_feed_moves(tmp_path,
     assert live_rest.actions() == stored
     assert live_rest.database.run(
         "select occurred_at from bills.bill_actions where action_text = 'Passed by the General Assembly'"
-    ) == "2026-02-04 17:45:08.947+00"
+    ) == "2026-02-04 22:45:08.947+00"
 
 
 def test_a_read_pages_past_the_row_limit(tmp_path, live_rest) -> None:

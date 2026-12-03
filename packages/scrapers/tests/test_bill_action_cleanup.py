@@ -23,9 +23,11 @@ They check that:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
+import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -105,8 +107,8 @@ class Cleanup:
         self.step("copy", **options)
         self.step("build")
 
-    def through_verify(self, **options) -> None:
-        self.through_build(**options)
+    def through_verify(self, *, snapshot_ids: Iterable[str] = (), **options) -> None:
+        self.through_build(snapshot_ids=snapshot_ids, **options)
         self.step("verify", **options)
 
     def actions(self) -> list[dict]:
@@ -735,14 +737,29 @@ def test_the_steps_refuse_to_run_out_of_order(old_table) -> None:
         old_table.step("verify")
 
 
-def test_prepare_refuses_a_table_with_its_event_key(old_table) -> None:
-    old_table.database.run(
-        "create unique index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at, md5(action_text))"
-    )
-    old_table.step("install")
+def test_cleanup_collapses_snapshots_after_event_key_migration(old_table) -> None:
+    action = "Passed by the General Assembly"
+    copies = [Copy(MARYLAND, stamp, action, proven_snapshot=True) for stamp in STAMPS[:2]]
+    ids = _store(old_table.database, copies)
+    old_table.database.run_file(MIGRATION)
+    catalog = _catalog(old_table.database)
+    assert "bill_actions_event_key" in catalog["indexes"]
 
-    with pytest.raises(RuntimeError, match="holds no copies"):
-        old_table.step("prepare")
+    old_table.through_verify(snapshot_ids=ids)
+    old_table.step("swap")
+
+    _assert_matches_the_model(old_table, copies, ids)
+    with pytest.raises(PsqlError, match="action event is reserved for swap-back"):
+        old_table.database.as_role("service_role", f"""
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
+            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'a-new-fingerprint')
+        """)
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    assert _catalog(old_table.database) == catalog
+    assert {row["id"] for row in old_table.actions()} == set(ids)
 
 
 @pytest.mark.parametrize(
@@ -1041,8 +1058,8 @@ def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
     with pytest.raises(PsqlError, match="frozen"):
         old_table.database.run("delete from bills.bill_actions")
 
-    old_table.step("abort")
     _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
 
     assert _catalog(old_table.database) == catalog
     assert _rows_exactly(old_table.database) == rows
@@ -1070,12 +1087,41 @@ def test_swap_back_preserves_post_swap_inserts_and_metadata_changes(old_table) -
     new_row = next(row for row in old_table.actions() if row["id"] == new_id)
 
     old_table.step("swap-back")
-    old_table.step("abort")
     _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
 
     original[kept["id"]]["source_url"] = updated_url
     original[new_id] = new_row
     assert {row["id"]: row for row in old_table.actions()} == original
+
+
+def test_swap_back_reserves_retired_fingerprints_until_the_key_is_rebuilt(old_table) -> None:
+    action = "Amended"
+    snapshot = action_fingerprint(STAMPS[0], action, undated=True)
+    dated = action_fingerprint(STAMPS[0], action)
+    _store(old_table.database, [
+        Copy(MARYLAND, STAMPS[0], action, fingerprint=snapshot),
+        Copy(MARYLAND, STAMPS[0], action, hours_in=1, fingerprint=dated),
+    ])
+    original = old_table.actions()
+    old_table.through_verify()
+    old_table.step("swap")
+    assert [row["fingerprint"] for row in old_table.actions()] == [dated]
+
+    with pytest.raises(PsqlError, match="fingerprint is reserved for swap-back"):
+        old_table.database.as_role("service_role", f"""
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
+            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', '{snapshot}')
+        """)
+    old_table.step("swap-back")
+
+    with pytest.raises(RuntimeError, match="rebuild the original fingerprint key before abort"):
+        old_table.step("abort")
+    assert old_table.database.run("select count(*) from bill_action_cleanup.bill_actions") == "1"
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+    assert old_table.database.run("select to_regclass('bill_action_cleanup.bill_actions')") == ""
+    assert {row["id"]: row for row in old_table.actions()} == {row["id"]: row for row in original}
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:
@@ -1293,4 +1339,25 @@ def test_a_maryland_sync_after_the_swap_adds_nothing(
     assert counts["bill_actions"] == 0
     assert live_rest.actions() == kept
     passed = next(r for r in kept if r["action_text"] == "Passed by the General Assembly")
-    assert datetime.fromisoformat(passed["occurred_at"]) == datetime(2026, 2, 4, 17, 45, 8, 947000, tzinfo=UTC)
+    assert datetime.fromisoformat(passed["occurred_at"]) == datetime(2026, 2, 4, 22, 45, 8, 947000, tzinfo=UTC)
+
+    # Resume from the old SQLite that supplied the last registered snapshot.
+    path = tmp_path / "old-2.sqlite"
+    with sqlite3.connect(path) as local:
+        snapshots = local.execute("""
+            select id, bill_id, occurred_at, action_text from bill_actions where fingerprint like 'u1:%'
+        """).fetchall()
+        assert snapshots
+        for action_id, bill_id, occurred_at, text in snapshots:
+            fingerprint = hashlib.sha256((bill_id + occurred_at + text).encode()).hexdigest()
+            local.execute("update bill_actions set fingerprint = ? where id = ?", (fingerprint, action_id))
+
+    assert supabase_sync.sync(str(path))["bill_actions"] == 0
+    cleanup.step("finish")
+    assert supabase_sync.sync(str(path))["bill_actions"] == 0
+    assert live_rest.actions() == kept
+
+    for role, allowed in (("anon", "f"), ("authenticated", "f"), ("service_role", "t")):
+        assert live_rest.database.run(
+            f"select has_function_privilege('{role}', 'bills.bill_action_snapshot_evidence(uuid[])', 'EXECUTE')"
+        ) == allowed

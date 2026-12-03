@@ -157,11 +157,14 @@ CI runs them on `postgres:17`.
 
 Once the manual cleanup is complete, `bills.bill_actions` holds one row per
 action identity on a bill. Dated actions use the moment and text. Actions known
-to come from an undated snapshot use text alone. Legacy rows without evidence
-of a snapshot retain their moment and text. The sync writes only differences,
-so a repeat sync writes nothing and a stored row keeps the time we first stored
-it. `packages/scrapers/tests/test_bill_action_identity.py` states
-these rules as properties. `test_bill_action_postgrest.py` and two tests in
+to come from an undated snapshot use text alone. Cleanup retains registered
+snapshot evidence for sync. Legacy rows without that evidence retain their
+moment and text. Maryland date-only milestones use midnight on the source's
+Eastern calendar date, and zone-less hearings use the Eastern clock. Sync
+uses the source milestone to match a timestamp stored by the old parser and
+keeps the matched row's identity and first-seen time. An unchanged repeat sync
+writes no actions. `packages/scrapers/tests/test_bill_action_identity.py` states
+these rules as properties. `test_bill_action_postgrest.py` and tests in
 `test_bill_action_cleanup.py` check them on whole syncs through real PostgREST,
 and also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
 it they skip, except when `CI` is set, where they fail. CI downloads PostgREST
@@ -170,10 +173,10 @@ v14.18.
 Earlier refreshes hashed a new local bill ID on each run, so each run could
 store another copy of an action already in Supabase. The manual runbook in
 `supabase/manual/bill_action_cleanup.py` builds a replacement table in batches,
-verifies it and swaps it in. Until cleanup is complete, reads can still time
-out on databases with many copies. A timeout stops the sync at the failing
-group. Earlier groups may already have written their actions. Both refresh
-workflows use manual dispatch, and cleanup is a separate manual operation.
+verifies it and swaps it in. The swap's final checks include counting rows in
+the replacement while writes are blocked. When the event key is in place,
+sync can replan after a concurrent insert with a different fingerprint. Both
+refresh workflows use manual dispatch, and cleanup is a separate manual operation.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.

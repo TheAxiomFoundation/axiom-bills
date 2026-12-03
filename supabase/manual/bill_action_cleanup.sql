@@ -11,7 +11,8 @@
 --
 --   prepare    Refuses all writes to the old table and drops its unique index on
 --              (bill_id, fingerprint) to free its disk space. It keeps the
---              bill page's idx_actions_bill_occurred index for reads. Creates
+--              bill page's idx_actions_bill_occurred index for reads and the
+--              event key if already installed. Creates
 --              the new table in this file's own schema,
 --              where no API role can reach it.
 --   copy       Reads the old table in heap order, 1,000 pages at a time unless told
@@ -27,7 +28,7 @@
 --              table out of the bills schema and the new one in, in one
 --              transaction. Reads see the old table until the commit and the new
 --              one after it.
---   finish     Drops the old table and these schemas. Only this step can't be
+--   finish     Drops the old table and staging schemas. Only this step can't be
 --              undone from here. Run it once the bill pages look right, about a
 --              week later.
 --
@@ -45,6 +46,7 @@
 -- came from a synthesized action and has no matching dated milestone. After
 -- install and before prepare, register the confirmed original row IDs:
 --   insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values (...);
+-- The exact snapshot evidence remains available to sync after finish.
 -- Proven snapshots collapse by bill and text to the earliest date. If a
 -- snapshot shares its exact event with a dated row, keep the dated identity.
 -- Unproven legacy rows use the exact action time and text.
@@ -54,8 +56,9 @@
 --   write block. The old table then needs its unique index back before any sync
 --   can write. Run the statements printed by abort over a direct connection.
 -- - After swap, before finish: bill_action_cleanup.py swap-back puts the old table
---   back with the new actions and metadata changes made since the swap. Follow
---   it with abort and rebuild the old table's unique index before refreshing.
+--   back with the new actions and metadata changes made since the swap. Rebuild
+--   the original fingerprint key, then run abort to discard the replacement
+--   and resume refreshes.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
@@ -115,6 +118,45 @@ $$;
 drop table if exists bill_action_cleanup.undated_bills;
 
 create table if not exists bill_action_cleanup.legacy_snapshot_rows (action_id uuid primary key);
+
+-- Keep the exact legacy identity from the source-confirmed row. Its hash
+-- includes the original SQLite bill ID, time and text, so another SQLite
+-- history at the same event time does not inherit this evidence.
+create schema if not exists bill_action_evidence;
+revoke all on schema bill_action_evidence from public;
+create table if not exists bill_action_evidence.snapshots (
+  bill_id uuid not null references bills.bills(id) on delete cascade,
+  legacy_fingerprint text not null,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+-- An active cleanup installed before the evidence table may already have
+-- committed copy batches. Its frozen source still holds the registered rows.
+do $$
+declare
+  source_table regclass;
+begin
+  if exists (select from bill_action_cleanup.state)
+     and exists (select from bill_action_cleanup.legacy_snapshot_rows) then
+    source_table := coalesce(to_regclass('bill_action_cleanup_old.bill_actions'), 'bills.bill_actions'::regclass);
+    execute format(
+      'insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+        select a.bill_id, a.fingerprint from %s a
+        join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = a.id
+        on conflict do nothing', source_table);
+  end if;
+end
+$$;
+
+create or replace function bills.bill_action_snapshot_evidence(bill_ids uuid[])
+returns table (bill_id uuid, legacy_fingerprint text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select s.bill_id, s.legacy_fingerprint
+    from bill_action_evidence.snapshots s
+   where s.bill_id = any(bill_ids)
+$$;
+revoke all on function bills.bill_action_snapshot_evidence(uuid[]) from public, anon, authenticated;
+grant execute on function bills.bill_action_snapshot_evidence(uuid[]) to service_role;
 
 -- db.action_fingerprint in SQL. test_bill_action_cleanup.py holds the two together.
 create or replace function bill_action_cleanup.action_fingerprint(
@@ -176,6 +218,21 @@ $$;
 create or replace function bill_action_cleanup.record_post_swap_write() returns trigger
 language plpgsql security definer set search_path = pg_catalog as $$
 begin
+  if tg_op = 'INSERT' then
+    -- The retired table is frozen. Reserve its keys for journal replay, even
+    -- when their rows have a different identity in the replacement table.
+    if exists (select from bill_action_cleanup_old.bill_actions where id = new.id)
+       or exists (select from bill_action_cleanup_old.bill_actions
+                   where bill_id = new.bill_id and fingerprint = new.fingerprint) then
+      raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
+    end if;
+    if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null
+       and exists (select from bill_action_cleanup_old.bill_actions
+                    where bill_id = new.bill_id and occurred_at = new.occurred_at
+                      and md5(action_text) = md5(new.action_text)) then
+      raise unique_violation using message = 'action event is reserved for swap-back';
+    end if;
+  end if;
   if tg_op = 'UPDATE' and
      (new.id, new.bill_id, new.occurred_at, new.action_text, new.fingerprint, new.ingested_at)
        is distinct from
@@ -221,10 +278,6 @@ begin
   if exists (select from bill_action_cleanup.state) then
     raise exception 'prepare already ran';
   end if;
-  if to_regclass('bills.bill_actions_event_key') is not null then
-    raise exception 'bills.bill_actions already has its event key, so it holds no copies';
-  end if;
-
   execute 'create trigger bill_actions_frozen before insert or update or delete on bills.bill_actions
            for each statement execute function bill_action_cleanup.refuse_write()';
   execute 'create trigger bill_actions_frozen_truncate before truncate on bills.bill_actions
@@ -306,6 +359,13 @@ begin
 
   with raw as materialized (
     select * from bill_action_cleanup.action_batch(first_page, next_page)
+  ), snapshots as (
+    insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+    select r.bill_id, a.fingerprint
+      from raw r
+      join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = r.id
+      join bills.bill_actions a on a.id = r.id
+    on conflict do nothing
   ), identified as (
     select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint
       from raw r
@@ -584,8 +644,8 @@ begin
     found := found || format('indexes only on the new table: %s', extra);
   end if;
 
-  -- The old table has neither key after prepare, so the schema comparison
-  -- cannot establish either one. Both keys must enforce immediate uniqueness.
+  -- The fingerprint key was dropped, and the old table may lack the event key.
+  -- Both replacement keys must enforce immediate uniqueness.
   select string_agg(required.index_name, ', ') into extra
     from (values
       ('bill_actions_bill_id_fingerprint_key', 'bill_id, fingerprint', 'UNIQUE (bill_id, fingerprint)'),
@@ -683,6 +743,15 @@ begin
   end if;
   -- The locks exclude refreshes while we restore the journal. Existing rows keep
   -- their legacy fingerprints and timestamps when their metadata is reconciled.
+  -- Check journals written before the reservation trigger was installed.
+  if exists (
+    select from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
+     where w.inserted and exists (
+       select from bill_action_cleanup_old.bill_actions o
+        where o.bill_id = a.bill_id and o.fingerprint = a.fingerprint)
+  ) then
+    raise exception 'post-swap writes conflict with the original fingerprint key';
+  end if;
   alter table bill_action_cleanup_old.bill_actions disable trigger bill_actions_frozen;
   insert into bill_action_cleanup_old.bill_actions
     (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
@@ -708,16 +777,30 @@ begin
 end
 $$;
 
--- Stops before the swap, or after swap_back restored the journal. Drops the
--- replacement and lifts the write block. The driver prints the statements to
--- rebuild the restored table's unique key.
+-- Drops the replacement and lifts the write block. After swap_back, first
+-- rebuild the original fingerprint key while both tables are still protected.
 create or replace function bill_action_cleanup.abort() returns jsonb
 language plpgsql as $$
+declare
+  fingerprint_key_valid boolean;
 begin
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if (select swapped_at from bill_action_cleanup.state) is not null then
     raise exception 'swap already ran: use swap-back';
+  end if;
+  lock table bills.bill_actions in share row exclusive mode;
+  select exists (
+    select from pg_constraint c join pg_index i on i.indexrelid = c.conindid
+     where c.conrelid = 'bills.bill_actions'::regclass
+       and c.conname = 'bill_actions_bill_id_fingerprint_key' and c.contype = 'u'
+       and c.convalidated and not c.condeferrable
+       and i.indisunique and i.indisvalid and i.indisready and i.indislive and i.indimmediate
+       and pg_get_constraintdef(c.oid) = 'UNIQUE (bill_id, fingerprint)'
+  ) into fingerprint_key_valid;
+  if not fingerprint_key_valid
+     and exists (select from bill_action_cleanup.state where rolled_back_at is not null) then
+    raise exception 'rebuild the original fingerprint key before abort';
   end if;
   drop table if exists bill_action_cleanup.bill_actions;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
@@ -728,7 +811,8 @@ begin
   delete from bill_action_cleanup.verified;
   delete from bill_action_cleanup.post_swap_writes;
   delete from bill_action_cleanup.state;
-  return bill_action_cleanup.status();
+  return bill_action_cleanup.status()
+    || jsonb_build_object('fingerprint_key_needs_rebuild', not fingerprint_key_valid);
 end
 $$;
 
@@ -753,4 +837,5 @@ begin
 end
 $$;
 
+notify pgrst, 'reload schema';
 commit;

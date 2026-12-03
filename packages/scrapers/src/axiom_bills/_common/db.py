@@ -62,8 +62,7 @@ def _new_id() -> str:
 def action_instant(occurred_at: datetime) -> datetime:
     """An action's moment in UTC.
 
-    A time with no zone counts as UTC, which is how Postgres reads it in
-    bills.bill_actions: the project's time zone is UTC.
+    The action identity convention treats a time with no zone as UTC.
     """
     if occurred_at.tzinfo is None:
         return occurred_at.replace(tzinfo=timezone.utc)
@@ -308,6 +307,9 @@ def _insert_actions(
 ) -> int:
     if not actions:
         return 0
+    stores_legacy_times = any(action.legacy_occurred_at is not None for action in actions) and any(
+        column[1] == "legacy_occurred_at" for column in conn.execute("PRAGMA table_info(bill_actions)")
+    )
     inserted = 0
     for action in actions:
         fp = action_fingerprint(action.occurred_at, action.action_text,
@@ -332,6 +334,14 @@ def _insert_actions(
         )
         if cur.rowcount > 0:
             inserted += 1
+        if stores_legacy_times and action.legacy_occurred_at is not None:
+            conn.execute(
+                """
+                UPDATE bill_actions SET legacy_occurred_at = ?
+                WHERE bill_id = ? AND fingerprint = ? AND legacy_occurred_at IS NULL
+                """,
+                (action.legacy_occurred_at.isoformat(), bill_id, fp),
+            )
     return inserted
 
 

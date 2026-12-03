@@ -10,14 +10,19 @@ Before you start:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
 - After swap, refreshes can insert actions and update metadata. Until finish,
   deletions, including cascades from bills, and changes to stored action
-  identities or first-seen timestamps are blocked so swap-back can reconcile
-  writes to the original table.
+  identities or first-seen timestamps are blocked. Inserts can use keys that
+  are free on both tables, so swap-back can replay them on the original table.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
 environment):
 
     bill_action_cleanup.py --ref <project ref> install
+    # Verify legacy Maryland snapshots against original source captures and
+    # check that the source has no dated milestone with the same time and text.
+    # Register the original row IDs for confirmed snapshots in SQL.
+    # INSERT INTO bill_action_cleanup.legacy_snapshot_rows (action_id)
+    # VALUES ('<confirmed legacy snapshot row UUID>');
     bill_action_cleanup.py --ref <project ref> prepare
     bill_action_cleanup.py --ref <project ref> copy --pause 1
     bill_action_cleanup.py --ref <project ref> build
@@ -54,7 +59,10 @@ create unique index concurrently bill_actions_bill_id_fingerprint_key
   on bills.bill_actions (bill_id, fingerprint);
 alter table bills.bill_actions add constraint bill_actions_bill_id_fingerprint_key
   unique using index bill_actions_bill_id_fingerprint_key;
--- Then, unless you mean to try the cleanup again, remove its schemas:
+"""
+
+DROP_STAGING_SCHEMAS = """\
+-- Remove the staging schemas after abort and the key rebuild if cleanup is over.
 --   drop schema bill_action_cleanup cascade;
 --   drop schema bill_action_cleanup_old;
 """
@@ -205,11 +213,14 @@ def run_step(
         return database.call("select bill_action_cleanup.swap()")
     if step == "swap-back":
         status = database.call("select bill_action_cleanup.swap_back()")
-        say("Post-swap writes are reconciled. Run abort and rebuild the original table's unique key before refreshing.")
+        say("Post-swap writes are reconciled. Rebuild the original fingerprint key, then run abort.")
+        say(REBUILD_UNIQUE_INDEX)
         return status
     if step == "abort":
         status = database.call("select bill_action_cleanup.abort()")
-        say(REBUILD_UNIQUE_INDEX)
+        if status["fingerprint_key_needs_rebuild"]:
+            say(REBUILD_UNIQUE_INDEX)
+        say(DROP_STAGING_SCHEMAS)
         return status
     if step == "finish":
         result = database.call("select bill_action_cleanup.finish()")
