@@ -39,12 +39,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -53,8 +55,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-MIGRATIONS = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
+ROOT = Path(__file__).resolve().parents[3]
+MIGRATIONS = ROOT / "supabase" / "migrations"
 RLS_MIGRATION = "20261102120000_bills_row_level_security.sql"
+COVERAGE_REPAIR = "20261130000000_restore_jurisdiction_coverage.sql"
 ADMIN_URL = os.environ.get("AXIOM_BILLS_TEST_POSTGRES_URL")
 IN_CI = bool(os.environ.get("CI"))
 
@@ -794,6 +798,49 @@ def replay(replayable: Server, pre: Database) -> Replay:
     if LATER_SEED_ROWS.strip():
         database.run(LATER_SEED_ROWS)
     return Replay(database, reads_before, reads_after)
+
+
+@pytest.fixture(scope="module")
+def sqlite_full_coverage(tmp_path_factory: pytest.TempPathFactory) -> set[str]:
+    path = tmp_path_factory.mktemp("coverage") / "bills.sqlite"
+    subprocess.run([sys.executable, str(ROOT / "db" / "migrate.py"), str(path)], check=True)
+    with closing(sqlite3.connect(path)) as db:
+        return {
+            code for (code,) in db.execute("select code from jurisdictions where coverage = 'full'")
+        }
+
+
+def _full_coverage(database: Database, schema: str = "bills") -> set[str]:
+    return set(
+        database.run(f"select code from {schema}.jurisdictions where coverage = 'full'").splitlines()
+    )
+
+
+def test_coverage_repair_matches_sqlite(replay, sqlite_full_coverage):
+    assert _full_coverage(replay.database) == sqlite_full_coverage
+
+
+def test_coverage_repair_recovers_updates_run_in_wrong_schema(replayable, sqlite_full_coverage):
+    database = replayable.create_database()
+    initial_schema, *later = sorted(MIGRATIONS.glob("*.sql"))
+    database.run_file(initial_schema)
+    database.run(
+        "create table public.jurisdictions as select code, coverage from bills.jurisdictions"
+    )
+    initial_public_coverage = _full_coverage(database, "public")
+
+    for path in later:
+        if path.name == COVERAGE_REPAIR:
+            misdirected = _full_coverage(database, "public") - initial_public_coverage
+            assert "us-ia" in misdirected
+            assert misdirected.isdisjoint(_full_coverage(database))
+        if path.name.endswith("_coverage.sql"):
+            # Let unqualified coverage updates resolve to the shadow table.
+            database.run(f"set search_path = public, bills;\n{path.read_text(encoding='utf-8')}")
+        else:
+            database.run_file(path)
+
+    assert _full_coverage(database) == sqlite_full_coverage
 
 
 def test_the_catalog_matches_the_file_parsers(replay, pre):
