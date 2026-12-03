@@ -190,7 +190,7 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
                 error = _postgrest_error(resp)
                 if (error.get("code") == "23505"
                         and '"bill_actions_event_key"' in error.get("message", "")):
-                    raise _ActionEventConflict(written, resp.text[:500])
+                    raise _ActionEventConflict(written, resp.text[:500], batch)
             raise RuntimeError(
                 f"Supabase write to {table} failed ({resp.status_code}): "
                 f"{resp.text[:500]}"
@@ -366,15 +366,15 @@ def _remote_child_ids(
 # walk past earlier rows, including any copies that predate cleanup.
 _ACTION_BILLS_PER_READ = 20
 _ACTION_METADATA = ("chamber", "normalized_status", "source_url")
-_ACTION_PLAN_ATTEMPTS = 4
 
 
 class _ActionEventConflict(RuntimeError):
     """The action batch raced with another fingerprint for an exact event."""
 
-    def __init__(self, written: int, message: str) -> None:
+    def __init__(self, written: int, message: str, batch: list[dict]) -> None:
         super().__init__(f"Concurrent bill action insert: {message}")
         self.written = written
+        self.events = {_action_event(row) for row in batch}
 
 
 def _bill_key(bill_id: str) -> str:
@@ -384,6 +384,10 @@ def _bill_key(bill_id: str) -> str:
 
 def _instant(value: str) -> datetime:
     return action_instant(datetime.fromisoformat(value))
+
+
+def _action_event(row: dict) -> tuple[str, datetime, str]:
+    return _bill_key(row["bill_id"]), _instant(row["occurred_at"]), row["action_text"]
 
 
 def _copy_rank(row: dict) -> tuple:
@@ -427,75 +431,96 @@ def _action_write(local: dict, target: dict | None, *, occurred_at: datetime,
 
 
 def _action_changes(local_rows: list[dict], remote_rows: list[dict], *,
-                    snapshot_evidence: frozenset[tuple[str, str]] = frozenset()) -> list[dict]:
+                    snapshot_evidence: frozenset[tuple[str, str]] = frozenset(),
+                    milestone_evidence: Iterable[dict] = ()) -> list[dict]:
     """The inserts and metadata updates that store the local actions.
 
     ``local_rows`` carry remote bill ids, and ``remote_rows`` hold everything
-    stored for those bills. These hold for any input:
+    stored for those bills. Applying the plan then planning again with the
+    same evidence yields no writes. The plan preserves each stored row's
+    date, text, fingerprint, id and ingested_at.
 
-    - A repeat sync writes nothing: applying the result and asking again returns
-      an empty list.
-    - Every distinct local action ends up with a remote row.
-    - An action the remote table already holds, in any number of copies and under
-      any fingerprint, gains no row.
-    - No existing row changes its date, text, fingerprint, id or ingested_at.
-
-    Actions match on bill, moment and text, not on the stored fingerprint, so
-    this holds before and after the cleanup removes the old copies. An undated
-    action matches on bill and text, and its row keeps the earliest date. When a
-    scrape also gives that text a real date, the dated action speaks for it.
+    Dated actions match on bill, moment and text. A Maryland alias also needs
+    source evidence for the exact legacy fingerprint and, for a remote match,
+    its row ID. An undated action matches on bill and text. When a scrape also
+    gives that text a real date, the dated action speaks for it.
     """
     copies_of_event: dict[tuple, list[dict]] = {}
     copies_of_text: dict[tuple, list[dict]] = {}
     for row in remote_rows:
-        bill, text = _bill_key(row["bill_id"]), row["action_text"]
-        copies_of_event.setdefault((bill, _instant(row["occurred_at"]), text), []).append(row)
+        event = _action_event(row)
+        bill, _, text = event
+        copies_of_event.setdefault(event, []).append(row)
         copies_of_text.setdefault((bill, text), []).append(row)
+
+    confirmed_legacy = {}
+    confirmed_remote = {}
+    for evidence in milestone_evidence:
+        bill = _bill_key(evidence["bill_id"])
+        legacy = evidence["legacy_fingerprint"]
+        if (bill, legacy) in snapshot_evidence:
+            continue
+        milestone = evidence["milestone_fingerprint"]
+        confirmed_legacy[bill, legacy] = milestone
+        if evidence["action_id"]:
+            row_id = _bill_key(evidence["action_id"])
+            for fingerprint in (legacy, evidence["cleaned_fingerprint"]):
+                if fingerprint:
+                    confirmed_remote[bill, row_id, fingerprint] = milestone
+
+    # This alias is only usable when one current milestone claims it.
+    legacy_aliases: dict[tuple, set[tuple]] = {}
+    for row in local_rows:
+        if row.get("legacy_occurred_at"):
+            event = _action_event(row)
+            alias = (event[0], _instant(row["legacy_occurred_at"]), event[2])
+            if alias != event:
+                legacy_aliases.setdefault(alias, set()).add(event)
+    alias_for_event = {next(iter(events)): alias for alias, events in legacy_aliases.items()
+                       if len(events) == 1}
+    milestone_for_alias = {
+        alias: action_fingerprint(event[1], event[2]) for event, alias in alias_for_event.items()
+    }
 
     # One local row per action. A database that outlived an old fingerprint can
     # hold two, and both name the same event.
     dated: dict[tuple, dict] = {}
     undated: dict[tuple, dict] = {}
-    legacy_aliases: dict[tuple, set[tuple]] = {}
     for row in local_rows:
-        bill, text = _bill_key(row["bill_id"]), row["action_text"]
-        if is_undated_fingerprint(row["fingerprint"]):
+        event = _action_event(row)
+        bill, _, text = event
+        fingerprint = row["fingerprint"]
+        if is_undated_fingerprint(fingerprint) or (
+            row.get("legacy_maryland") and (bill, fingerprint) in snapshot_evidence
+        ):
+            previous = undated.get((bill, text))
+            if previous is not None:
+                first_seen = min(previous["occurred_at"], row["occurred_at"], key=_instant)
+                if is_undated_fingerprint(previous["fingerprint"]):
+                    row = previous
+                row = {**row, "occurred_at": first_seen}
             undated[bill, text] = row
         else:
-            event = (bill, _instant(row["occurred_at"]), text)
-            if (row.get("legacy_maryland")
-                    and (bill, row["fingerprint"]) in snapshot_evidence):
+            milestone = milestone_for_alias.get(event)
+            if (row.get("legacy_maryland") and milestone
+                    and confirmed_legacy.get((bill, fingerprint)) == milestone):
                 continue
             if (event not in dated or dated[event].get("legacy_maryland")
                     or row.get("legacy_occurred_at")):
                 dated[event] = row
-            if row.get("legacy_occurred_at"):
-                alias = (bill, _instant(row["legacy_occurred_at"]), text)
-                legacy_aliases.setdefault(alias, set()).add(event)
-
-    # A fresh zone-less Maryland milestone supplies its exact old UTC-host
-    # spelling. Give distinct source milestones priority at their own instants.
-    alias_for_event = {}
-    for alias, events in legacy_aliases.items():
-        if len(events) != 1:
-            continue
-        old = dated.get(alias)
-        if old is not None and not old.get("legacy_maryland"):
-            continue
-        if old is not None:
-            del dated[alias]
-        [event] = events
-        alias_for_event[event] = alias
 
     writes: list[dict | None] = []
     for event, row in dated.items():
         copies = copies_of_event.get(event)
-        if not copies and event in alias_for_event:
-            copies = [
-                copy for copy in copies_of_event.get(alias_for_event[event], ())
-                if not is_undated_fingerprint(copy["fingerprint"])
-                and (event[0], copy["fingerprint"]) not in snapshot_evidence
-            ]
+        alias = alias_for_event.get(event)
+        if not copies and alias and alias not in dated:
+            milestone = milestone_for_alias[alias]
+            candidates = copies_of_event.get(alias, [])
+            if all(
+                confirmed_remote.get((event[0], _bill_key(copy.get("id") or ""), copy["fingerprint"]))
+                == milestone for copy in candidates
+            ):
+                copies = candidates
         target = min(copies, key=_copy_rank) if copies else None
         writes.append(_action_write(row, target, occurred_at=event[1], undated=False))
     dated_texts = {(bill, text) for bill, _, text in dated}
@@ -556,17 +581,23 @@ def _snapshot_evidence(client: httpx.Client, local_rows: list[dict],
                 bill = aliases.get((_bill_key(row["bill_id"]), _instant(row["occurred_at"]), row["action_text"]))
                 if bill:
                     bills.add(bill)
+    return frozenset(
+        (_bill_key(row["bill_id"]), row["legacy_fingerprint"])
+        for row in _read_action_evidence(client, "bill_action_snapshot_evidence", bills)
+    )
+
+
+def _read_action_evidence(client: httpx.Client, rpc: str, bills: set[str]) -> list[dict]:
     if not bills:
-        return frozenset()
-    rows = _select_all(
-        client, "rpc/bill_action_snapshot_evidence",
+        return []
+    return _select_all(
+        client, f"rpc/{rpc}",
         {
             "bill_ids": "{" + ",".join(sorted(bills)) + "}",
             "order": "bill_id.asc,legacy_fingerprint.asc",
         },
         allow_missing_rpc=True,
     )
-    return frozenset((_bill_key(row["bill_id"]), row["legacy_fingerprint"]) for row in rows)
 
 
 def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
@@ -584,11 +615,19 @@ def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
             row["id"] for row in local.execute("SELECT id FROM bills WHERE jurisdiction = 'us-md'")
         }
     by_bill: dict[str, list[dict]] = {}
-    legacy_time = ", legacy_occurred_at" if _has_column(local, "bill_actions", "legacy_occurred_at") else ""
+    legacy_time = (
+        "action.legacy_occurred_at" if _has_column(local, "bill_actions", "legacy_occurred_at") else "NULL"
+    )
+    legacy_join = ""
+    if _has_column(local, "bill_action_legacy_times", "legacy_occurred_at"):
+        legacy_time = f"COALESCE({legacy_time}, legacy.legacy_occurred_at)"
+        legacy_join = "LEFT JOIN bill_action_legacy_times AS legacy USING (bill_id, fingerprint)"
     for r in local.execute(f"""
-        SELECT bill_id, occurred_at, chamber, action_text,
-               normalized_status, source_url, fingerprint{legacy_time}
-          FROM bill_actions
+        SELECT action.bill_id, action.occurred_at, action.chamber, action.action_text,
+               action.normalized_status, action.source_url, action.fingerprint,
+               {legacy_time} AS legacy_occurred_at
+          FROM bill_actions AS action
+          {legacy_join}
     """):
         row = dict(r)
         local_id = row["bill_id"]
@@ -601,18 +640,28 @@ def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
     written = 0
     for bill_ids in _chunks(sorted(by_bill), _ACTION_BILLS_PER_READ):
         local_rows = [row for bill_id in bill_ids for row in by_bill[bill_id]]
-        for attempt in range(_ACTION_PLAN_ATTEMPTS):
+        alias_bills = {row["bill_id"] for row in local_rows if row["legacy_occurred_at"]}
+        milestone_evidence = _read_action_evidence(client, "bill_action_milestone_evidence", alias_bills)
+        conflict = None
+        resolved_events = set()
+        while True:
             remote_rows = _remote_rows_by_in(
                 client,
                 "bill_actions",
-                select=("bill_id,occurred_at,chamber,action_text,normalized_status,"
+                select=("id,bill_id,occurred_at,chamber,action_text,normalized_status,"
                         "source_url,fingerprint,ingested_at"),
                 column="bill_id",
                 values=bill_ids,
                 tiebreak="fingerprint",
             )
+            if conflict is not None:
+                winners = conflict.events.intersection(_action_event(row) for row in remote_rows)
+                if not winners - resolved_events:
+                    raise conflict
+                resolved_events.update(winners)
             changes = _action_changes(
                 local_rows, remote_rows, snapshot_evidence=_snapshot_evidence(client, local_rows, remote_rows),
+                milestone_evidence=milestone_evidence,
             )
             try:
                 written += _write_action_changes(client, changes, remote_rows)
@@ -621,8 +670,7 @@ def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
                 # Each rejected POST is atomic. Re-read this bill group to
                 # match the winning row and submit the remaining inserts.
                 written += exc.written
-                if attempt + 1 == _ACTION_PLAN_ATTEMPTS:
-                    raise
+                conflict = exc
     return written
 
 

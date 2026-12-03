@@ -46,7 +46,10 @@
 -- came from a synthesized action and has no matching dated milestone. After
 -- install and before prepare, register the confirmed original row IDs:
 --   insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values (...);
--- The exact snapshot evidence remains available to sync after finish.
+-- For a confirmed legacy row held only in SQLite, register its exact local
+-- fingerprint against its remote Maryland bill UUID:
+--   select bill_action_evidence.register_sqlite_snapshot(...);
+-- Sync can read both kinds of evidence after finish.
 -- Proven snapshots collapse by bill and text to the earliest date. If a
 -- snapshot shares its exact event with a dated row, keep the dated identity.
 -- Unproven legacy rows use the exact action time and text.
@@ -56,7 +59,9 @@
 --   write block. The old table then needs its unique index back before any sync
 --   can write. Run the statements printed by abort over a direct connection.
 -- - After swap, before finish: bill_action_cleanup.py swap-back puts the old table
---   back with the new actions and metadata changes made since the swap. Rebuild
+--   back with the new actions and metadata changes made since the swap. If the
+--   old event key already represents a new action, its original row receives
+--   the new metadata and retains its identity and first-seen fields. Rebuild
 --   the original fingerprint key, then run abort to discard the replacement
 --   and resume refreshes.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
@@ -85,6 +90,8 @@ create table if not exists bill_action_cleanup.post_swap_writes (
   id uuid primary key,
   inserted boolean not null
 );
+
+alter table bill_action_cleanup.post_swap_writes add column if not exists retired_event_id uuid;
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -130,6 +137,24 @@ create table if not exists bill_action_evidence.snapshots (
   primary key (bill_id, legacy_fingerprint)
 );
 
+-- The operator confirms the row against the original source before calling
+-- this. SQLite-only registrations affect sync, independently of the copy.
+create or replace function bill_action_evidence.register_sqlite_snapshot(remote_bill_id uuid, fingerprint text)
+returns void
+language plpgsql as $$
+begin
+  if fingerprint is null or fingerprint !~ '^[0-9a-f]{64}$'
+     or not exists (select from bills.bills where id = remote_bill_id and jurisdiction = 'us-md') then
+    raise exception 'SQLite snapshot evidence requires a Maryland bill and a legacy fingerprint';
+  end if;
+  insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
+    values (remote_bill_id, fingerprint)
+    on conflict do nothing;
+end
+$$;
+revoke all on function bill_action_evidence.register_sqlite_snapshot(uuid, text)
+  from public, anon, authenticated, service_role;
+
 -- An active cleanup installed before the evidence table may already have
 -- committed copy batches. Its frozen source still holds the registered rows.
 do $$
@@ -157,6 +182,30 @@ language sql stable security definer set search_path = pg_catalog as $$
 $$;
 revoke all on function bills.bill_action_snapshot_evidence(uuid[]) from public, anon, authenticated;
 grant execute on function bills.bill_action_snapshot_evidence(uuid[]) to service_role;
+
+-- A candidate UTC alias is not proof: an independent source milestone can
+-- share the old instant and text. Register only source-confirmed legacy hashes.
+-- Anchor remote evidence to the original row ID, which cleanup retains for
+-- the copy it keeps, even when it changes that row's fingerprint.
+create table if not exists bill_action_evidence.milestone_aliases (
+  bill_id uuid not null references bills.bills(id) on delete cascade,
+  legacy_fingerprint text not null check (legacy_fingerprint ~ '^[0-9a-f]{64}$'),
+  milestone_fingerprint text not null check (milestone_fingerprint ~ '^a1:[0-9a-f]{64}$'),
+  action_id uuid,
+  cleaned_fingerprint text,
+  primary key (bill_id, legacy_fingerprint)
+);
+
+create or replace function bills.bill_action_milestone_evidence(bill_ids uuid[])
+returns table (bill_id uuid, legacy_fingerprint text, milestone_fingerprint text, action_id uuid,
+               cleaned_fingerprint text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, e.cleaned_fingerprint
+    from bill_action_evidence.milestone_aliases e
+   where e.bill_id = any(bill_ids)
+$$;
+revoke all on function bills.bill_action_milestone_evidence(uuid[]) from public, anon, authenticated;
+grant execute on function bills.bill_action_milestone_evidence(uuid[]) to service_role;
 
 -- db.action_fingerprint in SQL. test_bill_action_cleanup.py holds the two together.
 create or replace function bill_action_cleanup.action_fingerprint(
@@ -217,20 +266,25 @@ $$;
 -- write. The trigger owner can reach the journal when the API role cannot.
 create or replace function bill_action_cleanup.record_post_swap_write() returns trigger
 language plpgsql security definer set search_path = pg_catalog as $$
+declare
+  replay_event_id uuid;
+  same_action_text boolean;
 begin
   if tg_op = 'INSERT' then
-    -- The retired table is frozen. Reserve its keys for journal replay, even
-    -- when their rows have a different identity in the replacement table.
+    -- Reserve the retired IDs and fingerprints for journal replay.
     if exists (select from bill_action_cleanup_old.bill_actions where id = new.id)
        or exists (select from bill_action_cleanup_old.bill_actions
                    where bill_id = new.bill_id and fingerprint = new.fingerprint) then
       raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
     end if;
-    if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null
-       and exists (select from bill_action_cleanup_old.bill_actions
-                    where bill_id = new.bill_id and occurred_at = new.occurred_at
-                      and md5(action_text) = md5(new.action_text)) then
-      raise unique_violation using message = 'action event is reserved for swap-back';
+    if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
+      select o.id, o.action_text = new.action_text into replay_event_id, same_action_text
+        from bill_action_cleanup_old.bill_actions o
+       where o.bill_id = new.bill_id and o.occurred_at = new.occurred_at
+         and md5(o.action_text) = md5(new.action_text);
+      if same_action_text is false then
+        raise unique_violation using message = 'action text hash conflicts with a retired event';
+      end if;
     end if;
   end if;
   if tg_op = 'UPDATE' and
@@ -239,8 +293,8 @@ begin
      (old.id, old.bill_id, old.occurred_at, old.action_text, old.fingerprint, old.ingested_at) then
     raise exception 'action identity and first-seen timestamps are frozen until finish';
   end if;
-  insert into bill_action_cleanup.post_swap_writes (id, inserted)
-    values (new.id, tg_op = 'INSERT')
+  insert into bill_action_cleanup.post_swap_writes (id, inserted, retired_event_id)
+    values (new.id, tg_op = 'INSERT', replay_event_id)
     on conflict (id) do nothing;
   return null;
 end
@@ -464,6 +518,22 @@ begin
     return 'bill_actions_bill_id_fkey';
   end if;
   analyze bill_action_cleanup.bill_actions;
+  -- The replacement combines exact copies. Its survivor can represent the
+  -- corrected milestone only when every source copy had the same evidence.
+  update bill_action_evidence.milestone_aliases e set cleaned_fingerprint = r.fingerprint
+    from bills.bill_actions o
+    join bill_action_cleanup.bill_actions r on r.id = o.id
+   where o.id = e.action_id and o.bill_id = e.bill_id and o.fingerprint = e.legacy_fingerprint
+     and r.fingerprint like 'a1:%'
+     and not exists (
+       select from bills.bill_actions a
+        where a.bill_id = o.bill_id and a.occurred_at = o.occurred_at and a.action_text = o.action_text
+          and not exists (
+            select from bill_action_evidence.milestone_aliases c
+             where c.bill_id = a.bill_id and c.legacy_fingerprint = a.fingerprint and c.action_id = a.id
+               and c.milestone_fingerprint = e.milestone_fingerprint
+          )
+     );
   update bill_action_cleanup.state set built_at = now();
   return 'statistics';
 end
@@ -752,17 +822,29 @@ begin
   ) then
     raise exception 'post-swap writes conflict with the original fingerprint key';
   end if;
+  if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
+    -- A retained snapshot can carry the ID of a later copy while its time
+    -- comes from the first copy. Replay both writes at their exact events.
+    update bill_action_cleanup.post_swap_writes w
+       set retired_event_id = o.id
+      from bills.bill_actions a
+      join bill_action_cleanup_old.bill_actions o
+        on o.bill_id = a.bill_id and o.occurred_at = a.occurred_at
+       and md5(o.action_text) = md5(a.action_text) and o.action_text = a.action_text
+     where not w.inserted and w.id = a.id;
+  end if;
   alter table bill_action_cleanup_old.bill_actions disable trigger bill_actions_frozen;
   insert into bill_action_cleanup_old.bill_actions
     (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
   select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text, a.normalized_status,
          a.source_url, a.fingerprint, a.ingested_at
     from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-   where w.inserted;
+   where w.inserted and w.retired_event_id is null;
   update bill_action_cleanup_old.bill_actions o
      set chamber = a.chamber, normalized_status = a.normalized_status, source_url = a.source_url
     from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-   where not w.inserted and o.id = w.id;
+   where (not w.inserted or w.retired_event_id is not null)
+     and o.id = coalesce(w.retired_event_id, w.id);
   alter table bill_action_cleanup_old.bill_actions enable trigger bill_actions_frozen;
   drop trigger bill_actions_record_post_swap_write on bills.bill_actions;
   drop trigger bill_actions_freeze_destructive on bills.bill_actions;

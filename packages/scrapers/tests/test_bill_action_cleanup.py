@@ -30,7 +30,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,9 +44,18 @@ from hypothesis import strategies as st
 
 from axiom_bills._common import supabase_sync
 from axiom_bills._common.db import action_fingerprint, action_instant
+from axiom_bills._common.models import Bill
 from axiom_bills.jurisdictions.us_md.bill.scrape import parse_bill as parse_maryland
 
-from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run, free_text, moments
+from .test_bill_action_identity import (
+    ACTIONS,
+    MARYLAND_ROW,
+    _bill,
+    _ci_run,
+    free_text,
+    moments,
+    rest,  # noqa: F401 - a fixture
+)
 from .test_bill_action_postgrest import (
     _old_sync_actions,
     bills_schema,  # noqa: F401 - a fixture
@@ -554,6 +563,45 @@ def test_prepared_cleanup_freezes_snapshot_evidence(old_table) -> None:
     assert old_table.database.run("select count(*) from bill_action_cleanup.legacy_snapshot_rows") == "0"
 
 
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    lineages=st.lists(st.uuids(version=4), min_size=2, max_size=2, unique=True),
+    moment=moments,
+    text=free_text,
+)
+def test_sqlite_snapshot_registration_is_idempotent_and_exact(old_table, lineages, moment, text) -> None:
+    old_table.step("install")
+    registered, other_lineage = [
+        hashlib.sha256((lineage.hex + moment.isoformat() + text).encode()).hexdigest()
+        for lineage in lineages
+    ]
+    rows = old_table.connection.run(f"""
+        begin;
+        select bill_action_evidence.register_sqlite_snapshot('{MARYLAND}', '{registered}');
+        select bill_action_evidence.register_sqlite_snapshot('{MARYLAND}', '{registered}');
+        select coalesce(jsonb_agg(to_jsonb(e)), '[]')
+          from bills.bill_action_snapshot_evidence(array['{MARYLAND}', '{OTHER}']::uuid[]) e;
+        rollback;
+    """)
+
+    assert json.loads(rows) == [{"bill_id": MARYLAND, "legacy_fingerprint": registered}]
+    assert other_lineage not in rows
+
+
+def test_sqlite_snapshot_registration_rejects_nonlegacy_or_nonmaryland_inputs(old_table) -> None:
+    old_table.step("install")
+    for bill, fingerprint in ((OTHER, "a" * 64), (MARYLAND, "u1:" + "a" * 64)):
+        with pytest.raises(RuntimeError, match="SQLite snapshot evidence requires a Maryland bill and a legacy fingerprint"):
+            old_table.connection.run(
+                f"select bill_action_evidence.register_sqlite_snapshot('{bill}', '{fingerprint}')"
+            )
+    for role in ("anon", "authenticated", "service_role"):
+        assert old_table.database.run(
+            f"select has_function_privilege('{role}',"
+            " 'bill_action_evidence.register_sqlite_snapshot(uuid,text)', 'EXECUTE')"
+        ) == "f"
+
+
 def test_install_refuses_to_resume_the_previous_snapshot_ledger(old_table) -> None:
     old_table.step("install")
     old_table.step("prepare")
@@ -737,29 +785,52 @@ def test_the_steps_refuse_to_run_out_of_order(old_table) -> None:
         old_table.step("verify")
 
 
-def test_cleanup_collapses_snapshots_after_event_key_migration(old_table) -> None:
-    action = "Passed by the General Assembly"
-    copies = [Copy(MARYLAND, stamp, action, proven_snapshot=True) for stamp in STAMPS[:2]]
-    ids = _store(old_table.database, copies)
-    old_table.database.run_file(MIGRATION)
-    catalog = _catalog(old_table.database)
-    assert "bill_actions_event_key" in catalog["indexes"]
+@settings(max_examples=8, deadline=None)
+@given(action=free_text, hours_later=st.integers(min_value=1, max_value=72))
+def test_cleanup_collapses_snapshots_after_event_key_migration(
+    replayable,  # noqa: F811 - a fixture
+    bills_schema,  # noqa: F811 - a fixture
+    owner_role,
+    action,
+    hours_later,
+) -> None:
+    first = STAMPS[0]
+    retired = first + timedelta(hours=hours_later)
+    copies = [
+        Copy(MARYLAND, stamp, action, hours_in=run, proven_snapshot=True)
+        for run, stamp in enumerate((first, retired))
+    ]
+    with _fresh_old_table(replayable, bills_schema) as cleanup:
+        ids = _store(cleanup.database, copies)
+        cleanup.database.run_file(MIGRATION)
+        catalog = _catalog(cleanup.database)
+        original = {row["id"]: row for row in cleanup.actions()}
+        assert "bill_actions_event_key" in catalog["indexes"]
 
-    old_table.through_verify(snapshot_ids=ids)
-    old_table.step("swap")
+        cleanup.through_verify(snapshot_ids=ids)
+        cleanup.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids)
-    with pytest.raises(PsqlError, match="action event is reserved for swap-back"):
-        old_table.database.as_role("service_role", f"""
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
-            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'a-new-fingerprint')
+        _assert_matches_the_model(cleanup, copies, ids)
+        assert cleanup.actions()[0]["id"] == ids[1]
+        fingerprint = action_fingerprint(retired, action)
+        snapshot_url = "https://example.test/updated-snapshot"
+        source_url = "https://example.test/new-milestone"
+        new_id = cleanup.database.run(f"""
+            set role service_role;
+            update bills.bill_actions set source_url = '{snapshot_url}' where id = '{ids[1]}';
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint, source_url)
+            values ('{MARYLAND}', '{retired.isoformat()}', {_sql_text(action)}, '{fingerprint}', '{source_url}')
+            returning id
         """)
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
+        assert new_id not in original
+        cleanup.step("swap-back")
+        _rebuild_the_unique_index(cleanup.database)
+        cleanup.step("abort")
 
-    assert _catalog(old_table.database) == catalog
-    assert {row["id"] for row in old_table.actions()} == set(ids)
+        assert _catalog(cleanup.database) == catalog
+        original[ids[0]]["source_url"] = snapshot_url
+        original[ids[1]]["source_url"] = source_url
+        assert {row["id"]: row for row in cleanup.actions()} == original
 
 
 @pytest.mark.parametrize(
@@ -1258,7 +1329,7 @@ def test_the_migration_refuses_a_table_still_holding_its_copies(old_table) -> No
         "update pg_class set reltuples = 6000000 where oid = 'bills.bill_actions'::regclass"
     )
 
-    with pytest.raises(PsqlError, match="still holds its old copies"):
+    with pytest.raises(PsqlError, match="exceeds the estimated size guard"):
         old_table.database.run_file(MIGRATION)
 
 
@@ -1297,6 +1368,49 @@ def test_a_sync_after_the_swap_adds_nothing(
 
     assert counts["bill_actions"] == 1
     assert len(live_rest.actions()) == len(ACTIONS) + 1
+
+
+def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
+    tmp_path, live_rest, owner_role,  # noqa: F811 - fixtures
+) -> None:
+    def maryland_bill(actions):
+        return _bill(actions).model_copy(update={"jurisdiction": "us-md"})
+
+    _ci_run(tmp_path, [maryland_bill([])], "before", jurisdiction="us-md")
+    bill_id = live_rest.database.run("select id from bills.bills where jurisdiction = 'us-md'")
+    action = "Favorable"
+    copies = [Copy(bill_id, stamp, action, proven_snapshot=True) for stamp in STAMPS[:2]]
+    ids = _store(live_rest.database, copies)
+    live_rest.database.run_file(MIGRATION)
+    cleanup = _owned_by_a_plain_role(live_rest.database)
+    original = {row["id"]: row for row in cleanup.actions()}
+    cleanup.through_verify(snapshot_ids=ids)
+    cleanup.step("swap")
+
+    dated = ACTIONS[0].model_copy(update={
+        "action_text": action,
+        "occurred_at": STAMPS[1],
+        "source_url": "https://example.test/datestamp",
+    })
+    unrelated = ACTIONS[1]
+    bill = maryland_bill([dated, unrelated])
+    counts = _ci_run(tmp_path, [bill], "overlap", jurisdiction="us-md")
+
+    assert counts["bill_actions"] == 2
+    after_sync = cleanup.actions()
+    assert len(after_sync) == 3
+    overlap = next(row for row in after_sync if row["fingerprint"] == action_fingerprint(STAMPS[1], action))
+    unrelated_row = next(row for row in after_sync if row["action_text"] == unrelated.action_text)
+    assert overlap["source_url"] == dated.source_url
+
+    cleanup.step("swap-back")
+    _rebuild_the_unique_index(cleanup.database)
+    cleanup.step("abort")
+
+    original[ids[1]].update(chamber=dated.chamber, source_url=dated.source_url)
+    original[unrelated_row["id"]] = unrelated_row
+    assert {row["id"]: row for row in cleanup.actions()} == original
+    assert _ci_run(tmp_path, [bill], "repeat", jurisdiction="us-md")["bill_actions"] == 0
 
 
 def test_a_maryland_sync_after_the_swap_adds_nothing(
@@ -1361,3 +1475,111 @@ def test_a_maryland_sync_after_the_swap_adds_nothing(
         assert live_rest.database.run(
             f"select has_function_privilege('{role}', 'bills.bill_action_snapshot_evidence(uuid[])', 'EXECUTE')"
         ) == allowed
+
+
+@pytest.mark.parametrize("mixed_copies", [False, True], ids=["confirmed", "ambiguous"])
+def test_maryland_milestone_alias_evidence_survives_cleanup(
+    tmp_path, live_rest, owner_role, mixed_copies,  # noqa: F811 - fixtures
+) -> None:
+    bill = parse_maryland({
+        "BillNumber": "HB1", "ReportDateHouseOfOrigin": "2026-03-03",
+        "ReportActionHouseOfOrigin": "Favorable",
+    }, "2026", 2026)
+    assert bill is not None
+    [milestone] = bill.actions
+    alias = milestone.legacy_occurred_at
+    assert alias is not None
+    _ci_run(tmp_path, [bill.model_copy(update={"actions": []})], "bill", jurisdiction="us-md")
+    bill_id = live_rest.database.run("select id from bills.bills where jurisdiction = 'us-md'")
+    text = milestone.action_text
+    copies = [Copy(bill_id, alias, text, hours_in=1, chamber=milestone.chamber,
+                   status=milestone.normalized_status)]
+    if mixed_copies:
+        copies.insert(0, Copy(bill_id, alias, text, chamber=milestone.chamber))
+    ids = _store(live_rest.database, copies)
+    cleanup = _owned_by_a_plain_role(live_rest.database)
+    cleanup.step("install")
+    cleanup.connection.run(f"""
+        insert into bill_action_evidence.milestone_aliases
+          (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+        select bill_id, fingerprint, '{action_fingerprint(milestone.occurred_at, text)}', id
+          from bills.bill_actions where id = '{ids[-1]}'
+    """)
+    cleanup.through_verify()
+    cleanup.step("swap")
+    cleanup.step("finish")
+    [kept] = live_rest.actions()
+    assert kept["id"] == ids[-1]
+
+    assert _ci_run(tmp_path, [bill], "after", jurisdiction="us-md")["bill_actions"] == int(mixed_copies)
+    assert _ci_run(tmp_path, [bill], "repeat", jurisdiction="us-md")["bill_actions"] == 0
+    assert kept in live_rest.actions()
+    assert len(live_rest.actions()) == 1 + int(mixed_copies)
+
+
+def _passage_snapshot(day: int) -> Bill:
+    bill = parse_maryland({
+        "BillNumber": "HB1",
+        "PassedByMGA": True,
+        "StatusCurrentAsOf": f"2026-06-0{day}T12:00:03",
+    }, "2026", 2026)
+    assert bill is not None and len(bill.actions) == 1 and bill.actions[0].undated
+    return bill
+
+
+def _stage_sqlite_only_snapshot(tmp_path: Path) -> tuple[Path, str]:
+    _ci_run(tmp_path, [_passage_snapshot(3)], "long-lived", jurisdiction="us-md")
+    path = tmp_path / "long-lived.sqlite"
+    [historical] = _passage_snapshot(2).actions
+    moment = historical.occurred_at.isoformat()
+    with closing(sqlite3.connect(path)) as local, local:
+        [(local_id,)] = local.execute("select id from bills")
+        legacy_fingerprint = hashlib.sha256(
+            (local_id + moment + historical.action_text).encode()
+        ).hexdigest()
+        local.execute("""
+            insert into bill_actions
+              (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint)
+            select lower(hex(randomblob(16))), bill_id, ?, chamber, action_text,
+                   normalized_status, source_url, ?
+              from bill_actions
+        """, (moment, legacy_fingerprint))
+    return path, legacy_fingerprint
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_sqlite_only_snapshot_between_observations_needs_registration(
+    tmp_path, rest, confirmed,  # noqa: F811 - a fixture
+) -> None:
+    _ci_run(tmp_path, [_passage_snapshot(1)], "first-snapshot", jurisdiction="us-md")
+    path, fingerprint = _stage_sqlite_only_snapshot(tmp_path)
+    [kept] = rest.tables["bill_actions"]
+    kept = kept.copy()
+    if confirmed:
+        rest.tables["bill_action_snapshot_evidence"] = [
+            {"bill_id": kept["bill_id"], "legacy_fingerprint": fingerprint},
+        ]
+
+    assert supabase_sync.sync(str(path))["bill_actions"] == int(not confirmed)
+    assert len(rest.tables["bill_actions"]) == 1 + int(not confirmed)
+    assert rest.tables["bill_actions"][0] == kept
+    assert supabase_sync.sync(str(path))["bill_actions"] == 0
+
+
+def test_a_confirmed_sqlite_only_snapshot_stays_collapsed_after_finish(
+    tmp_path, live_rest, owner_role,  # noqa: F811 - fixtures
+) -> None:
+    _ci_run(tmp_path, [_passage_snapshot(1)], "first-snapshot", jurisdiction="us-md")
+    cleanup = _owned_by_a_plain_role(live_rest.database)
+    cleanup.through_verify()
+    cleanup.step("swap")
+    cleanup.step("finish")
+    [kept] = live_rest.actions()
+
+    path, fingerprint = _stage_sqlite_only_snapshot(tmp_path)
+    assert live_rest.actions() == [kept]
+    cleanup.connection.run(
+        f"select bill_action_evidence.register_sqlite_snapshot('{kept['bill_id']}', '{fingerprint}')"
+    )
+    assert supabase_sync.sync(str(path))["bill_actions"] == 0
+    assert live_rest.actions() == [kept]

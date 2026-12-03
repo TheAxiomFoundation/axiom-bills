@@ -10,8 +10,9 @@ Before you start:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
 - After swap, refreshes can insert actions and update metadata. Until finish,
   deletions, including cascades from bills, and changes to stored action
-  identities or first-seen timestamps are blocked. Inserts can use keys that
-  are free on both tables, so swap-back can replay them on the original table.
+  identities or first-seen timestamps are blocked. Inserts use IDs and
+  fingerprints free on both tables. If an insert overlaps a retired exact
+  event, swap-back applies its metadata to that event's original row.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
@@ -23,6 +24,29 @@ environment):
     # Register the original row IDs for confirmed snapshots in SQL.
     # INSERT INTO bill_action_cleanup.legacy_snapshot_rows (action_id)
     # VALUES ('<confirmed legacy snapshot row UUID>');
+    # For a confirmed row held only in SQLite, use its bill_actions.fingerprint.
+    # Match the bill in Supabase by jurisdiction, session, chamber and number.
+    # As the database owner, register the remote bill UUID and the exact local
+    # fingerprint. This also works after finish for a database found later.
+    # SELECT bill_action_evidence.register_sqlite_snapshot(
+    #     '<remote Maryland bill UUID>', '<confirmed legacy SQLite fingerprint>');
+    # Use the original source capture for each registration, even when it is
+    # between two observations with the same action text.
+    #
+    # For a Maryland milestone stored at the old UTC-host instant, confirm
+    # the original source field and its corrected instant. Register each
+    # confirmed remote copy before prepare. Cleanup carries the evidence forward
+    # only when all rows at the old instant with the same text are confirmed:
+    # INSERT INTO bill_action_evidence.milestone_aliases
+    #     (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
+    # SELECT a.bill_id, a.fingerprint, bill_action_cleanup.action_fingerprint(
+    #     '<corrected instant with UTC offset>'::timestamptz, a.action_text, false), a.id
+    # FROM bills.bill_actions a JOIN bills.bills b ON b.id = a.bill_id
+    # WHERE a.id = '<confirmed legacy milestone row UUID>'
+    #   AND b.jurisdiction = 'us-md' AND a.fingerprint ~ '^[0-9a-f]{64}$';
+    # For a confirmed legacy milestone held only in SQLite, use its exact
+    # fingerprint, its matching remote bill UUID and the corrected milestone
+    # fingerprint. Leave action_id null.
     bill_action_cleanup.py --ref <project ref> prepare
     bill_action_cleanup.py --ref <project ref> copy --pause 1
     bill_action_cleanup.py --ref <project ref> build

@@ -1,8 +1,8 @@
--- One row per action on a bill, at the database's level.
+-- Reject exact event duplicates on a bill.
 --
--- The sync already finds an action by bill, moment and text before it writes. This
--- index holds any other writer to the same rule. It hashes the text because action
--- text can outgrow a btree entry.
+-- The key is bill, moment and text hash. It leaves snapshots with different
+-- dates eligible to coexist. It hashes the text because action text can outgrow
+-- a btree entry.
 --
 -- The manual cleanup builds this index on the replacement table. If the index
 -- is absent, the migration uses the estimated row count as a guard before
@@ -14,7 +14,7 @@ begin
     return;
   end if;
   if (select reltuples from pg_class where oid = 'bills.bill_actions'::regclass) > 5000000 then
-    raise exception 'bills.bill_actions still holds its old copies: run supabase/manual/bill_action_cleanup.py first';
+    raise exception 'bills.bill_actions exceeds the estimated size guard: run supabase/manual/bill_action_cleanup.py first';
   end if;
   create unique index bill_actions_event_key
     on bills.bill_actions (bill_id, occurred_at, md5(action_text));

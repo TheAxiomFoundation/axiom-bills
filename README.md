@@ -155,15 +155,21 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
-Once the manual cleanup is complete, `bills.bill_actions` holds one row per
-action identity on a bill. Dated actions use the moment and text. Actions known
-to come from an undated snapshot use text alone. Cleanup retains registered
-snapshot evidence for sync. Legacy rows without that evidence retain their
-moment and text. Maryland date-only milestones use midnight on the source's
-Eastern calendar date, and zone-less hearings use the Eastern clock. Sync
-uses the source milestone to match a timestamp stored by the old parser and
-keeps the matched row's identity and first-seen time. An unchanged repeat sync
-writes no actions. `packages/scrapers/tests/test_bill_action_identity.py` states
+Cleanup collapses dated copies with the same bill, instant and text, and
+confirmed undated snapshots with the same bill and text. The runbook accepts
+source-confirmed snapshot row IDs from Supabase and exact legacy fingerprints
+from SQLite, including rows held only in SQLite. Snapshot evidence applies to
+the registered fingerprint's SQLite lineage. Earlier and later observations
+with matching text still require evidence from the original source.
+
+Maryland date-only milestones use midnight on the source's Eastern calendar
+date, and zone-less hearings use the Eastern clock. To match a different
+instant assigned by the old parser, sync needs evidence linking the legacy
+fingerprint and remote row ID to the same milestone. Cleanup carries the
+evidence forward when it can confirm every copy at that instant with the same
+text. Sync keeps the matched row's identity and first-seen time. Ambiguous
+matches retain both events. An unchanged repeat sync writes no actions.
+`packages/scrapers/tests/test_bill_action_identity.py` states
 these rules as properties. `test_bill_action_postgrest.py` and tests in
 `test_bill_action_cleanup.py` check them on whole syncs through real PostgREST,
 and also need `AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without
@@ -174,9 +180,17 @@ Earlier refreshes hashed a new local bill ID on each run, so each run could
 store another copy of an action already in Supabase. The manual runbook in
 `supabase/manual/bill_action_cleanup.py` builds a replacement table in batches,
 verifies it and swaps it in. The swap's final checks include counting rows in
-the replacement while writes are blocked. When the event key is in place,
-sync can replan after a concurrent insert with a different fingerprint. Both
-refresh workflows use manual dispatch, and cleanup is a separate manual operation.
+the replacement while writes are blocked. During the rollback window, an
+insert can share an exact event with a retired row. Swap-back reconciles the
+metadata onto the retired row while preserving its identity and first-seen time.
+
+The event-key migration rejects duplicate bill, instant and action text hash
+combinations. Rows with different snapshot dates can coexist. The migration
+uses an estimated row count to guard index creation. On a concurrent
+event-key conflict, sync replans the failed batch while the next read reveals
+a new winning event from that batch. Replanning can update the winner's
+metadata and preserves its identity and first-seen fields. Either refresh
+workflow requires manual dispatch, and cleanup is a separate manual operation.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
