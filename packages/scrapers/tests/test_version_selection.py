@@ -1,0 +1,134 @@
+"""Exercise legislative-stage selection through both consumers of stored labels."""
+
+import hashlib
+import sqlite3
+import sys
+from contextlib import closing
+from importlib import import_module
+from importlib.util import find_spec, module_from_spec
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from axiom_bills._common import diff_precompute
+from axiom_bills._common.db import connect
+
+
+MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
+SENATE_AMENDMENT = "engrossed-amendment-senate-html"
+OTHER_TEXT = "This measure shall take effect on January 1, 2027."
+SELECTED_TEXT = "This measure shall take effect on February 1, 2027."
+
+
+def _document_url(label):
+    return f"https://bills.example.invalid/{label}"
+
+
+@pytest.fixture(params=[
+    pytest.param(
+        ("us", "HR1", "html", "received-in-senate-html", SENATE_AMENDMENT),
+        id="senate-receipt",
+    ),
+    pytest.param(
+        ("us", "HR1", "html", "held-at-desk-senate-html", SENATE_AMENDMENT),
+        id="senate-hold",
+    ),
+    pytest.param(
+        ("us-dc", "B26-0001", "pdf", "B26-0001_Public_Law_Memorandum", "SignedEnacted"),
+        id="dc-attachment",
+    ),
+])
+def bill_editions(tmp_path, request):
+    jurisdiction, bill_number, format_, other_label, selected_label = request.param
+    db_path = str(tmp_path / "bills.sqlite")
+    with closing(sqlite3.connect(db_path)) as conn:
+        for migration in ("001_init.sql", "004_encodings_and_citations.sql"):
+            conn.executescript((MIGRATIONS / migration).read_text())
+    with connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, jurisdiction, name) VALUES ('session', ?, 'test')",
+            (jurisdiction,),
+        )
+        conn.execute(
+            "INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)"
+            " VALUES ('bill', ?, 'session', 'lower', ?, ?)",
+            (jurisdiction, bill_number, _document_url(bill_number)),
+        )
+        conn.executemany(
+            "INSERT INTO bill_versions (id, bill_id, label, source_url, format)"
+            " VALUES (?, 'bill', ?, ?, ?)",
+            [(label, label, _document_url(label), format_)
+             for label in (other_label, selected_label)],
+        )
+    return db_path, jurisdiction, format_, other_label, selected_label
+
+
+@pytest.fixture
+def text_fetcher(monkeypatch):
+    name = "axiom_bills._common.text_fetcher"
+    if find_spec("selectolax") is not None:
+        return import_module(name)
+
+    # Conversion is stubbed in the fetch test. Load an isolated copy so the
+    # stand-in parser cannot leak into tests that exercise real conversion.
+    parser = ModuleType("selectolax.parser")
+    parser.HTMLParser = None
+    spec = find_spec(name)
+    module = module_from_spec(spec)
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "selectolax.parser", parser)
+        spec.loader.exec_module(module)
+    return module
+
+
+def test_fetch_picks_legislative_edition(bill_editions, text_fetcher, monkeypatch):
+    db_path, jurisdiction, _, other_label, selected_label = bill_editions
+    documents = {
+        _document_url(other_label): OTHER_TEXT.encode(),
+        _document_url(selected_label): SELECTED_TEXT.encode(),
+    }
+    http = Mock()
+    http.get.side_effect = lambda url: SimpleNamespace(status_code=200, content=documents[url])
+    monkeypatch.setattr(text_fetcher, "RateLimitedClient", lambda **kwargs: http)
+    monkeypatch.setattr(text_fetcher, "_to_text", lambda format_, body: body.decode())
+
+    counts = text_fetcher.fetch_for_jurisdiction(jurisdiction, db_path=db_path)
+
+    assert counts["fetched"] == 1
+    http.get.assert_called_once_with(_document_url(selected_label))
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT version_label, text FROM bill_texts").fetchall()
+    assert [tuple(row) for row in rows] == [(selected_label, SELECTED_TEXT)]
+
+
+def test_diff_picks_legislative_edition_and_effective_date(bill_editions, monkeypatch):
+    db_path, jurisdiction, format_, other_label, selected_label = bill_editions
+
+    def unexpected_corpus(*args, **kwargs):
+        pytest.fail("Edition selection should not contact the corpus")
+
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", unexpected_corpus)
+
+    earlier, later = "2026-10-01 00:00:00", "2026-10-02 00:00:00"
+    # The Senate amendment is newer, while the D.C. attachment was fetched
+    # after the signed act.
+    other_fetched_at, selected_fetched_at = (
+        (earlier, later) if jurisdiction == "us" else (later, earlier)
+    )
+    with connect(db_path) as conn:
+        for label, text, fetched_at in (
+            (other_label, OTHER_TEXT, other_fetched_at),
+            (selected_label, SELECTED_TEXT, selected_fetched_at),
+        ):
+            conn.execute(
+                "INSERT INTO bill_texts (id, bill_id, version_label, source_url, format,"
+                " text, text_sha256, fetched_at) VALUES (?, 'bill', ?, ?, ?, ?, ?, ?)",
+                (label, label, _document_url(label), format_, text,
+                 hashlib.sha256(text.encode()).hexdigest(), fetched_at),
+            )
+        payload = diff_precompute.compute_one_bill(conn, "bill", db_path=db_path)
+
+    assert payload["statutory_effective_from"] == "2027-02-01"
+    assert payload["source_text_sha256"] == hashlib.sha256(SELECTED_TEXT.encode()).hexdigest()

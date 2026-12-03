@@ -37,6 +37,19 @@ def test_unknown_labels_rank_zero():
     assert stage_rank("") == 0
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "B26-0001_Public_Law_Memorandum",
+        "Public_Law_Memorandum.pdf",
+        "Placed_on_Calendar_Notice",
+        "Committee_Discharged_House_Minutes.html",
+    ],
+)
+def test_edition_phrases_in_attachment_titles_rank_zero(label):
+    assert stage_rank(label) == 0
+
+
 # Baseline ranks from main for the audited stored labels and spelling variants.
 _UNCHANGED_RANKS = {
     "SignedEnacted": 85,  # D.C. scraper history fixture
@@ -51,11 +64,15 @@ _UNCHANGED_RANKS = {
     "engrossed-in-senate-html": 60,
     "enrolled-bill-html": 80,
     "enrolled-html": 80,
+    "held-at-desk-senate-html": 0,
+    "held-at-desk-senate-pdf": 0,
     "introduced-in-house-html": 10,
     "introduced-in-senate-html": 10,
     "printed-as-passed-html": 55,
     "re-engrossed-pdf": 60,
     "re-enrolled-xml": 80,
+    "received-in-senate-html": 0,
+    "received-in-senate-xml": 0,
     "reengrossed-pdf": 60,
     "reenrolled": 80,
     "reenrolled-xml": 80,
@@ -110,11 +127,7 @@ _RANK_CHANGES = {
     "agreed-to-senate-html": (0, 55),
     "public-print-html": (0, 55),
     "public-print-xml": (0, 55),
-    # Recognize versions recording receipt, hold, or return to a chamber.
-    "held-at-desk-senate-html": (0, 65),
-    "held-at-desk-senate-pdf": (0, 65),
-    "received-in-senate-html": (0, 65),
-    "received-in-senate-xml": (0, 65),
+    # Recognize versions recording return to a chamber.
     "returned-to-the-house-by-unanimous-consent-html": (0, 75),
     "returned-to-house-by-unanimous-consent-html": (0, 75),
     # An embedded substring does not make an unknown label a report.
