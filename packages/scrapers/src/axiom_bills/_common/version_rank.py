@@ -74,6 +74,8 @@ def stage_rank(label: str | None, *, jurisdiction: str) -> int:
             edition = normalized
         if edition in _FEDERAL_EDITION_RANKS:
             return _FEDERAL_EDITION_RANKS[edition]
+    if jurisdiction == "us-dc" and normalized == "enrollment":
+        return _STAGE_WORD_RANKS["enrolled"]
     # Receipt and desk holds are transmission labels and stay at the default rank.
     return max(
         (_STAGE_WORD_RANKS.get(word, 0) for word in normalized.split()), default=0

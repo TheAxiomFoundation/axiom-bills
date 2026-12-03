@@ -63,6 +63,16 @@ def fetch_for_jurisdiction(
 
     try:
         with connect(db_path) as conn:
+            has_document_roles = (
+                jurisdiction == "us-dc"
+                and conn.execute(
+                    """
+                SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'bill_version_document_roles'
+                """
+                ).fetchone()
+                is not None
+            )
             # Pick one preferred version per bill so we don't pull all 8
             # textVersions × 4 formats per bill on first pass.
             bills = conn.execute(
@@ -77,7 +87,7 @@ def fetch_for_jurisdiction(
                 bill_id = bill["id"]
                 versions = conn.execute(
                     """
-                    SELECT label, source_url, format
+                    SELECT id, label, source_url, format
                       FROM bill_versions
                      WHERE bill_id = ?
                     """,
@@ -87,6 +97,22 @@ def fetch_for_jurisdiction(
                     continue
                 counts["versions_seen"] += len(versions)
 
+                document_roles = {}
+                if has_document_roles:
+                    document_roles = dict(
+                        conn.execute(
+                            """
+                            SELECT r.version_id, r.is_bill_text
+                              FROM bill_version_document_roles AS r
+                              JOIN bill_versions AS v ON v.id = r.version_id
+                             WHERE v.bill_id = ?
+                            """,
+                            (bill_id,),
+                        )
+                    )
+                if document_roles:
+                    versions = [v for v in versions if document_roles.get(v["id"])]
+
                 # Try later stages first, then use format preference within a stage.
                 candidates = sorted(
                     (v for v in versions if v["format"].lower() in fmt_pref),
@@ -95,6 +121,10 @@ def fetch_for_jurisdiction(
                         fmt_pref[v["format"].lower()],
                     ),
                 )
+                # D.C. rows scraped before roles were stored may contain
+                # attachments, so retain the single-candidate behavior.
+                if jurisdiction == "us-dc" and not document_roles:
+                    candidates = candidates[:1]
                 for chosen in candidates:
                     try:
                         response = http.get(chosen["source_url"])

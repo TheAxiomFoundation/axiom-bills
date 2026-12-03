@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from .amendment_blocks import apply_block, parse_bill_amendments
@@ -154,29 +155,33 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
 
 
 def compute_one_bill(
-    conn: sqlite3.Connection, bill_id: str, db_path: str = DEFAULT_DB
+    conn: sqlite3.Connection,
+    bill_id: str,
+    db_path: str = DEFAULT_DB,
+    *,
+    stored_text: Mapping[str, str] | None = None,
 ) -> dict:
-    """Compute the same JSON shape the API returned for /bills/{id}/diffs."""
-    # Highest legislative stage wins; fetched_at only breaks ties.
-    # Ordering by fetched_at alone let an older-stage text shadow an
-    # enrolled one whenever their fetch times interleaved.
-    text_rows = conn.execute(
-        """
-        SELECT t.version_label, t.text, t.text_sha256, t.fetched_at, b.jurisdiction
-          FROM bill_texts AS t
-          JOIN bills AS b ON b.id = t.bill_id
-         WHERE t.bill_id = ?
-        """,
-        (bill_id,),
-    ).fetchall()
-    text_row = max(
-        text_rows,
-        key=lambda r: (
-            stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
-            r["fetched_at"] or "",
-        ),
-        default=None,
-    )
+    """Compute diffs from the best local text or a higher stored edition."""
+    text_row = stored_text
+    if text_row is None:
+        # Highest legislative stage wins; fetched_at only breaks ties.
+        text_rows = conn.execute(
+            """
+            SELECT t.version_label, t.text, t.text_sha256, t.fetched_at, b.jurisdiction
+              FROM bill_texts AS t
+              JOIN bills AS b ON b.id = t.bill_id
+             WHERE t.bill_id = ?
+            """,
+            (bill_id,),
+        ).fetchall()
+        text_row = max(
+            text_rows,
+            key=lambda r: (
+                stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
+                r["fetched_at"] or "",
+            ),
+            default=None,
+        )
     bill_text = text_row["text"] if text_row else ""
     text_sha = text_row["text_sha256"] if text_row else None
 

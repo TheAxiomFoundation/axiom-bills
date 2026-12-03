@@ -1,6 +1,8 @@
 """Exercise legislative-stage selection through both consumers of stored labels."""
 
 import hashlib
+import io
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -13,8 +15,10 @@ from unittest.mock import Mock
 
 import pytest
 from axiom_bills._common import diff_precompute
-from axiom_bills._common.db import connect
-from axiom_bills._common.models import BillVersion
+from axiom_bills._common.db import connect, write
+from axiom_bills._common.models import Bill, BillVersion, Chamber, ScrapeResult
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from tests.fixtures.dc_bill_detail import DETAIL
 
@@ -167,3 +171,113 @@ def test_diff_picks_legislative_edition_and_effective_date(bill_editions, monkey
         payload["source_text_sha256"]
         == hashlib.sha256(SELECTED_TEXT.encode()).hexdigest()
     )
+
+
+def _pdf_body(text):
+    out = io.BytesIO()
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {
+                    NameObject("/F1"): DictionaryObject(
+                        {
+                            NameObject("/Type"): NameObject("/Font"),
+                            NameObject("/Subtype"): NameObject("/Type1"),
+                            NameObject("/BaseFont"): NameObject("/Helvetica"),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    contents = DecodedStreamObject()
+    contents.set_data(f"BT /F1 12 Tf 10 100 Td ({text}) Tj ET".encode())
+    page[NameObject("/Contents")] = contents
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "enrollment_available", [True, False], ids=["enrollment", "none"]
+)
+def test_dc_fetch_falls_back_only_to_legislative_text(
+    tmp_path, text_fetcher, monkeypatch, enrollment_available
+):
+    dc = _load_with_unused_parser(
+        "axiom_bills.jurisdictions.us_dc.bill.scrape", monkeypatch
+    )
+    session = dc.session_for_period(26)
+    versions = dc._versions(DETAIL)
+    bill = Bill(
+        jurisdiction="us-dc",
+        session_name=session.name,
+        chamber=Chamber.JOINT,
+        number=DETAIL["legislationNumber"],
+        source_url=_document_url(DETAIL["legislationNumber"]),
+        versions=versions,
+    )
+    db_path = str(tmp_path / "bills.sqlite")
+    with closing(sqlite3.connect(db_path)) as conn:
+        for migration in (
+            "001_init.sql",
+            "004_encodings_and_citations.sql",
+            "063_bill_version_document_roles.sql",
+        ):
+            conn.executescript((MIGRATIONS / migration).read_text())
+    write(ScrapeResult(jurisdiction="us-dc", session=session, bills=[bill]), db_path)
+
+    urls = {version.label: version.source_url for version in versions}
+    missing = SimpleNamespace(status_code=404, content=b"")
+    documents = {
+        urls["SignedEnacted"]: missing,
+        urls["DC Register"]: missing,
+        urls["B26-0001_Memorandum"]: SimpleNamespace(
+            status_code=200, content=_pdf_body(OTHER_TEXT)
+        ),
+        urls["Enrollment"]: SimpleNamespace(
+            status_code=200, content=_pdf_body(SELECTED_TEXT)
+        )
+        if enrollment_available
+        else missing,
+        urls["legislation text"]: SimpleNamespace(
+            status_code=200,
+            content=_pdf_body("This measure shall take effect on March 1, 2027."),
+        )
+        if enrollment_available
+        else missing,
+    }
+    http = Mock()
+    http.get.side_effect = documents.__getitem__
+    monkeypatch.setattr(text_fetcher, "RateLimitedClient", lambda **kwargs: http)
+    monkeypatch.setattr(
+        diff_precompute,
+        "fetch_corpus",
+        Mock(
+            side_effect=AssertionError("Date-only text should not contact the corpus")
+        ),
+    )
+
+    counts = text_fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
+    diff_precompute.precompute_all(db_path=db_path, jurisdiction="us-dc")
+
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT version_label, text FROM bill_texts").fetchall()
+        stored_bill = conn.execute("SELECT diffs FROM bills").fetchone()
+    requests = [request.args[0] for request in http.get.call_args_list]
+    date = json.loads(stored_bill["diffs"])["statutory_effective_from"]
+    if enrollment_available:
+        assert [tuple(row) for row in rows] == [("Enrollment", SELECTED_TEXT)]
+        assert date == "2027-02-01"
+        assert counts["fetched"] == 1
+        assert requests == [urls["SignedEnacted"], urls["Enrollment"]]
+    else:
+        assert rows == []
+        assert date is None
+        assert counts["skipped"] == 1
+        assert requests == [
+            urls["SignedEnacted"],
+            urls["Enrollment"],
+            urls["legislation text"],
+        ]

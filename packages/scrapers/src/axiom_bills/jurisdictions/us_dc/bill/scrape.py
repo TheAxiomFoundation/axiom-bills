@@ -151,12 +151,24 @@ def _versions(detail: dict[str, Any]) -> list[BillVersion]:
     versions: list[BillVersion] = []
     seen: set[str] = set()
 
-    def add(label: str, url: str | None) -> None:
+    def add(label: str, url: str | None, *, is_bill_text: bool = True) -> None:
         source_url = _absolute_url(_clean_text(url))
         if not source_url or source_url in seen:
             return
+        label = _clean_text(label) or "document"
+        if not is_bill_text and any(
+            version.label == label and version.is_bill_text for version in versions
+        ):
+            return
         seen.add(source_url)
-        versions.append(BillVersion(label=_clean_text(label) or "document", source_url=source_url, format=_format_for_url(source_url)))
+        versions.append(
+            BillVersion(
+                label=label,
+                source_url=source_url,
+                format=_format_for_url(source_url),
+                is_bill_text=is_bill_text,
+            )
+        )
 
     add("legislation text", detail.get("legislationTextUrl"))
     for row in detail.get("legislationHistory") or []:
@@ -174,10 +186,16 @@ def _versions(detail: dict[str, Any]) -> list[BillVersion]:
                     )
             dc_register = data.get("dCRegisterURL")
             if dc_register:
-                add("DC Register", dc_register)
+                add("DC Register", dc_register, is_bill_text=False)
     for document in detail.get("otherDocuments") or []:
         if isinstance(document, dict):
-            add(_clean_text(document.get("documentTitle")) or _clean_text(document.get("documentTypeName")) or "other document", document.get("url"))
+            add(
+                _clean_text(document.get("documentTitle"))
+                or _clean_text(document.get("documentTypeName"))
+                or "other document",
+                document.get("url"),
+                is_bill_text=False,
+            )
     return versions
 
 

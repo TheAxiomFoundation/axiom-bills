@@ -1,13 +1,15 @@
 """Exercise fallback and recovery for synthetic federal bill editions."""
 
+import hashlib
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from unittest.mock import Mock, call
 
 import httpx
 import pytest
-from axiom_bills._common import diff_precompute
+from axiom_bills._common import diff_precompute, supabase_sync
 from axiom_bills._common.db import connect
 
 from . import test_version_selection
@@ -19,13 +21,20 @@ HTML_URL = f"https://bills.example.invalid/{HTML_LABEL}"
 PDF_URL = f"https://bills.example.invalid/{PDF_LABEL}"
 HTML_TEXT = "This measure shall take effect on February 1, 2027."
 PDF_TEXT = "This measure shall take effect on January 1, 2027."
+RECOVERED_PDF_TEXT = f"{PDF_TEXT} This is the latest public-law text."
 HTML_BODY = f"<p>{HTML_TEXT}</p>".encode()
 PDF_BODY = b"extractable PDF"
+RECOVERED_PDF_BODY = b"revised extractable PDF"
 
 
 @pytest.fixture
 def federal_bill_db(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "bills.sqlite")
+    _block_corpus_access(monkeypatch)
+    return _create_federal_bill_db(tmp_path / "bills.sqlite")
+
+
+def _create_federal_bill_db(path, *, bill_id="bill", session_id="session"):
+    db_path = str(path)
     with closing(sqlite3.connect(db_path)) as conn:
         for migration in ("001_init.sql", "004_encodings_and_citations.sql"):
             conn.executescript(
@@ -33,21 +42,26 @@ def federal_bill_db(tmp_path, monkeypatch):
             )
     with connect(db_path) as conn:
         conn.execute(
-            "INSERT INTO sessions (id, jurisdiction, name) VALUES ('session', 'us', 'test')"
+            "INSERT INTO sessions (id, jurisdiction, name) VALUES (?, 'us', 'test')",
+            (session_id,),
         )
         conn.execute(
             "INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)"
-            " VALUES ('bill', 'us', 'session', 'lower', 'HR1', ?)",
-            (HTML_URL,),
+            " VALUES (?, 'us', ?, 'lower', 'HR1', ?)",
+            (bill_id, session_id, HTML_URL),
         )
         conn.executemany(
             "INSERT INTO bill_versions (id, bill_id, label, source_url, format)"
-            " VALUES (?, 'bill', ?, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?)",
             [
-                (HTML_LABEL, HTML_LABEL, HTML_URL, "html"),
-                (PDF_LABEL, PDF_LABEL, PDF_URL, "pdf"),
+                (HTML_LABEL, bill_id, HTML_LABEL, HTML_URL, "html"),
+                (PDF_LABEL, bill_id, PDF_LABEL, PDF_URL, "pdf"),
             ],
         )
+    return db_path
+
+
+def _block_corpus_access(monkeypatch):
     monkeypatch.setattr(
         diff_precompute,
         "fetch_corpus",
@@ -55,14 +69,17 @@ def federal_bill_db(tmp_path, monkeypatch):
             side_effect=AssertionError("Date-only text should not contact the corpus")
         ),
     )
-    return db_path
 
 
 @pytest.fixture
 def http(text_fetcher, monkeypatch):
     client = Mock()
     monkeypatch.setattr(text_fetcher, "RateLimitedClient", lambda **kwargs: client)
-    conversions = {("html", HTML_BODY): HTML_TEXT, ("pdf", PDF_BODY): PDF_TEXT}
+    conversions = {
+        ("html", HTML_BODY): HTML_TEXT,
+        ("pdf", PDF_BODY): PDF_TEXT,
+        ("pdf", RECOVERED_PDF_BODY): RECOVERED_PDF_TEXT,
+    }
     monkeypatch.setattr(
         text_fetcher, "_to_text", lambda format_, body: conversions.get((format_, body))
     )
@@ -128,3 +145,127 @@ def test_fetch_skips_once_when_all_candidates_fail(federal_bill_db, text_fetcher
     assert counts == {"bills_seen": 1, "versions_seen": 2, "fetched": 0, "skipped": 1}
     assert http.get.call_args_list == [call(PDF_URL), call(HTML_URL)]
     _assert_stored_bill(federal_bill_db, texts={}, effective_date=None)
+
+
+@pytest.fixture
+def remote_tables(monkeypatch):
+    tables = defaultdict(dict)
+
+    def respond(request):
+        rows = tables[request.url.path.rsplit("/", 1)[-1]]
+        params = request.url.params
+        if request.method == "POST":
+            key_columns = params["on_conflict"].split(",")
+            for row in json.loads(request.content):
+                key = tuple(row[column] for column in key_columns)
+                rows.setdefault(key, {}).update(row)
+            return httpx.Response(201)
+
+        assert request.method == "GET"
+        selected = list(rows.values())
+        for column, query in params.multi_items():
+            if column not in {"select", "order"}:
+                assert query.startswith("in.(") and query.endswith(")"), query
+                values = query[4:-1].split(",")
+                selected = [row for row in selected if row[column] in values]
+        columns = params["select"].split(",")
+        return httpx.Response(
+            200, json=[{column: row[column] for column in columns} for row in selected]
+        )
+
+    monkeypatch.setattr(
+        supabase_sync,
+        "_client",
+        lambda: httpx.Client(
+            base_url="https://remote.example.invalid",
+            transport=httpx.MockTransport(respond),
+        ),
+    )
+    return tables
+
+
+def test_federal_refresh_preserves_public_law_during_pdf_outage(
+    tmp_path, monkeypatch, text_fetcher, http, remote_tables
+):
+    _block_corpus_access(monkeypatch)
+
+    def refresh(
+        run,
+        responses,
+        requested_urls,
+        *,
+        remote_bill_id="bill-initial",
+        advertise_pdf=True,
+    ):
+        # Each refresh has fresh SQLite and new local bill and session IDs.
+        db_path = _create_federal_bill_db(
+            tmp_path / f"{run}.sqlite",
+            bill_id=f"bill-{run}",
+            session_id=f"session-{run}",
+        )
+        if not advertise_pdf:
+            with connect(db_path) as conn:
+                conn.execute("DELETE FROM bill_versions WHERE label = ?", (PDF_LABEL,))
+        http.reset_mock()
+        http.get.side_effect = responses
+        text_fetcher.fetch_for_jurisdiction("us", db_path=db_path)
+        assert http.get.call_args_list == [call(url) for url in requested_urls]
+
+        diff_precompute.precompute_all(db_path=db_path, jurisdiction="us")
+        supabase_sync.hydrate_stored_sections(db_path)
+        with connect(db_path) as conn:
+            diffs = json.loads(conn.execute("SELECT diffs FROM bills").fetchone()[0])
+
+        supabase_sync.sync(db_path)
+        (remote_bill,) = remote_tables["bills"].values()
+        assert remote_bill["id"] == remote_bill_id
+        assert remote_bill["diffs"] == diffs
+        remote_texts = {
+            row["version_label"]: row["text"]
+            for row in remote_tables["bill_texts"].values()
+        }
+        return diffs, remote_texts
+
+    diffs, remote_texts = refresh(
+        "initial", [httpx.Response(200, content=PDF_BODY)], [PDF_URL]
+    )
+    assert diffs["statutory_effective_from"] == "2027-01-01"
+    assert remote_texts == {PDF_LABEL: PDF_TEXT}
+
+    diffs, remote_texts = refresh(
+        "outage",
+        [httpx.Response(404), httpx.Response(200, content=HTML_BODY)],
+        [PDF_URL, HTML_URL],
+    )
+    assert remote_texts == {PDF_LABEL: PDF_TEXT, HTML_LABEL: HTML_TEXT}
+    assert diffs["statutory_effective_from"] == "2027-01-01"
+    assert diffs["source_text_sha256"] == hashlib.sha256(PDF_TEXT.encode()).hexdigest()
+
+    diffs, remote_texts = refresh(
+        "missing-listing",
+        [httpx.Response(200, content=HTML_BODY)],
+        [HTML_URL],
+        advertise_pdf=False,
+    )
+    assert diffs["statutory_effective_from"] == "2027-01-01"
+    assert diffs["source_text_sha256"] == hashlib.sha256(PDF_TEXT.encode()).hexdigest()
+
+    diffs, remote_texts = refresh(
+        "recovery", [httpx.Response(200, content=RECOVERED_PDF_BODY)], [PDF_URL]
+    )
+    assert diffs["statutory_effective_from"] == "2027-01-01"
+    assert remote_texts == {PDF_LABEL: RECOVERED_PDF_TEXT, HTML_LABEL: HTML_TEXT}
+    assert (
+        diffs["source_text_sha256"]
+        == hashlib.sha256(RECOVERED_PDF_TEXT.encode()).hexdigest()
+    )
+
+    remote_tables.clear()
+    diffs, remote_texts = refresh(
+        "cold-outage",
+        [httpx.Response(404), httpx.Response(200, content=HTML_BODY)],
+        [PDF_URL, HTML_URL],
+        remote_bill_id="bill-cold-outage",
+    )
+    assert diffs["statutory_effective_from"] == "2027-02-01"
+    assert remote_texts == {HTML_LABEL: HTML_TEXT}

@@ -96,6 +96,7 @@ class BillVersion(BaseModel):
     label: str                    # 'introduced', 'engrossed', 'enrolled'
     source_url: str
     format: str                   # 'html', 'pdf', 'xml', 'txt'
+    is_bill_text: bool | None = None
 
 
 class Bill(BaseModel):
