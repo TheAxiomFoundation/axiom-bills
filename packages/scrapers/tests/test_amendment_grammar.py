@@ -6,7 +6,7 @@ paragraph (N)" as a structural strike. These tests pin both.
 """
 from __future__ import annotations
 
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common.amendment_blocks import parse_bill_amendments
@@ -199,6 +199,7 @@ def test_hyphenated_usc_section():
     assert block.operations[0].target == block.target
 
 
+@settings(deadline=None)
 @given(
     abbreviation=st.sampled_from(("USC", "U.S.C", "u. s. c")),
     dots=st.integers(0, 4),
@@ -226,6 +227,38 @@ def test_explicit_usc_note_disables_codified_fallback():
     )
     block, = parse_bill_amendments(text)
     assert citation_to_path(block.target) is None
+
+
+@settings(deadline=None)
+@given(section=st.integers(100, 999), depth=st.integers(1, 3))
+@example(section=321, depth=1)
+def test_outer_usc_note_keeps_its_target(section, depth):
+    cross_reference = "(" * depth + f"26 U.S.C..{section}" + ")" * depth
+    text = (
+        "Section 32 of the Example Act "
+        f"(26 U.S.C. 32(a)(note); see also {cross_reference}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    assert block.target == "26 USC 32(a) note"
+    assert block.operations[0].target == block.target
+
+
+@settings(deadline=None)
+@given(section=st.integers(100, 999), separate=st.booleans())
+@example(section=321, separate=False)
+@example(section=321, separate=True)
+def test_outer_codified_target_survives_incidental_note(section, separate):
+    cross_reference = f"see also (26 U.S.C. {section}(note); editorial reference)"
+    separator = ") (" if separate else "; "
+    text = (
+        "Section 32 of the Example Act "
+        f"(26 U.S.C. 32{separator}{cross_reference}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    assert block.target == "26 USC 32"
+    assert block.operations[0].target == block.target
 
 
 def test_act_name_with_lowercase_connectors():

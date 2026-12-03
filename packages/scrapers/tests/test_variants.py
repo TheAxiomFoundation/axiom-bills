@@ -18,10 +18,12 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
-from axiom_bills._common import diff_precompute
+from axiom_bills._common import diff_precompute, variants_llm
 from axiom_bills._common.encodings import parse_citation_from_path
-from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
+from axiom_bills._common.reencoder import Op
+from axiom_bills._common.variants import FINGERPRINT_SCHEME, _ops_fingerprint, compute_for_bill
 
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
@@ -61,6 +63,9 @@ BASELINE_YAML = dedent("""\
             formula: 600
 """)
 
+# Independently captured from the unmodified v2 writer at 4edab4a5.
+V2_NOTE_FINGERPRINT = "v2:d524c1ac0748f236a4917bccaf020a4ec341939ae68ab2c6255a3239ea7cd92a"
+
 
 def _diffs_payload(needle: str = "$600", payload: str = "$750",
                    text_sha: str = "sha-v1", *, citation: str = "26 USC 32(a)") -> str:
@@ -76,6 +81,14 @@ def _diffs_payload(needle: str = "$600", payload: str = "$750",
             }],
         }],
     })
+
+
+def _note_diffs_payload(citation: str, *, payload: str = "$750") -> str:
+    diffs = json.loads(_diffs_payload(payload=payload, citation=citation))
+    section = diffs["sections"][0]
+    (op,) = section.pop("applied_ops")
+    section["unapplied_ops"] = [dict(op, raw="by striking $600 and inserting $750")]
+    return json.dumps(diffs)
 
 
 @pytest.fixture
@@ -168,24 +181,61 @@ def test_diff_finds_exact_note_using_path_derived_index_citation(conn, monkeypat
     assert section["encoding"]["file_path"] == file_path
 
 
-def test_recompute_preserves_variant_for_exact_note(conn):
+@pytest.mark.parametrize("prior_fingerprint", [None, V2_NOTE_FINGERPRINT],
+                         ids=["current", "v2"])
+def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
+                                                    prior_fingerprint):
     file_path, legacy_citation = _index_note(conn)
+    baseline_path = tmp_path / "rulespec-us" / file_path
+    baseline_path.parent.mkdir(parents=True)
+    baseline_path.write_text(BASELINE_YAML)
     conn.execute(
         "UPDATE bills SET diffs=? WHERE id='b1'",
-        (_diffs_payload(citation=legacy_citation),),
+        (_note_diffs_payload(legacy_citation),),
     )
     compute_for_bill(conn, "b1")
+    monkeypatch.setattr(
+        variants_llm, "propose_via_anthropic",
+        lambda **_: variants_llm.LLMProposal(
+            baseline_yaml=BASELINE_YAML, patched_yaml="x: 1", model="claude",
+        ),
+    )
+    assert variants_llm.propose_for_bill(conn, "b1")["proposed"] == 1
+    if prior_fingerprint:
+        conn.execute("UPDATE rule_variants SET source_ops_fingerprint=?",
+                     (prior_fingerprint,))
     before = _variant(conn)
     assert before["file_path"] == file_path
 
     conn.execute(
         "UPDATE bills SET diffs=? WHERE id='b1'",
-        (_diffs_payload(citation="26 USC 32(a) note"),),
+        (_note_diffs_payload("26 USC 32(a) note"),),
     )
     counts = compute_for_bill(conn, "b1")
 
     assert counts.get("removed_stale", 0) == 0
-    assert _variant(conn)["id"] == before["id"]
+    v = _variant(conn)
+    assert v["id"] == before["id"]
+    assert v["patched_yaml"] == before["patched_yaml"] == "x: 1"
+    assert v["proposed_by"] == before["proposed_by"] == "llm"
+    assert v["proposed_model"] == before["proposed_model"] == "claude"
+    assert v["source_ops_fingerprint"].startswith(f"{FINGERPRINT_SCHEME}:")
+    assert "Superseded" not in (v["note"] or "")
+
+
+@given(section=st.integers(min_value=1),
+       spelling=st.sampled_from(("USC", "U.S.C.", "U. S. C..")),
+       marker=st.sampled_from(("(note)", " Note", ", note")))
+@example(section=32, spelling="USC", marker="(note)")
+@settings(deadline=None)
+def test_fingerprint_tracks_canonical_target_identity(section, spelling, marker):
+    def fingerprint(target):
+        op = Op(kind="strike-insert", target=target, needle="$600", payload="$750")
+        return _ops_fingerprint([(op, "by striking $600", True)], BASELINE_YAML)
+
+    canonical_note = fingerprint(f"26 USC {section}(a) note")
+    assert fingerprint(f"26 {spelling} {section}(a){marker}") == canonical_note
+    assert fingerprint(f"26 USC {section}(a)") != canonical_note
 
 
 def test_initial_compute_records_fingerprint_and_provenance(conn):
@@ -492,20 +542,17 @@ def test_fingerprint_definition_is_pinned():
     """If this fails, the fingerprint's definition changed: bump
     FINGERPRINT_SCHEME (so stored drafts are redrafted without false
     'Superseded' flags) and update the literal."""
-    from axiom_bills._common.reencoder import Op
-    from axiom_bills._common.variants import _ops_fingerprint
     op = Op(kind="strike-insert", target="26 USC 32(a)", needle="$600",
             payload="$750")
     assert _ops_fingerprint(
         [(op, "by striking $600", True)], "format: rulespec/v1\n",
         ("SEC. 2. AMENDMENT.",),
-    ) == ("v2:198677f134eca4a4d4741c767ee71a7ba53b901103719296d4090473ef652367")
+    ) == ("v3:198677f134eca4a4d4741c767ee71a7ba53b901103719296d4090473ef652367")
 
 
 def test_legacy_fingerprint_matches_the_pre_scheme_definition():
     """Values computed by the definition at cbf7408, before the scheme
     existed; stored drafts from then carry exactly these."""
-    from axiom_bills._common.reencoder import Op
     from axiom_bills._common.variants import _legacy_ops_fingerprint
     op = Op(kind="strike-insert", target="26 USC 32(a)", needle="$600",
             payload="$750")

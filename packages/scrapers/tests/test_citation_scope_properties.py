@@ -103,6 +103,7 @@ def variants(parts, subdivisions, space):
 @example("IRC §§ 1")
 @example("26 U.S.C..32")
 @example("§ 26 U.S.C. 32 (note)")
+@example("26 U.S.C..32(a)(note)")
 @settings(deadline=None)
 def test_normalization_is_idempotent_and_cleans_whitespace(citation):
     normalized = normalize_citation(citation)

@@ -21,10 +21,11 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from pathlib import Path
 
-from .citation_scope import op_affects_encoding
+from .citation_scope import is_session_law_note, normalize_citation, op_affects_encoding
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
@@ -36,34 +37,38 @@ from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
 # constant, never a bare string.
 SUPERSEDED_MARKER = "Superseded"
 
-# Prefix of every fingerprint _ops_fingerprint writes. Bump it when the
-# fingerprint's definition changes: a stored fingerprint from an older
-# scheme then says nothing about whether the bill changed, so the row is
-# re-proposed without being marked superseded (no false stale signal to
-# the encode queue, no "bill amendments changed" note).
-FINGERPRINT_SCHEME = "v2"
+# v3 hashes canonical operation targets. Retain the v2 definition to
+# verify proposals that already cover the same inputs.
+FINGERPRINT_SCHEME = "v3"
+_RAW_TARGET_SCHEME = "v2"
+_FingerprintOp = tuple[Op, str, bool]
 
 
 def fingerprint_is_current_scheme(fingerprint: str | None) -> bool:
     return bool(fingerprint) and fingerprint.startswith(f"{FINGERPRINT_SCHEME}:")
 
 
+def fingerprint_is_v2(fingerprint: str | None) -> bool:
+    return bool(fingerprint) and fingerprint.startswith(f"{_RAW_TARGET_SCHEME}:")
+
+
 def inputs_changed(stored: str | None, current: str,
-                   legacy: str | None) -> bool:
+                   legacy: str | None, *, v2_matches: bool | None = None) -> bool:
     """Did the inputs behind a stored fingerprint change?
 
     `current` is the fingerprint of today's inputs; `legacy` is the same
     inputs under the pre-scheme definition (_legacy_ops_fingerprint).
-    A current-scheme `stored` that differs means the inputs changed. An
-    older-scheme `stored` is compared with `legacy`: equal means only the
-    definition changed. With no `legacy` to compare, say no: a false
-    "superseded" flag costs more than a missed one, since the row is
-    redrafted either way.
+    A current-scheme mismatch proves the inputs changed. For a v2 hash,
+    `v2_matches` records whether today's inputs match under that scheme.
+    Compare an unprefixed hash with `legacy`. Report a change only when
+    today's inputs can be compared under the stored scheme.
     """
     if stored == current:
         return False
     if fingerprint_is_current_scheme(stored):
         return True
+    if fingerprint_is_v2(stored):
+        return v2_matches is False
     return bool(stored) and legacy is not None and stored != legacy
 
 
@@ -141,17 +146,15 @@ def _effective_from_for_bill(row: sqlite3.Row,
         return date.today()
 
 
-def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
+def _ops_fingerprint(ops: list[_FingerprintOp],
                      baseline_yaml: str | None,
                      block_raws: tuple[str, ...] = ()) -> str:
     """Stable hash of everything the variant's output depends on.
 
     `ops` carries each op with the verbatim bill text it was parsed from
-    and its applied flag. The reencoder reads the four parsed fields;
-    the LLM proposal prompt reads the verbatim text (variants_llm), so
-    a parse that reads the same fields out of different text still has
-    to invalidate. An op moving between applied and unapplied (corpus
-    drift) changes what the variant means, so it must invalidate too.
+    and its applied flag. Hash the target's canonical citation and the
+    verbatim text the LLM prompt reads. Invalidate when the text changes
+    or the corpus moves an op between applied and unapplied.
     `block_raws` are the contributing sections' raw amendment blocks
     (`block_raw`, kept when the parse or the applier left notes); the
     proposal prompt prepends them, so they are hashed as well. Whether a
@@ -163,9 +166,15 @@ def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
     Not hashed: `effective_from`. It falls back to the bill's status
     date (see `_upsert_variant`), which moves with every action.
     """
+    return _hash_ops(ops, baseline_yaml, block_raws, FINGERPRINT_SCHEME, normalize_citation)
+
+
+def _hash_ops(ops: list[_FingerprintOp], baseline_yaml: str | None,
+              block_raws: tuple[str, ...], scheme: str,
+              format_target: Callable[[str], str]) -> str:
     doc = {
         "ops": [
-            {"kind": o.kind, "target": o.target,
+            {"kind": o.kind, "target": format_target(o.target),
              "needle": o.needle, "payload": o.payload,
              "raw": raw, "applied": applied}
             for o, raw, applied in ops
@@ -184,10 +193,33 @@ def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
     digest = hashlib.sha256(
         json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    return f"{FINGERPRINT_SCHEME}:{digest}"
+    return f"{scheme}:{digest}"
 
 
-def _legacy_ops_fingerprint(ops: list[tuple[Op, str, bool]],
+def _v2_note_target(target: str, marker: str) -> str:
+    citation = normalize_citation(target)
+    if is_session_law_note(citation):
+        stem, _, suffix = citation.partition(" note")
+        # The amendment parser appends narrower scopes directly to the note.
+        if suffix.startswith(" ("):
+            suffix = suffix[1:]
+        return f"{stem}{marker}{suffix}"
+    return citation
+
+
+def _v2_fingerprints(ops: list[_FingerprintOp], baseline_yaml: str | None,
+                     block_raws: tuple[str, ...]) -> Iterator[str]:
+    # The old writer hashed the raw target. Try the values in today's
+    # payload and the two note spellings the amendment parser emitted.
+    for formatter in (
+        str,
+        lambda target: _v2_note_target(target, "(note)"),
+        lambda target: _v2_note_target(target, " note"),
+    ):
+        yield _hash_ops(ops, baseline_yaml, block_raws, _RAW_TARGET_SCHEME, formatter)
+
+
+def _legacy_ops_fingerprint(ops: list[_FingerprintOp],
                             baseline_yaml: str | None) -> str:
     """The fingerprint as defined before FINGERPRINT_SCHEME existed.
 
@@ -211,24 +243,9 @@ def _legacy_ops_fingerprint(ops: list[tuple[Op, str, bool]],
     ).hexdigest()
 
 
-def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
-    """Compute and persist rule_variants for one bill. Idempotent."""
-    counts = {"variants": 0, "substitution": 0, "list": 0,
-              "structural": 0, "no_op": 0, "unchanged": 0}
-
-    bill_row = conn.execute(
-        "SELECT id, current_status_at, diffs FROM bills WHERE id=?",
-        (bill_id,),
-    ).fetchone()
-    if not bill_row:
-        return counts
-    diffs = bill_row["diffs"]
-    if not diffs:
-        return counts
-    payload = json.loads(diffs) if isinstance(diffs, str) else diffs
-    text_sha = payload.get("source_text_sha256")
-    eff_from = _effective_from_for_bill(bill_row, payload)
-
+def _variant_inputs(
+    conn: sqlite3.Connection, payload: dict,
+) -> dict[str, tuple[sqlite3.Row, list[_FingerprintOp], set[str]]]:
     # Group all bill ops by their target encoded file. A single rule
     # YAML may encode multiple sections; we want every op against any of
     # those sections fed to the reencoder in one call so it can
@@ -237,10 +254,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     # are tracked too: they can't be auto-patched, but silently dropping
     # them meant a bill could amend an encoded rule with no variant and
     # no flag at all.
-    applied_by_enc: dict[str, list[tuple[Op, str]]] = {}
-    unapplied_by_enc: dict[str, list[tuple[Op, str]]] = {}
-    block_raw_by_enc: dict[str, set[str]] = {}
-    encoding_by_id: dict[str, sqlite3.Row] = {}
+    inputs: dict[str, tuple[sqlite3.Row, list[_FingerprintOp], set[str]]] = {}
     for section in payload.get("sections", []):
         section_ops = (
             [(raw, True) for raw in section.get("applied_ops") or []]
@@ -259,29 +273,72 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 # statutes/7/2015/d/2/B.yaml encodes).
                 if not op_affects_encoding(enc["citation"], op_target, op_kind):
                     continue
-                encoding_by_id[enc["id"]] = enc
-                bucket = applied_by_enc if was_applied else unapplied_by_enc
-                bucket.setdefault(enc["id"], []).append((Op(
+                _, ops, block_raws = inputs.setdefault(enc["id"], (enc, [], set()))
+                ops.append((Op(
                     kind=op_kind,
                     target=op_target,
                     needle=raw_op.get("needle", ""),
                     payload=raw_op.get("payload", ""),
-                ), raw_op.get("raw") or ""))
+                ), raw_op.get("raw") or "", was_applied))
                 if section.get("block_raw"):
-                    block_raw_by_enc.setdefault(enc["id"], set()).add(
-                        section["block_raw"])
+                    block_raws.add(section["block_raw"])
+    for _, ops, _ in inputs.values():
+        # Preserve the previous order within each status, with applied ops first.
+        ops.sort(key=lambda op: not op[2])
+    return inputs
 
-    for encoding_id in encoding_by_id:
-        enc = encoding_by_id[encoding_id]
-        applied_with_raw = applied_by_enc.get(encoding_id, [])
-        unapplied_with_raw = unapplied_by_enc.get(encoding_id, [])
-        applied_ops = [o for o, _ in applied_with_raw]
-        unapplied_ops = [o for o, _ in unapplied_with_raw]
-        fingerprint_ops = (
-            [(o, raw, True) for o, raw in applied_with_raw]
-            + [(o, raw, False) for o, raw in unapplied_with_raw]
-        )
-        block_raws = tuple(sorted(block_raw_by_enc.get(encoding_id, ())))
+
+def variant_v2_fingerprints(
+    conn: sqlite3.Connection, bill_id: str,
+) -> dict[tuple[str, str], set[str]]:
+    """Recover v2 fingerprints keyed by local variant ID and current fingerprint."""
+    bill = conn.execute("SELECT diffs FROM bills WHERE id = ?", (bill_id,)).fetchone()
+    if not bill or not bill["diffs"]:
+        return {}
+    inputs = _variant_inputs(conn, json.loads(bill["diffs"]))
+    rows = conn.execute(
+        """SELECT id, encoding_id, baseline_yaml, source_ops_fingerprint
+           FROM rule_variants
+           WHERE bill_id = ? AND patched_yaml IS NULL AND tier IN ('list', 'structural')""",
+        (bill_id,),
+    )
+    fingerprints = {}
+    for row in rows:
+        if row["encoding_id"] not in inputs:
+            continue
+        _, ops, raw_blocks = inputs[row["encoding_id"]]
+        block_raws = tuple(raw_blocks)
+        baseline = row["baseline_yaml"]
+        current = row["source_ops_fingerprint"]
+        # Confirm the local row still represents the inputs we reconstructed.
+        if current == _ops_fingerprint(ops, baseline, block_raws):
+            fingerprints[row["id"], current] = set(_v2_fingerprints(ops, baseline, block_raws))
+    return fingerprints
+
+
+def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
+    """Compute and persist rule_variants for one bill. Idempotent."""
+    counts = {"variants": 0, "substitution": 0, "list": 0,
+              "structural": 0, "no_op": 0, "unchanged": 0}
+
+    bill_row = conn.execute(
+        "SELECT id, current_status_at, diffs FROM bills WHERE id=?",
+        (bill_id,),
+    ).fetchone()
+    if not bill_row:
+        return counts
+    diffs = bill_row["diffs"]
+    if not diffs:
+        return counts
+    payload = json.loads(diffs) if isinstance(diffs, str) else diffs
+    text_sha = payload.get("source_text_sha256")
+    eff_from = _effective_from_for_bill(bill_row, payload)
+
+    inputs = _variant_inputs(conn, payload)
+    for encoding_id, (enc, fingerprint_ops, raw_blocks) in inputs.items():
+        applied_ops = [op for op, _, applied in fingerprint_ops if applied]
+        unapplied_ops = [op for op, _, applied in fingerprint_ops if not applied]
+        block_raws = tuple(raw_blocks)
         file_path = enc["file_path"]
         repo = enc["repo"]
         repo_root = (Path(os.environ.get(
@@ -300,19 +357,14 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 diff_summary=None,
                 note=f"Baseline YAML not on disk at {baseline_path}",
                 effective_from=eff_from,
-                ops_fingerprint=_ops_fingerprint(
-                    fingerprint_ops, None, block_raws),
-                legacy_fingerprint=_legacy_ops_fingerprint(
-                    fingerprint_ops, None),
+                fingerprint_ops=fingerprint_ops,
+                block_raws=block_raws,
                 text_sha256=text_sha,
                 proposed_by=None,
             )
             counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
             continue
         baseline_yaml = baseline_path.read_text()
-        fingerprint = _ops_fingerprint(
-            fingerprint_ops, baseline_yaml, block_raws)
-
         if applied_ops:
             atoms = _load_atoms(conn, encoding_id)
             result = reencode_rule_file(
@@ -354,9 +406,8 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             diff_summary=diff_summary,
             note=note,
             effective_from=eff_from,
-            ops_fingerprint=fingerprint,
-            legacy_fingerprint=_legacy_ops_fingerprint(
-                fingerprint_ops, baseline_yaml),
+            fingerprint_ops=fingerprint_ops,
+            block_raws=block_raws,
             text_sha256=text_sha,
             proposed_by="auto" if patched_yaml else None,
         )
@@ -369,9 +420,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     # Drop variants for files this bill's current diffs no longer touch
     # (e.g. an engrossed text dropped a section) — otherwise they'd claim
     # the bill still patches a rule it no longer amends.
-    current_files = {
-        encoding_by_id[eid]["file_path"] for eid in encoding_by_id
-    }
+    current_files = {enc["file_path"] for enc, _, _ in inputs.values()}
     for row in conn.execute(
         "SELECT id, file_path FROM rule_variants WHERE bill_id=?",
         (bill_id,),
@@ -383,14 +432,17 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     return counts
 
 
-def _store_legacy_fingerprint(conn: sqlite3.Connection, bill_id: str,
-                              file_path: str, legacy: str | None) -> None:
-    """Record the pre-scheme fingerprint (migration 062), when the local
-    database has the column. Local only; sync never sends it."""
-    if legacy is None or not any(
+def _has_legacy_fingerprint_column(conn: sqlite3.Connection) -> bool:
+    return any(
         r["name"] == "legacy_ops_fingerprint"
         for r in conn.execute("PRAGMA table_info(rule_variants)")
-    ):
+    )
+
+
+def _store_legacy_fingerprint(conn: sqlite3.Connection, bill_id: str,
+                              file_path: str, legacy: str | None) -> None:
+    """Record the pre-scheme fingerprint locally when migration 062 is present."""
+    if legacy is None or not _has_legacy_fingerprint_column(conn):
         return
     conn.execute(
         "UPDATE rule_variants SET legacy_ops_fingerprint = ?"
@@ -405,10 +457,10 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     baseline_yaml: str | None, patched_yaml: str | None,
                     diff_summary: str | None, note: str | None,
                     effective_from: date,
-                    ops_fingerprint: str,
+                    fingerprint_ops: list[_FingerprintOp],
+                    block_raws: tuple[str, ...],
                     text_sha256: str | None,
-                    proposed_by: str | None,
-                    legacy_fingerprint: str | None = None) -> str:
+                    proposed_by: str | None) -> str:
     """Insert/update one variant row. Returns 'inserted' | 'updated' |
     'unchanged'.
 
@@ -419,6 +471,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     proposal is cleared so propose-llm-variants re-proposes against the
     new bill text.
     """
+    ops_fingerprint = _ops_fingerprint(fingerprint_ops, baseline_yaml, block_raws)
+    legacy_fingerprint = _legacy_ops_fingerprint(fingerprint_ops, baseline_yaml)
     row = conn.execute(
         """
         SELECT id, source_ops_fingerprint, proposed_by, proposed_model
@@ -427,7 +481,24 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
         (bill_id, file_path),
     ).fetchone()
     if row:
-        if row["source_ops_fingerprint"] == ops_fingerprint:
+        stored = row["source_ops_fingerprint"]
+        v2_matches = (
+            stored in _v2_fingerprints(fingerprint_ops, baseline_yaml, block_raws)
+            if fingerprint_is_v2(stored) else None
+        )
+        if v2_matches:
+            assignments = "source_ops_fingerprint=?"
+            values = (ops_fingerprint,)
+            if _has_legacy_fingerprint_column(conn):
+                assignments += ", legacy_ops_fingerprint=?"
+                values += (legacy_fingerprint,)
+            conn.execute(
+                f"UPDATE rule_variants SET {assignments}"
+                " WHERE id=? AND source_ops_fingerprint=?",
+                (*values, row["id"], stored),
+            )
+            return "unchanged"
+        if stored == ops_fingerprint:
             _store_legacy_fingerprint(conn, bill_id, file_path,
                                       legacy_fingerprint)
             return "unchanged"
@@ -435,9 +506,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
         # definition, so a definition change alone does not claim the
         # bill changed.
         superseded_llm = (row["proposed_by"] == "llm"
-                          and inputs_changed(row["source_ops_fingerprint"],
-                                             ops_fingerprint,
-                                             legacy_fingerprint))
+                          and inputs_changed(stored, ops_fingerprint, legacy_fingerprint,
+                                             v2_matches=v2_matches))
         if superseded_llm:
             stale = (f"{SUPERSEDED_MARKER} {row['proposed_model'] or 'LLM'} "
                      "proposal: bill amendments or baseline changed since "

@@ -42,6 +42,7 @@ Design choices:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .citation_scope import (
@@ -275,15 +276,18 @@ ACT_TO_TITLE: dict[str, str] = {
 
 # "Section 1533(a) of the Endangered Species Act of 1973 (16 U.S.C. 1533(a)) is amended"
 #
-# Section identifiers can carry hyphenated suffixes (300j-12, 285l-3,
-# 300hh-14) common in Title 42 health-related statutes. Keep the note
-# marker inside the citation so target resolution can preserve the source.
-_USC_PAREN_RE = re.compile(
-    rf"\(\s*(?P<citation>(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
+# Match the citation at the start of an outer parenthetical. Subdivision
+# labels are single tokens. A note marker qualifies the citation, and a
+# semicolon or a separate parenthetical can introduce editorial text.
+_USC_SUBSCRIPT = r"\s*\((?!\s*note\s*\))\s*[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*\s*\)"
+_USC_TARGET_RE = re.compile(
+    rf"\s*(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
     r"(?:Sec\.?\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
-    rf"(?P<sect>{USC_SECTION_PATTERN})(?P<sub>(?:\s*\([^)]+\))*)"
-    rf"{USC_NOTE_MARKER_PATTERN}?)"
-    r"(?:\s+et\s+seq\.?)?\s*\)",
+    rf"(?P<sect>{USC_SECTION_PATTERN})"
+    # A qualifier cannot make the matcher backtrack over a subdivision.
+    rf"(?P<sub>(?:{_USC_SUBSCRIPT})*+)"
+    rf"(?:(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)"
+    r"|(?:\s+et\s+seq\.?)?(?=\s*(?:[;(]|$)))",
     re.IGNORECASE,
 )
 
@@ -319,6 +323,20 @@ def _normalize_subscripts(raw: str) -> str:
     if not raw:
         return ""
     return re.sub(r"\s*\(\s*", "(", re.sub(r"\s*\)\s*", ")", raw))
+
+
+def _outer_parentheticals(text: str) -> Iterator[str]:
+    """Yield the contents of each balanced, top-level parenthetical."""
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            if depth == 0:
+                start = index + 1
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+            if depth == 0:
+                yield text[start:index]
 
 
 # "of such title" / "of such Code" — chain-reference to the previously-
@@ -382,7 +400,8 @@ def _resolve_target(header_text: str, section_with_subs: str,
     """Resolve a block header to a normalized USC citation.
 
     Priority order:
-      1. The USC parenthetical *closest to* "is amended" (rightmost).
+      1. The outer parenthetical starting with a USC citation closest to
+         "is amended" (rightmost).
       2. A "title N, United States Code" direct reference — bills
          amending uncodified titles (10, 40, 49, 54) often use this
          form instead of a parenthetical.
@@ -392,21 +411,10 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
-    citation_header = header_text.replace("§", " ")
-    matches = list(_USC_PAREN_RE.finditer(citation_header))
-    m = matches[-1] if matches else None
-    trailing_header = citation_header[m.end():] if m else citation_header
-    # An explicit note can have a trailer the full parenthetical grammar
-    # does not recognize. Leave that target unresolved before guessing a title.
-    if any(
-        is_session_law_note(trailing_header[opening.end():])
-        for opening in re.finditer(r"\(", trailing_header)
-    ):
-        return None
-    if m:
-        if is_session_law_note(m["citation"]):
-            return normalize_citation(m["citation"])
-        return f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
+    for clause in reversed(list(_outer_parentheticals(header_text))):
+        if m := _USC_TARGET_RE.match(clause.replace("§", " ")):
+            target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
+            return normalize_citation(target + m["note"]) if m["note"] else target
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:

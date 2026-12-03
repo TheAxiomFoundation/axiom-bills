@@ -30,13 +30,13 @@ def conn():
         yield conn
 
 
-def _cache_provision(conn, path, citation, body):
+def _cache_provision(conn, path, citation, body, *, doc_type="statute"):
     conn.execute(
         """
         INSERT INTO corpus_provisions (citation_path, citation, jurisdiction, doc_type, body)
-        VALUES (?, ?, 'us', 'statute', ?)
+        VALUES (?, ?, 'us', ?, ?)
         """,
-        (path, citation, body),
+        (path, citation, doc_type, body),
     )
 
 
@@ -152,9 +152,14 @@ def test_resolve_provision_does_not_use_codified_body_for_note(conn, cached_cita
     assert "Session law" in _resolve_provision(conn, "26 U.S.C. § 32 (note)")
 
 
-def test_resolve_provision_does_not_use_note_body_for_codified_citation(conn):
-    _cache_provision(conn, "us/statute/26/32/a", "26 USC 32(a)(note)", "Session law")
-    for query in ("26 USC 32(a)", "26 USC 32(a)(1)", "us/statute/26/32/a"):
+@pytest.mark.parametrize(
+    ("note_path", "doc_type"),
+    [("us/statute/26/32/a/note", "statute"), ("us/statute/26/32/a", "session-law")],
+    ids=("dedicated-note-path", "nonstatutory-document-type"),
+)
+def test_resolve_provision_does_not_use_note_body_for_codified_citation(conn, note_path, doc_type):
+    _cache_provision(conn, note_path, "26 USC 32(a)(note)", "Session law", doc_type=doc_type)
+    for query in ("26 USC 32(a)", "26 USC 32(a)(1)", "us/statute/26/32/a", note_path):
         assert _resolve_provision(conn, query).startswith("No provision matching")
 
     _cache_provision(conn, "us/statute/26/32", "26 USC 32", "Codified section")

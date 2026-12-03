@@ -1,25 +1,26 @@
 """Tests for hydrate-variants (Supabase → local SQLite) and scheme changes.
 
-A remote LLM proposal is copied down only when its fingerprint matches
-the local row. When it does not, the local row is stamped superseded so
-the encode queue sees the change, except when the remote fingerprint
-was written under an older fingerprint scheme: that cannot show the
-bill changed, so the row is left for redrafting with no stale signal.
-Supabase is never contacted.
+Hydration copies proposals whose fingerprints match the local inputs,
+including equivalent v2 note citations. It marks changed inputs as
+superseded for the encode queue and leaves unverifiable proposals for
+redrafting. The tests mock Supabase.
 """
 
 from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from axiom_bills._common import supabase_sync
-from axiom_bills._common.variants import FINGERPRINT_SCHEME
+from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
 
 from .test_hydrate_reconciliations import (
     SCHEMA_MIGRATIONS,
     _make_db as _make_reconcile_db,
     _patch_remote,
 )
+from .test_variants import BASELINE_YAML, V2_NOTE_FINGERPRINT, _index_note, _note_diffs_payload
 
 # rule_variants gains proposed_by / proposed_model later than the
 # reconciliation tests need.
@@ -65,8 +66,8 @@ def _variant(db_path: str) -> sqlite3.Row:
         conn.close()
 
 
-def _remote(fingerprint: str) -> list[dict]:
-    return [{"bill_id": "remote-b1", "file_path": "statutes/26/32.yaml",
+def _remote(fingerprint: str, file_path: str = "statutes/26/32.yaml") -> list[dict]:
+    return [{"bill_id": "remote-b1", "file_path": file_path,
              "patched_yaml": "x: 1", "proposed_by": "llm",
              "proposed_model": "claude", "source_ops_fingerprint": fingerprint}]
 
@@ -80,6 +81,36 @@ def test_matching_fingerprint_is_hydrated(tmp_path, monkeypatch):
 
     assert counts["hydrated"] == 1
     assert _variant(db_path)["patched_yaml"] == "x: 1"
+
+
+@pytest.mark.parametrize("payload", ["$750", "$800"], ids=["same", "changed"])
+def test_v2_note_proposal_hydration(tmp_path, monkeypatch, payload):
+    db_path = _make_db(tmp_path)
+    monkeypatch.setenv("RULESPEC_US_ROOT", str(tmp_path))
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        file_path, _ = _index_note(conn)
+        baseline_path = tmp_path / file_path
+        baseline_path.parent.mkdir(parents=True)
+        baseline_path.write_text(BASELINE_YAML)
+        conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                     (_note_diffs_payload("26 USC 32(a) note", payload=payload),))
+        assert compute_for_bill(conn, "b1")["structural"] == 1
+    _patch_remote(monkeypatch, _remote(V2_NOTE_FINGERPRINT, file_path))
+
+    counts = supabase_sync.hydrate_llm_proposals(db_path)
+
+    v = _variant(db_path)
+    if payload == "$750":
+        assert v["patched_yaml"] == "x: 1"
+        assert v["proposed_by"] == "llm"
+        assert v["proposed_model"] == "claude"
+        assert counts["hydrated"] == 1
+        assert counts["stale_remote"] == 0
+    else:
+        assert v["patched_yaml"] is None
+        assert "Superseded" in v["note"]
+        assert counts["stale_remote"] == 1
 
 
 def test_changed_inputs_under_the_current_scheme_mark_superseded(

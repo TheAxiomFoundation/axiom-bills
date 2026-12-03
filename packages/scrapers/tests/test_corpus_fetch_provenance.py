@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -189,6 +190,11 @@ def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatc
     assert op["target"] == section["citation"]
 
 
+@pytest.mark.parametrize(
+    "fetch_stamp",
+    ("datetime('now')", "'2026-07-02T13:58:48+00:00'", "'2026-07-02T13:58:48Z'"),
+    ids=("sqlite-loader", "iso-offset", "iso-z"),
+)
 @given(
     title=st.integers(min_value=1, max_value=54),
     section=st.sampled_from(("32", "168a", "300hh-14", "1396u–1")),
@@ -197,21 +203,24 @@ def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatc
 )
 @example(title=26, section="32", labels=["a"], note_parent="")
 @settings(deadline=None)
-def test_reconciliation_recovers_old_loader_codified_body(title, section, labels, note_parent):
+def test_reconciliation_recovers_old_loader_codified_body(
+    fetch_stamp, title, section, labels, note_parent,
+):
     citation = f"{title} USC {section}" + "".join(f"({label})" for label in labels)
     path = "/".join(("us", "statute", str(title), section, *labels))
     note = f"{citation}{note_parent}(note)"
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.row_factory = sqlite3.Row
         conn.executescript((MIGRATIONS / "005_corpus_provisions.sql").read_text())
-        # The explicit example is the row emitted by d34158d6's fetch()
-        # when only the codified parent was present in the mocked corpus.
+        # 178dd8a's fetch() wrote SQLite's datetime('now') here when it
+        # found a codified parent for the requested note citation.
         conn.execute(
-            """
-            INSERT INTO corpus_provisions
-            (citation_path, citation, jurisdiction, doc_type, body, fetched_at)
-            VALUES (?, ?, 'us', 'statute', 'Codified subsection body',
-                    '2026-07-02T13:58:48+00:00')
+            f"""
+            INSERT OR REPLACE INTO corpus_provisions
+            (citation_path, citation, jurisdiction, doc_type, heading,
+             body, effective_date, source_url, has_rulespec, fetched_at)
+            VALUES (?, ?, 'us', 'statute', 'Codified provision',
+                    'Codified subsection body', NULL, NULL, 0, {fetch_stamp})
             """,
             (path, note),
         )

@@ -31,7 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import sys
 import uuid
@@ -251,21 +250,17 @@ def _truncate(s: str, n: int = 6000) -> str:
     return s if len(s) <= n else f"{s[:n]}\n…[truncated; {len(s)} chars total]"
 
 
-_CORPUS_FETCH_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00")
-
-
 def _cached_provision_citation(row: sqlite3.Row) -> str:
     """Recover the codified citation when the old loader fetched an ancestor."""
     citation = row["citation"]
-    # The old loader treated (note) as a subsection and put the requested
-    # label on ancestor hits. It wrote an ISO UTC fetch stamp explicitly;
-    # rows inserted with SQLite's default timestamp lack that evidence.
+    # Older loaders treated (note) as a subsection and put the requested
+    # label on ancestor hits. The path, jurisdiction, and document type
+    # still came from the corpus provision they actually fetched.
     if (
         not is_session_law_note(citation)
         or row["jurisdiction"] != "us"
         or row["doc_type"] != "statute"
         or not USC_CITATION_RE.fullmatch(citation)
-        or not _CORPUS_FETCH_STAMP.fullmatch(row["fetched_at"])
     ):
         return citation
     path = row["citation_path"]
@@ -297,7 +292,7 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     # display citation. Rank the canonical path and its parents first.
     rows = conn.execute(
         f"""
-        SELECT citation, citation_path, jurisdiction, doc_type, fetched_at, heading, body
+        SELECT citation, citation_path, jurisdiction, doc_type, heading, body
           FROM corpus_provisions
          WHERE citation_path IN ({path_list}) OR citation IN (:citation, :legacy_note)
          ORDER BY CASE citation_path {path_ranks} ELSE {len(paths)} END ASC,
