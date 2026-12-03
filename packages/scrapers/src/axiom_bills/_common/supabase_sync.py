@@ -20,8 +20,6 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import httpx
@@ -31,6 +29,7 @@ from .section_preservation import (
     preserve_stored_sections,
     touch_flags,
 )
+from .version_rank import stage_rank
 
 
 # Supabase/PostgREST occasionally times out or returns a transient 5xx on a
@@ -147,7 +146,7 @@ def _remote_rows_by_in(
                 # planner onto the index that already covers it
                 # (e.g. idx_actions_bill_occurred on bill_actions(bill_id,...)),
                 # so it probes just the matching rows.
-                "order": f"{column}.asc,id.asc",
+                "order": "id.asc" if column == "id" else f"{column}.asc,id.asc",
             },
         ))
     return rows
@@ -224,9 +223,11 @@ def _bool(v) -> bool:
 def _remote_session_ids(
     client: httpx.Client, local_rows: list[sqlite3.Row],
 ) -> tuple[dict[str, str], set[str]]:
-    """Map local session ids to remote ones; also return the set of all
-    remote session ids so bill mapping can tell 're-keyed session' apart
-    from 'different session entirely'."""
+    """Map local sessions with the same jurisdiction and name remotely.
+
+    Return all remote session IDs alongside the matches so bill mapping can
+    distinguish a re-keyed session from a different session.
+    """
     remote_rows = _remote_rows_by_in(
         client,
         "sessions",
@@ -239,8 +240,9 @@ def _remote_session_ids(
         for r in remote_rows
     }
     mapping = {
-        r["id"]: existing.get((r["jurisdiction"], r["name"]), r["id"])
+        r["id"]: existing[key]
         for r in local_rows
+        if (key := (r["jurisdiction"], r["name"])) in existing
     }
     return mapping, {r["id"] for r in remote_rows}
 
@@ -416,7 +418,7 @@ def sync(db_path: str) -> dict[str, int]:
         rows = []
         for r in session_rows:
             rows.append({
-                "id": session_id_map[r["id"]],
+                "id": session_id_map.get(r["id"], r["id"]),
                 "jurisdiction": r["jurisdiction"],
                 "name": r["name"],
                 "start_date": r["start_date"],
@@ -891,11 +893,80 @@ def sync(db_path: str) -> dict[str, int]:
     return counts
 
 
+def _federal_fallback_ranks(
+    local: sqlite3.Connection,
+    bills: list[dict],
+) -> dict[str, int]:
+    """Find refreshed federal bills that may have a higher stored edition."""
+    local_ranks = {
+        row["id"]: -1
+        for row in bills
+        if row["jurisdiction"] == "us"
+        and not (row["diffs"] or {}).get("source_text_sha256")
+    }
+    for bill_id, label in local.execute("""
+        SELECT t.bill_id, t.version_label
+          FROM bill_texts AS t JOIN bills AS b ON b.id = t.bill_id
+         WHERE b.jurisdiction = 'us' AND b.diffs IS NOT NULL
+    """):
+        rank = stage_rank(label, jurisdiction="us")
+        local_ranks[bill_id] = max(rank, local_ranks.get(bill_id, -1))
+
+    # A version can disappear from the source listing during an outage.
+    # Consider stored editions even when the source only lists a lower one.
+    final_rank = stage_rank("public-law", jurisdiction="us")
+    return {bill_id: rank for bill_id, rank in local_ranks.items() if rank < final_rank}
+
+
+def _higher_stored_federal_texts(
+    client: httpx.Client,
+    bill_id_map: dict[str, str],
+    fallback_ranks: dict[str, int],
+) -> dict[str, dict]:
+    """Select by stage, then fetch only the winning stored text bodies."""
+    best: dict[str, tuple[int, str, str]] = {}
+    for row in _remote_rows_by_in(
+        client,
+        "bill_texts",
+        select="id,bill_id,version_label,fetched_at",
+        column="bill_id",
+        values=(bill_id_map[bill_id] for bill_id in fallback_ranks),
+    ):
+        rank = stage_rank(row["version_label"], jurisdiction="us")
+        edition = (rank, row["fetched_at"] or "", row["id"])
+        bill_id = row["bill_id"]
+        if bill_id not in best or edition > best[bill_id]:
+            best[bill_id] = edition
+
+    selected = {}
+    for bill_id, local_rank in fallback_ranks.items():
+        stored = best.get(bill_id_map[bill_id])
+        if stored and stored[0] > local_rank:
+            selected[bill_id] = stored[2]
+    bodies = {
+        row["id"]: row
+        for row in _remote_rows_by_in(
+            client,
+            "bill_texts",
+            select="id,text,text_sha256",
+            column="id",
+            values=selected.values(),
+            chunk=10,
+        )
+    }
+    if any(text_id not in bodies for text_id in selected.values()):
+        raise RuntimeError("A selected Supabase bill text disappeared during hydration")
+    return {bill_id: bodies[text_id] for bill_id, text_id in selected.items()}
+
+
 def hydrate_stored_sections(db_path: str) -> dict[str, int]:
-    """Pull stored diff sections back for sections the corpus missed.
+    """Recompute federal fallbacks from higher stored texts, then keep corpus sections.
 
     CI runs start from an empty SQLite, so ``precompute-diffs`` has only
-    the live corpus to go on. When the corpus no longer serves a section
+    freshly fetched editions and the live corpus to go on. A failed
+    download can leave a lower edition locally even though Supabase
+    still has a higher one. Use the higher text to recompute the entire
+    payload. When the corpus no longer serves a section
     (an outage raises instead, so a miss is a real empty answer), the
     fresh section says "no corpus text" and the next ``sync-supabase`` would
     overwrite the matched text an earlier run stored. Run this after
@@ -906,13 +977,15 @@ def hydrate_stored_sections(db_path: str) -> dict[str, int]:
               "sections_preserved": 0, "sections_text_only": 0}
     local = _local(db_path)
     try:
-        return _hydrate_stored_sections(local, counts)
+        return _hydrate_stored_sections(local, counts, db_path)
     finally:
         local.close()
 
 
 def _hydrate_stored_sections(
-    local: sqlite3.Connection, counts: dict[str, int],
+    local: sqlite3.Connection,
+    counts: dict[str, int],
+    db_path: str,
 ) -> dict[str, int]:
     try:
         pending = [
@@ -928,7 +1001,10 @@ def _hydrate_stored_sections(
         raise
     for row in pending:
         row["diffs"] = json.loads(row["diffs"])
-    pending = [r for r in pending if has_corpus_miss(r["diffs"])]
+    fallbacks = _federal_fallback_ranks(local, pending)
+    pending = [
+        r for r in pending if r["id"] in fallbacks or has_corpus_miss(r["diffs"])
+    ]
     counts["candidates"] = len(pending)
     if not pending:
         return counts
@@ -945,18 +1021,38 @@ def _hydrate_stored_sections(
             {**r, "session_id": session_id_map.get(r["session_id"], r["session_id"])}
             for r in pending
         ], known_remote_sessions)
+        # Bill numbers repeat each Congress. Require a session match before
+        # using the bill ID map to look up stored federal text.
+        fallbacks = {
+            r["id"]: fallbacks[r["id"]]
+            for r in pending
+            if r["id"] in fallbacks and r["session_id"] in session_id_map
+        }
+        higher_texts = _higher_stored_federal_texts(client, bill_id_map, fallbacks)
+        if higher_texts:
+            from .diff_precompute import compute_one_bill
+
+            for row in pending:
+                if (stored_text := higher_texts.get(row["id"])) is not None:
+                    # Keep the remote edition out of the local write set.
+                    row["diffs"] = compute_one_bill(
+                        local, row["id"], db_path, stored_text=stored_text
+                    )
         stored = _stored_diffs_by_bill(
-            client, (bill_id_map[r["id"]] for r in pending))
+            client,
+            (bill_id_map[r["id"]] for r in pending if has_corpus_miss(r["diffs"])),
+        )
 
     for row in pending:
+        merged, kept = row["diffs"], 0
         remote = stored.get(bill_id_map[row["id"]])
-        if remote is None:
-            continue
-        merged, kept = preserve_stored_sections(
-            row["diffs"], remote["diffs"],
-            stored_as_of=remote.get("last_scraped_at"),
-        )
-        if not kept:
+        if remote is not None:
+            merged, kept = preserve_stored_sections(
+                row["diffs"],
+                remote["diffs"],
+                stored_as_of=remote.get("last_scraped_at"),
+            )
+        if not kept and row["id"] not in higher_texts:
             continue
         touches_corpus, touches_rulespec, needs_new = touch_flags(
             merged["sections"])

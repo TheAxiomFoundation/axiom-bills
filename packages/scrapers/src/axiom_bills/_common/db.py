@@ -50,6 +50,28 @@ def connect(path: str = DEFAULT_DB):
         conn.close()
 
 
+def dc_bill_text_editions(
+    conn: sqlite3.Connection, bill_id: str
+) -> set[tuple[str, str]] | None:
+    """Return verified (label, URL) pairs, or None for unclassified bills."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'bill_version_document_roles'"
+    ).fetchone() is None:
+        return None
+    roles = conn.execute(
+        """
+        SELECT v.label, v.source_url, r.is_bill_text
+          FROM bill_version_document_roles AS r
+          JOIN bill_versions AS v ON v.id = r.version_id
+         WHERE v.bill_id = ?
+        """,
+        (bill_id,),
+    ).fetchall()
+    if not roles:
+        return None
+    return {(label, url) for label, url, is_bill_text in roles if is_bill_text}
+
+
 def _new_id() -> str:
     return uuid.uuid4().hex
 
@@ -306,10 +328,11 @@ def _upsert_versions(conn: sqlite3.Connection, bill_id: str, versions) -> None:
             "SELECT id FROM bill_versions WHERE bill_id = ? AND label = ?",
             (bill_id, v.label),
         ).fetchone()
+        version_id = existing["id"] if existing else _new_id()
         if existing:
             conn.execute(
                 "UPDATE bill_versions SET source_url = ?, format = ? WHERE id = ?",
-                (v.source_url, v.format, existing["id"]),
+                (v.source_url, v.format, version_id),
             )
         else:
             conn.execute(
@@ -317,7 +340,17 @@ def _upsert_versions(conn: sqlite3.Connection, bill_id: str, versions) -> None:
                 INSERT INTO bill_versions (id, bill_id, label, source_url, format)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (_new_id(), bill_id, v.label, v.source_url, v.format),
+                (version_id, bill_id, v.label, v.source_url, v.format),
+            )
+        if v.is_bill_text is not None:
+            conn.execute(
+                """
+                INSERT INTO bill_version_document_roles (version_id, is_bill_text)
+                VALUES (?, ?)
+                ON CONFLICT(version_id) DO UPDATE SET
+                    is_bill_text = excluded.is_bill_text
+                """,
+                (version_id, v.is_bill_text),
             )
 
 
