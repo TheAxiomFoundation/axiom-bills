@@ -16,6 +16,7 @@ import click
 from ._common.base import BillScraper, ScrapeFailed
 from ._common.db import (
     DEFAULT_DB,
+    _refresh_current_status,
     connect,
     last_successful_scrape,
     read_refresh_state,
@@ -23,7 +24,6 @@ from ._common.db import (
     write_refresh_state,
     write_streaming,
 )
-from ._common.models import NormalizedStatus, STATUS_ORDER
 from ._common.status import match_first
 from .jurisdictions.us_al.bill.scrape import AlabamaScraper
 from .jurisdictions.us_al.bill.status import PATTERNS as AL_PATTERNS
@@ -602,7 +602,6 @@ def reclassify(jurisdiction: str) -> None:
     """
     patterns = PATTERNS_BY_JURISDICTION[jurisdiction]
     reclassified = 0
-    bills_touched = 0
     with connect(DEFAULT_DB) as conn:
         rows = conn.execute(
             """
@@ -628,35 +627,8 @@ def reclassify(jurisdiction: str) -> None:
 
         # Roll up current_status for every affected bill.
         for bill_id in affected_bill_ids:
-            actions = conn.execute(
-                """
-                SELECT normalized_status, occurred_at
-                FROM bill_actions
-                WHERE bill_id = ? AND normalized_status IS NOT NULL
-                """,
-                (bill_id,),
-            ).fetchall()
-            if not actions:
-                conn.execute(
-                    "UPDATE bills SET current_status = 'unknown', current_status_at = NULL WHERE id = ?",
-                    (bill_id,),
-                )
-                bills_touched += 1
-                continue
-            best_rank = -1
-            best: tuple[str, str] | None = None
-            for a in actions:
-                status_enum = NormalizedStatus(a["normalized_status"])
-                rank = STATUS_ORDER[status_enum]
-                if rank > best_rank:
-                    best_rank = rank
-                    best = (status_enum.value, a["occurred_at"])
-            if best is not None:
-                conn.execute(
-                    "UPDATE bills SET current_status = ?, current_status_at = ? WHERE id = ?",
-                    (best[0], best[1], bill_id),
-                )
-                bills_touched += 1
+            _refresh_current_status(conn, bill_id)
+        bills_touched = len(affected_bill_ids)
 
     click.echo(
         f"Reclassified {reclassified} actions across {bills_touched} bills "
