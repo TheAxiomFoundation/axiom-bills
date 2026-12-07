@@ -98,6 +98,35 @@ def test_ancestor_cache_hit_keeps_its_own_fetch_time(tmp_path, monkeypatch):
     assert prov.fetched_at == "2026-07-02T13:58:48+00:00"
 
 
+def test_fetch_falls_back_only_within_the_note(tmp_path, monkeypatch):
+    db_path = _db(tmp_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executemany(
+            "INSERT INTO corpus_provisions (citation_path, citation, jurisdiction, doc_type) "
+            "VALUES (?, ?, 'us', 'statute')",
+            [("us/statute/26/32", "26 USC 32 note"),
+             ("us/statute/26/32/note", "26 USC 32(note)")],
+        )
+        conn.commit()
+    asked = []
+
+    def miss(path):
+        asked.append(path)
+        return None
+
+    monkeypatch.setattr(corpus_client, "_fetch_supabase", miss)
+    monkeypatch.setattr(corpus_client, "_MISS_CACHE", set())
+
+    exact = fetch("26 USC 32(note)", db_path=db_path)
+    assert exact.citation_path == "us/statute/26/32/note"
+    assert exact.is_exact_match is True
+    child = fetch("26 USC 32 note(b)", db_path=db_path)
+    assert child.citation_path == "us/statute/26/32/note"
+    assert child.is_exact_match is False
+    assert fetch("26 USC 32(a)(note)", db_path=db_path) is None
+    assert asked == ["us/statute/26/32/note/b", "us/statute/26/32/a/note"]
+
+
 def test_returned_and_cached_fetch_times_are_the_same(tmp_path, monkeypatch):
     """One clock: the object handed back and the cache row agree, so the
     same text never gets two dates."""
@@ -241,4 +270,4 @@ def test_reconciliation_recovers_old_loader_codified_body(
             (note_path, note),
         )
         assert "Session law body" in _resolve_provision(conn, note)
-        assert _resolve_provision(conn, note_path).startswith("No provision matching")
+        assert "Session law body" in _resolve_provision(conn, note_path)

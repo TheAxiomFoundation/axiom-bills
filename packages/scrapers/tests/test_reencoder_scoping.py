@@ -108,6 +108,28 @@ def test_scalar_substitution_respects_note_scope(op_target, rule_source):
     assert result.patched_yaml == baseline
 
 
+@pytest.mark.parametrize(
+    ("op_target", "rule_source"),
+    [
+        ("26 USC 999 note(1)", "26 USC 999(NOTE)"),
+        ("26 USC 999(note)", "26 USC 999 Note (1)"),
+    ],
+)
+def test_scalar_substitution_reaches_nested_scope_in_same_note(op_target, rule_source):
+    baseline = BASELINE.replace("26 USC 999(a)", rule_source)
+    note_atom = Atom(
+        rule_name="cap_a", path="versions[0].formula", kind="amount",
+        text="10000", rule_source=rule_source,
+    )
+    op = Op(kind="strike-insert", target=op_target, needle="$10,000", payload="$12,000")
+
+    result = reencode_rule_file(baseline, [op], [note_atom, ATOMS[1]],
+                                effective_from=date(2027, 1, 1))
+
+    assert result.tier == Tier.SUBSTITUTION
+    assert result.patched_rules == ["cap_a"]
+
+
 def test_atoms_without_source_stay_permissive():
     atoms = [Atom(rule_name="cap_a", path="versions[0].formula",
                   kind="amount", text="10000")]

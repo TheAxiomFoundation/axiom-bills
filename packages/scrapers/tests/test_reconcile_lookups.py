@@ -93,7 +93,7 @@ def test_lookup_rules_accepts_dotted_title_only_citation(conn):
         ("lookup_rules", "No encoded RuleSpec file matching"),
     ],
 )
-def test_lookup_rejects_session_law_note(conn, tool, miss):
+def test_lookup_does_not_use_codified_section_for_session_law_note(conn, tool, miss):
     _cache_provision(conn, "us/statute/26/32", "26 USC 32", "Codified section")
     _index_encoding(conn, "statutes/26/32.yaml")
     result = _execute_lookup(conn, None, tool, {"citation": "26 U.S.C. § 32 (a) note"})
@@ -159,11 +159,38 @@ def test_resolve_provision_does_not_use_codified_body_for_note(conn, cached_cita
 )
 def test_resolve_provision_does_not_use_note_body_for_codified_citation(conn, note_path, doc_type):
     _cache_provision(conn, note_path, "26 USC 32(a)(note)", "Session law", doc_type=doc_type)
-    for query in ("26 USC 32(a)", "26 USC 32(a)(1)", "us/statute/26/32/a", note_path):
+    for query in ("26 USC 32(a)", "26 USC 32(a)(1)", "us/statute/26/32/a"):
         assert _resolve_provision(conn, query).startswith("No provision matching")
 
     _cache_provision(conn, "us/statute/26/32", "26 USC 32", "Codified section")
     assert "Codified section" in _resolve_provision(conn, "26 USC 32(a)(1)")
+
+
+@pytest.mark.parametrize(
+    ("path", "citation", "descendant"),
+    [
+        ("us/statute/26/32/a/note", "26 USC 32(a)(note)", "26 USC 32(a) note(1)"),
+        ("us/statute/26/32/note/b", "26 USC 32(note)(b)", "26 USC 32 note(b)(1)"),
+    ],
+    ids=("subsection-note", "subdivision-of-note"),
+)
+def test_resolve_provision_hits_genuine_note_paths(conn, path, citation, descendant):
+    _cache_provision(conn, "us/statute/26/32", "26 USC 32", "Codified section")
+    # A path returned by corpus can carry a display label unlike the query.
+    _cache_provision(conn, path, "Session law provision", "Session law body")
+
+    for query in (path, citation, descendant):
+        assert "Session law body" in _resolve_provision(conn, query)
+    assert _resolve_provision(conn, "26 USC 32 note(z)").startswith("No provision matching")
+    assert "Codified section" in _resolve_provision(conn, "26 USC 32(a)(1)")
+
+
+def test_resolve_provision_finds_uppercase_legacy_note_alias(conn):
+    _cache_provision(conn, "us/session-law/example/4", "26 USC 32(NOTE)(b)", "Session law body",
+                     doc_type="session-law")
+
+    assert "Session law body" in _resolve_provision(conn, "26 USC 32 note(b)")
+    assert _resolve_provision(conn, "26 USC 32 note(B)").startswith("No provision matching")
 
 
 def test_lookup_rules_accepts_hyphenated_section_citation(conn):

@@ -17,6 +17,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, strategies as st
 
 from axiom_bills._common import supabase_sync
 from axiom_bills._common.section_preservation import (
@@ -121,6 +122,48 @@ def test_keeps_stored_section_when_bill_text_is_unchanged():
     # The official source still stands; the Axiom page no longer exists.
     assert section["source_url"].startswith("https://uscode.house.gov/")
     assert section["axiom_url"] is None
+
+
+@given(section=st.integers(min_value=1),
+       fresh_marker=st.sampled_from(("(note)", " note", ", NOTE")),
+       stored_marker=st.sampled_from(("(note)", " note", ", NOTE")))
+@example(section=32, fresh_marker=" note", stored_marker="(note)")
+@example(section=32, fresh_marker="(note)", stored_marker=" note")
+def test_equivalent_note_citations_keep_the_stored_diff(section, fresh_marker, stored_marker):
+    fresh_citation = f"26 USC {section}{fresh_marker}"
+    stored_citation = f"26 USC {section}{stored_marker}"
+    path = f"us/statute/26/{section}/note"
+    fresh = _missed(fresh_citation, unapplied_ops=[{**OP, "target": fresh_citation}])
+    stored = _matched(stored_citation, citation_path=path, matched_corpus_path=path,
+                      applied_ops=[{**OP, "target": stored_citation}])
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert kept == 1
+    (preserved,) = merged["sections"]
+    assert preserved["current_text"] == stored["current_text"]
+    assert preserved["diff"] == stored["diff"]
+    assert preserved["corpus_stale"] is True
+
+
+@pytest.mark.parametrize(("matched_path", "citation_path"), [
+    ("us/statute/26/32", "us/statute/26/32"),
+    ("us/statute/26/32/a/note", "us/statute/26/32/a/note"),
+    ("us/statute/26/321/note", "us/statute/26/321/note"),
+    ("us/statute/26/32", "us/statute/26/32/note"),
+    (None, None),
+])
+def test_legacy_note_diff_with_unverified_corpus_path_stays_a_miss(matched_path, citation_path):
+    citation = "26 USC 32(note)"
+    op = {**OP, "target": citation}
+    fresh = _payload(_missed(citation, unapplied_ops=[op]))
+    stored = _payload(_matched(citation, matched_corpus_path=matched_path,
+                               citation_path=citation_path, applied_ops=[op]))
+
+    merged, kept = preserve_stored_sections(fresh, stored)
+
+    assert kept == 0
+    assert merged is fresh
 
 
 def test_never_mutates_its_inputs():

@@ -1,5 +1,6 @@
 """citation_to_path and _parent_paths build the paths the corpus stores."""
 import pytest
+from hypothesis import example, given, strategies as st
 
 from axiom_bills._common.corpus_client import _parent_paths, citation_to_path
 
@@ -7,7 +8,8 @@ from axiom_bills._common.corpus_client import _parent_paths, citation_to_path
 @pytest.mark.parametrize("citation, path", [
     ("26 USC 213", "us/statute/26/213"),
     ("26 USC 213(a)(1)", "us/statute/26/213/a/1"),
-    ("26 USC 213(note)", None),
+    ("26 USC 213(note)", "us/statute/26/213/note"),
+    ("26 USC 32(note)(b)", "us/statute/26/32/note/b"),
     ("42 USC 300hh-14", "us/statute/42/300hh-14"),
     # The corpus stores a CFR part and section as separate segments.
     ("7 CFR 273.9", "us/regulation/7/273/9"),
@@ -31,6 +33,24 @@ def test_statute_fallback_stops_at_the_section():
         "us/statute/26/3121/a", "us/statute/26/3121",
     ]
     assert _parent_paths("us/statute/26/3121") == []
+
+
+@given(
+    prefix=st.lists(st.sampled_from(["a", "1", "A"]), max_size=2),
+    suffix=st.lists(st.sampled_from(["b", "2", "B"]), max_size=3),
+    marker=st.sampled_from(["(note)", " note", ", note", "(NOTE)"]),
+)
+@example(prefix=["a"], suffix=["b"], marker="(note)")
+def test_note_paths_stop_at_the_note_document(prefix, suffix, marker):
+    citation = "26 USC 32" + "".join(f"({label})" for label in prefix)
+    citation += marker + "".join(f"({label})" for label in suffix)
+    root = ["us", "statute", "26", "32", *prefix, "note"]
+    path = citation_to_path(citation)
+
+    assert path == "/".join(root + suffix)
+    assert _parent_paths(path) == [
+        "/".join(root + suffix[:size]) for size in reversed(range(len(suffix)))
+    ]
 
 
 def test_regulation_fallback_stops_at_the_section_not_the_part():

@@ -214,19 +214,19 @@ def test_usc_note_target_survives_abbreviation_variants(abbreviation, dots, sepa
         "is amended by striking ``X'' and inserting ``Y''."
     )
     block, = parse_bill_amendments(text)
-    assert citation_to_path(block.target) is None
+    assert citation_to_path(block.target) == "us/statute/26/32/note"
     assert block.target == "26 USC 32 note"
     assert block.operations[0].target == block.target
 
 
-def test_explicit_usc_note_disables_codified_fallback():
+def test_explicit_usc_note_uses_dedicated_corpus_path():
     text = (
         "Section 32 of the Internal Revenue Code of 1986 "
         "(26 U.S.C. 32(a)(note); editorial reference) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
     block, = parse_bill_amendments(text)
-    assert citation_to_path(block.target) is None
+    assert citation_to_path(block.target) == "us/statute/26/32/a/note"
 
 
 @settings(deadline=None)
@@ -259,6 +259,72 @@ def test_outer_codified_target_survives_incidental_note(section, separate):
     block, = parse_bill_amendments(text)
     assert block.target == "26 USC 32"
     assert block.operations[0].target == block.target
+
+
+@settings(deadline=None)
+@given(separator=st.sampled_from((";", ",")), section=st.integers(100, 9999))
+@example(separator=",", section=2326)
+def test_editorial_punctuation_preserves_leading_citation(separator, section):
+    text = (
+        "Section 2203 of the Water Infrastructure Improvements for the Nation Act "
+        f"(33 U.S.C. {section}{separator} see also (42 U.S.C. 300hh-14 note)) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    target = f"33 USC {section}"
+    assert block.target == target
+    assert block.operations[0].target == target
+
+
+@settings(deadline=None)
+@given(
+    depth=st.integers(0, 3),
+    keyword=st.sampled_from(("Section", "SECTION")),
+    prefixed=st.booleans(),
+    wording=st.sampled_from(("", " is amended by reference")),
+)
+@example(depth=0, keyword="Section", prefixed=False, wording="")
+@example(depth=0, keyword="Section", prefixed=True, wording="")
+def test_nested_section_is_not_an_amendment_header(depth, keyword, prefixed, wording):
+    nested = "(" * depth + f"{keyword} 4 (42 U.S.C. 300hh-14 note){wording}" + ")" * depth
+    header = "Paragraph (1) of section" if prefixed else "Section"
+    subdivision = "(1)" if prefixed else ""
+    text = (
+        f"{header} 2203 of the Water Infrastructure Improvements for the Nation Act "
+        f"(33 U.S.C. 2326{subdivision}; see {nested}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    assert block.target == f"33 USC 2326{subdivision}"
+    assert block.operations[0].target == block.target
+
+
+@settings(deadline=None)
+@given(trailer=st.sampled_from(("", ", see also (42 U.S.C. 300hh-14 note)")))
+@example(trailer=", see also (42 U.S.C. 300hh-14 note)")
+def test_explicit_hyphenated_subdivision_is_preserved(trailer):
+    text = (
+        "Section 32(a) of the Internal Revenue Code of 1986 "
+        f"(26 U.S.C. 32(a)(b-1){trailer}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    assert block.target == "26 USC 32(a)(b-1)"
+    assert block.operations[0].target == block.target
+
+
+@settings(deadline=None)
+@given(remainder=st.sampled_from(("(b - 1)", "(b–1)", "(b-1 or b-2)", ", (b-1)")))
+@example(remainder="(b - 1)")
+def test_unparsed_subdivision_never_widens_amendment_target(remainder):
+    text = (
+        "Section 32 of the Internal Revenue Code of 1986 "
+        f"(26 U.S.C. 32(a){remainder}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    block, = parse_bill_amendments(text)
+    assert block.target.startswith("unresolved:")
+    assert block.operations == []
 
 
 def test_act_name_with_lowercase_connectors():

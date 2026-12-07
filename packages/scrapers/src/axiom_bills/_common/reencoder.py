@@ -37,7 +37,7 @@ from typing import Iterable
 
 import yaml
 
-from .citation_scope import is_ancestor, is_session_law_note, normalize_citation
+from .citation_scope import is_session_law_note, normalize_citation, related_citations
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -122,33 +122,21 @@ def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
     """Scope check: can an op targeting `op_target` change a rule
     grounded in `rule_source`?
 
-    Notes require an exact citation match. For codified text, scope is
-    only enforced when both citations are comparable and name the same
-    section. For example, an op striking text in 32(b) cannot reach a rule
-    sourced at 32(a).
+    Notes require matching or nested scopes within the same note. For
+    codified text, scope is only enforced when both citations are comparable
+    and name the same section. An op striking text in 32(b) cannot reach a
+    rule sourced at 32(a).
     """
-    op_is_note = is_session_law_note(op_target)
-    rule_is_note = is_session_law_note(rule_source)
-    if op_is_note or rule_is_note:
-        return (
-            op_is_note
-            and rule_is_note
-            and normalize_citation(op_target) == normalize_citation(rule_source)
-        )
-    if not op_target or not rule_source:
-        return True
     # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
     # normalize both sides or the scope check silently degrades to
     # permissive for every dotted-format file.
     op_target = normalize_citation(op_target)
     rule_source = normalize_citation(rule_source)
-    if _section_root(op_target) != _section_root(rule_source):
+    if is_session_law_note(op_target) or is_session_law_note(rule_source):
+        return related_citations(op_target, rule_source)
+    if not op_target or not rule_source or _section_root(op_target) != _section_root(rule_source):
         return True
-    return (
-        op_target == rule_source
-        or is_ancestor(op_target, rule_source)
-        or is_ancestor(rule_source, op_target)
-    )
+    return related_citations(op_target, rule_source)
 
 
 # ────────────────────────────────────────────────────────────────────

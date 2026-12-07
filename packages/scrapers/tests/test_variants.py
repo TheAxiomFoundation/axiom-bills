@@ -18,12 +18,18 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
-from hypothesis import example, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from axiom_bills._common import diff_precompute, variants_llm
 from axiom_bills._common.encodings import parse_citation_from_path
 from axiom_bills._common.reencoder import Op
-from axiom_bills._common.variants import FINGERPRINT_SCHEME, _ops_fingerprint, compute_for_bill
+from axiom_bills._common.variants import (
+    FINGERPRINT_SCHEME,
+    _hash_ops,
+    _ops_fingerprint,
+    _v2_fingerprints,
+    compute_for_bill,
+)
 
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
@@ -65,6 +71,11 @@ BASELINE_YAML = dedent("""\
 
 # Independently captured from the unmodified v2 writer at 4edab4a5.
 V2_NOTE_FINGERPRINT = "v2:d524c1ac0748f236a4917bccaf020a4ec341939ae68ab2c6255a3239ea7cd92a"
+V2_UPPERCASE_NOTE_FINGERPRINT = "v2:7b338f6ff7c9713b473da1961dc39b86a0d1e3549975c3fde755b262ae841b61"
+V2_MIXED_CASE_NOTE_FINGERPRINT = "v2:b230dc4db148a00d2b9f071bdb9b76018c4c0e88e1e0b6565b52c6b4f4489caa"
+V2_MULTIPLE_NOTE_CASES_FINGERPRINT = (
+    "v2:d4fe4de9b706ff05c72849af7a4cd1aa0a86f8eff264ad891f409c246f65dbf6"
+)
 
 
 def _diffs_payload(needle: str = "$600", payload: str = "$750",
@@ -88,6 +99,15 @@ def _note_diffs_payload(citation: str, *, payload: str = "$750") -> str:
     section = diffs["sections"][0]
     (op,) = section.pop("applied_ops")
     section["unapplied_ops"] = [dict(op, raw="by striking $600 and inserting $750")]
+    return json.dumps(diffs)
+
+
+def _multiple_note_ops_payload(citation: str) -> str:
+    diffs = json.loads(_note_diffs_payload(citation))
+    diffs["sections"][0]["unapplied_ops"].append({
+        "kind": "strike-insert", "target": citation, "needle": "$700", "payload": "$875",
+        "raw": "by striking $700 and inserting $875",
+    })
     return json.dumps(diffs)
 
 
@@ -148,8 +168,7 @@ def _variant(conn) -> sqlite3.Row:
     ).fetchone()
 
 
-def _index_note(conn):
-    file_path = "statutes/26/32/a/note.yaml"
+def _index_note(conn, file_path="statutes/26/32/a/note.yaml"):
     kind, citation = parse_citation_from_path(Path(file_path))
     conn.execute(
         """
@@ -181,11 +200,75 @@ def test_diff_finds_exact_note_using_path_derived_index_citation(conn, monkeypat
     assert section["encoding"]["file_path"] == file_path
 
 
-@pytest.mark.parametrize("prior_fingerprint", [None, V2_NOTE_FINGERPRINT],
-                         ids=["current", "v2"])
+def test_edit_inside_note_finds_enclosing_note_encoding(conn, monkeypatch):
+    file_path, _ = _index_note(conn, "statutes/26/32/note.yaml")
+    conn.execute(
+        """INSERT INTO bill_texts (
+            id, bill_id, version_label, source_url, format, text, text_sha256
+        ) VALUES ('t1', 'b1', 'introduced-txt', 'u', 'txt', ?, 'sha')""",
+        (
+            "Section 32 of the Internal Revenue Code of 1986 (26 U.S.C. 32(note)) "
+            "is amended by striking ``$600'' in paragraph (1).",
+        ),
+    )
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", lambda citation, *, db_path: None)
+
+    payload = diff_precompute.compute_one_bill(conn, "b1")
+
+    (section,) = payload["sections"]
+    assert section["unapplied_ops"][0]["target"] == "26 USC 32 note(1)"
+    assert section["encoding"]["file_path"] == file_path
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(payload),))
+    assert compute_for_bill(conn, "b1")["no_op"] == 1
+    assert _variant(conn)["file_path"] == file_path
+
+
+@pytest.mark.parametrize("proposed_by", ["auto", "llm"])
+@given(replacement=st.integers(min_value=601, max_value=999))
+@example(replacement=750)
+@settings(max_examples=20, suppress_health_check=(HealthCheck.function_scoped_fixture,))
+def test_v2_patch_is_recomputed_when_no_longer_applicable(conn, proposed_by, replacement):
+    conn.execute("DELETE FROM rule_variants")
+    conn.execute("UPDATE encoded_rules SET rule_source='26 USC 32(a)'")
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                 (_diffs_payload(payload=f"${replacement}"),))
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    prior = _variant(conn)
+    assert str(replacement) in prior["patched_yaml"]
+    # This canonical codified target had the same hash under v2.
+    fingerprint = "v2:" + prior["source_ops_fingerprint"].split(":")[1]
+    conn.execute(
+        "UPDATE rule_variants SET source_ops_fingerprint=?, proposed_by=?, tier=?",
+        (fingerprint, proposed_by, "structural" if proposed_by == "llm" else "substitution"),
+    )
+    # A value match in the note did not justify a codified substitution.
+    conn.execute("UPDATE encoded_rules SET rule_source='26 USC 32(a)(note)'")
+
+    counts = compute_for_bill(conn, "b1")
+
+    assert counts["unchanged"] == 0
+    assert counts["no_op"] == 1
+    variant = _variant(conn)
+    assert variant["id"] == prior["id"]
+    assert variant["source_ops_fingerprint"] == prior["source_ops_fingerprint"]
+    assert (variant["tier"], variant["proposed_by"], variant["patched_yaml"]) == (
+        "no_op", None, None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prior_fingerprint", "note_path", "canonical_citation"),
+    [
+        (None, "statutes/26/32/a/note.yaml", "26 USC 32(a) note"),
+        (V2_NOTE_FINGERPRINT, "statutes/26/32/a/note.yaml", "26 USC 32(a) note"),
+        (V2_UPPERCASE_NOTE_FINGERPRINT, "statutes/26/32/NOTE.yaml", "26 USC 32 note"),
+    ],
+    ids=["current", "v2", "v2-uppercase"],
+)
 def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
-                                                    prior_fingerprint):
-    file_path, legacy_citation = _index_note(conn)
+                                                    prior_fingerprint, note_path,
+                                                    canonical_citation):
+    file_path, legacy_citation = _index_note(conn, note_path)
     baseline_path = tmp_path / "rulespec-us" / file_path
     baseline_path.parent.mkdir(parents=True)
     baseline_path.write_text(BASELINE_YAML)
@@ -209,7 +292,7 @@ def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
 
     conn.execute(
         "UPDATE bills SET diffs=? WHERE id='b1'",
-        (_note_diffs_payload("26 USC 32(a) note"),),
+        (_note_diffs_payload(canonical_citation),),
     )
     counts = compute_for_bill(conn, "b1")
 
@@ -221,6 +304,38 @@ def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
     assert v["proposed_model"] == before["proposed_model"] == "claude"
     assert v["source_ops_fingerprint"].startswith(f"{FINGERPRINT_SCHEME}:")
     assert "Superseded" not in (v["note"] or "")
+
+
+def test_unverifiable_v2_note_draft_is_redrafted_without_false_supersede(conn, tmp_path):
+    file_path, _ = _index_note(conn, "statutes/26/32/note.yaml")
+    baseline_path = tmp_path / "rulespec-us" / file_path
+    baseline_path.parent.mkdir(parents=True)
+    baseline_path.write_text(BASELINE_YAML)
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                 (_multiple_note_ops_payload("26 USC 32 note"),))
+    assert compute_for_bill(conn, "b1")["structural"] == 1
+    _store_llm_draft(conn, V2_MULTIPLE_NOTE_CASES_FINGERPRINT)
+
+    compute_for_bill(conn, "b1")
+
+    variant = _variant(conn)
+    assert variant["patched_yaml"] is None
+    assert "Superseded" not in variant["note"]
+
+
+@given(
+    marker=st.tuples(*(st.sampled_from((char, char.upper())) for char in "note")).map("".join),
+    paragraph=st.integers(min_value=1, max_value=10),
+)
+@example(marker="nOtE", paragraph=1)
+def test_v2_fingerprints_recover_note_marker_case(marker, paragraph):
+    current = Op(kind="strike-insert", target=f"26 USC 32 note({paragraph})",
+                 needle="$600", payload="$750")
+    historical = Op(kind="strike-insert", target=f"26 USC 32({marker})({paragraph})",
+                    needle="$600", payload="$750")
+    stored = _hash_ops([(historical, "", False)], BASELINE_YAML, (), "v2", str)
+    aliases = _v2_fingerprints([(current, "", False)], BASELINE_YAML, ())
+    assert aliases.matches(stored) is True
 
 
 @given(section=st.integers(min_value=1),

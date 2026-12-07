@@ -43,6 +43,27 @@ def test_apply_strike_insert_to_subsection():
     assert "7.5 percent" not in result.after_text
 
 
+def test_apply_strike_insert_to_paragraph_inside_a_note():
+    bill = (
+        "Section 32(a) of the Internal Revenue Code (26 U.S.C. 32(a)(note)) "
+        "is amended--\n"
+        "    (1) in paragraph (1), by striking ``$600'' and inserting ``$750''."
+    )
+    body = (
+        "(a) Existing amount is $600.\n\n"
+        "(1) Qualifying amount is $600.\n\n"
+        "(2) Other amount is $600."
+    )
+    (block,) = parse_bill_amendments(bill)
+    assert block.target == "26 USC 32(a) note"
+    assert [op.target for op in block.operations] == ["26 USC 32(a) note(1)"]
+
+    result = apply_block(block, body, _slice)
+
+    assert len(result.applied) == 1
+    assert result.after_text == body.replace("Qualifying amount is $600", "Qualifying amount is $750")
+
+
 def test_apply_lizard_pattern_scope_narrowed():
     bill = (
         "Section 213(c) of the Internal Revenue Code (26 U.S.C. 213(c)) "

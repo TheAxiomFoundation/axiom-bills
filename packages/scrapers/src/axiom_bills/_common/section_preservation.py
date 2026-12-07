@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import copy
 from collections import Counter, defaultdict
-from typing import Any
+
+from .citation_scope import is_session_law_note, normalize_citation
+from .corpus_client import corpus_path_matches_note
 
 # Derived from the rulespec index, not from corpus text, so the fresh
 # run's values are the current ones even when its corpus lookup missed.
@@ -48,7 +50,7 @@ _CORPUS_FIELDS = (
 # which is how those ops were applied, so a stored diff whose op now
 # parses as "at the end" does not come back.
 _OP_PARSE_FIELDS = (
-    "kind", "target", "needle", "payload", "anchor", "redesignate_to",
+    "kind", "needle", "payload", "anchor", "redesignate_to",
     "at_end", "raw",
 )
 
@@ -95,7 +97,8 @@ def _all_ops(section: dict) -> list[dict]:
 
 def _op_keys(section: dict) -> list[tuple[str, ...]]:
     return sorted(
-        tuple(str(op.get(field) or "").strip() for field in _OP_PARSE_FIELDS)
+        (normalize_citation(op.get("target") or ""),
+         *(str(op.get(field) or "").strip() for field in _OP_PARSE_FIELDS))
         for op in _all_ops(section)
     )
 
@@ -151,11 +154,12 @@ def preserve_stored_sections(
     A stored section is used only when all of these hold:
 
     * the fresh section has a citation and ``in_corpus`` false;
-    * the stored section at the same citation and the same position
+    * the stored section at the same canonical citation and the same position
       among sections with that citation has ``in_corpus`` true and
       carries ``current_text``;
     * both payloads hold the same number of sections for that citation,
-      so position is unambiguous.
+      so position is unambiguous;
+    * a session-law note's stored corpus paths identify that note.
 
     When the parsed operations also match (see ``_same_instruction``)
     the whole stored section comes back. Otherwise only its corpus facts
@@ -182,16 +186,16 @@ def preserve_stored_sections(
     sha = fresh.get("source_text_sha256")
     same_bill_text = bool(sha) and sha == stored.get("source_text_sha256")
 
-    stored_by_citation: dict[Any, list[dict]] = defaultdict(list)
+    stored_by_citation: dict[str, list[dict]] = defaultdict(list)
     for section in stored_sections:
-        stored_by_citation[section.get("citation")].append(section)
-    fresh_counts = Counter(s.get("citation") for s in fresh_sections)
+        stored_by_citation[normalize_citation(section.get("citation") or "")].append(section)
+    fresh_citations = [normalize_citation(s.get("citation") or "") for s in fresh_sections]
+    fresh_counts = Counter(fresh_citations)
 
     merged: list[dict] = []
-    seen: Counter = Counter()
+    seen: Counter[str] = Counter()
     preserved = 0
-    for section in fresh_sections:
-        citation = section.get("citation")
+    for section, citation in zip(fresh_sections, fresh_citations, strict=True):
         position = seen[citation]
         seen[citation] += 1
         candidates = stored_by_citation.get(citation) or []
@@ -206,6 +210,11 @@ def preserve_stored_sections(
             merged.append(section)
             continue
         source = candidates[position]
+        if is_session_law_note(citation):
+            paths = {source.get("matched_corpus_path"), source.get("citation_path")} - {None, ""}
+            if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
+                merged.append(section)
+                continue
         if _same_instruction(section, source, same_bill_text=same_bill_text):
             kept = copy.deepcopy(source)
             for field in _ENCODING_FIELDS:

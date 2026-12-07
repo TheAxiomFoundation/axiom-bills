@@ -13,6 +13,7 @@ import sqlite3
 import pytest
 
 from axiom_bills._common import supabase_sync
+from axiom_bills._common.amendment_blocks import parse_bill_amendments
 from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
 
 from .test_hydrate_reconciliations import (
@@ -20,7 +21,16 @@ from .test_hydrate_reconciliations import (
     _make_db as _make_reconcile_db,
     _patch_remote,
 )
-from .test_variants import BASELINE_YAML, V2_NOTE_FINGERPRINT, _index_note, _note_diffs_payload
+from .test_variants import (
+    BASELINE_YAML,
+    V2_MIXED_CASE_NOTE_FINGERPRINT,
+    V2_MULTIPLE_NOTE_CASES_FINGERPRINT,
+    V2_NOTE_FINGERPRINT,
+    V2_UPPERCASE_NOTE_FINGERPRINT,
+    _index_note,
+    _multiple_note_ops_payload,
+    _note_diffs_payload,
+)
 
 # rule_variants gains proposed_by / proposed_model later than the
 # reconciliation tests need.
@@ -111,6 +121,68 @@ def test_v2_note_proposal_hydration(tmp_path, monkeypatch, payload):
         assert v["patched_yaml"] is None
         assert "Superseded" in v["note"]
         assert counts["stale_remote"] == 1
+
+
+@pytest.mark.parametrize(
+    ("note_marker", "path_marker", "fingerprint"),
+    [
+        ("NOTE", "NOTE", V2_UPPERCASE_NOTE_FINGERPRINT),
+        ("nOtE", "note", V2_MIXED_CASE_NOTE_FINGERPRINT),
+    ],
+    ids=["uppercase", "mixed-case"],
+)
+def test_cased_v2_note_proposal_hydrates_without_supersede(
+    tmp_path, monkeypatch, note_marker, path_marker, fingerprint,
+):
+    db_path = _make_db(tmp_path)
+    monkeypatch.setenv("RULESPEC_US_ROOT", str(tmp_path))
+    (block,) = parse_bill_amendments(
+        f"Section 32 of the Internal Revenue Code of 1986 (26 U.S.C. 32({note_marker})) "
+        "is amended by striking ``$600'' and inserting ``$750''."
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        file_path, _ = _index_note(conn, f"statutes/26/32/{path_marker}.yaml")
+        baseline_path = tmp_path / file_path
+        baseline_path.parent.mkdir(parents=True)
+        baseline_path.write_text(BASELINE_YAML)
+        conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                     (_note_diffs_payload(block.target),))
+        assert compute_for_bill(conn, "b1")["structural"] == 1
+    _patch_remote(monkeypatch, _remote(fingerprint, file_path))
+
+    counts = supabase_sync.hydrate_llm_proposals(db_path)
+
+    variant = _variant(db_path)
+    assert counts["hydrated"] == 1
+    assert counts["stale_remote"] == 0
+    assert variant["patched_yaml"] == "x: 1"
+    assert variant["proposed_by"] == "llm"
+    assert "Superseded" not in (variant["note"] or "")
+
+
+def test_unverifiable_v2_note_proposal_does_not_claim_supersede(tmp_path, monkeypatch):
+    db_path = _make_db(tmp_path)
+    monkeypatch.setenv("RULESPEC_US_ROOT", str(tmp_path))
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        file_path, _ = _index_note(conn, "statutes/26/32/note.yaml")
+        baseline_path = tmp_path / file_path
+        baseline_path.parent.mkdir(parents=True)
+        baseline_path.write_text(BASELINE_YAML)
+        conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                     (_multiple_note_ops_payload("26 USC 32 note"),))
+        assert compute_for_bill(conn, "b1")["structural"] == 1
+    _patch_remote(monkeypatch, _remote(V2_MULTIPLE_NOTE_CASES_FINGERPRINT, file_path))
+
+    counts = supabase_sync.hydrate_llm_proposals(db_path)
+
+    variant = _variant(db_path)
+    assert counts["hydrated"] == 0
+    assert counts["stale_remote"] == 0
+    assert counts["older_scheme"] == 1
+    assert variant["patched_yaml"] is None
+    assert "Superseded" not in variant["note"]
 
 
 def test_changed_inputs_under_the_current_scheme_mark_superseded(

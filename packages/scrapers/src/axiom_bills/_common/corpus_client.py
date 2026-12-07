@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .citation_scope import is_session_law_note
+from .citation_scope import is_session_law_note, normalize_citation
 from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
 from .db import DEFAULT_DB, connect
 
@@ -82,7 +82,7 @@ CFR_CITATION_RE = re.compile(
 
 
 def citation_to_path(citation: str) -> str | None:
-    """Normalized citation → Axiom citation_path. Returns None if unmappable.
+    """Map a legal citation to its Axiom path, or return None if unmappable.
 
     Axiom corpus stores nested levels as separate path segments — each
     `(X)` in the citation becomes `/X` in the path. So
@@ -94,8 +94,10 @@ def citation_to_path(citation: str) -> str | None:
     The corpus also splits a CFR part and section into two segments: no
     US regulation row carries a dotted 'part.section' segment.
     """
+    citation = normalize_citation(citation)
     if is_session_law_note(citation):
-        return None
+        # Notes have their own document boundary at the /note segment.
+        citation = re.sub(r" note\s*(?=\(|$)", "(note)", citation, count=1)
     m = USC_CITATION_RE.match(citation)
     if m:
         title = m.group("title")
@@ -214,6 +216,17 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
     )
 
 
+def _statute_note_index(segments: list[str]) -> int | None:
+    if segments[:2] != ["us", "statute"]:
+        return None
+    return next((i for i in range(4, len(segments)) if segments[i].lower() == "note"), None)
+
+
+def is_corpus_note_path(path: str) -> bool:
+    """Whether a path explicitly identifies a session-law document."""
+    return path.startswith("us/session-law/") or _statute_note_index(path.split("/")) is not None
+
+
 def _parent_paths(path: str) -> list[str]:
     """Generate ancestor citation_paths to fall back to.
 
@@ -224,16 +237,39 @@ def _parent_paths(path: str) -> list[str]:
     The walk stops at the section, never above it. A statute section is
     the 4th segment (`us/statute/<title>/<section>`); a regulation section
     is the 5th (`us/regulation/<title>/<part>/<section>`), so a CFR
-    citation never falls back to its whole part.
+    citation never falls back to its whole part. For a statute note, the
+    /note segment is the document root.
     """
     segments = path.split("/")
     floor = 5 if len(segments) > 1 and segments[1] == "regulation" else 4
+    note_index = _statute_note_index(segments)
+    if note_index is not None:
+        floor = note_index + 1
     if len(segments) <= floor:
         return []
     out: list[str] = []
     for i in range(len(segments) - 1, floor - 1, -1):
         out.append("/".join(segments[:i]))
     return out
+
+
+def corpus_path_matches_note(citation: str, path: str) -> bool:
+    """Validate the corpus path associated with a stored note citation."""
+    if not is_session_law_note(citation):
+        return False
+    note_path = citation_to_path(citation)
+    if note_path is None:
+        return False
+    if path.startswith("us/session-law/"):
+        # These paths name the session law directly. The stored citation
+        # supplies the association with its codified location.
+        return True
+    segments = path.split("/")
+    note_index = _statute_note_index(segments)
+    if note_index is None:
+        return False
+    segments[note_index] = "note"
+    return "/".join(segments) in [note_path, *_parent_paths(note_path)]
 
 
 # In-process negative cache: citation_paths corpus has told us it

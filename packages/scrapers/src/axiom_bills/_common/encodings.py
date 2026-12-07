@@ -114,18 +114,21 @@ def parse_citation_from_path(repo_relative: Path) -> tuple[str, str] | None:
 def find_related_encodings(
     conn: sqlite3.Connection, citation: str, *, match_file_path: bool = False,
 ) -> list[sqlite3.Row]:
-    """Find files with the same citation or a containing or nested codified scope."""
+    """Find files with the same citation or a containing or nested scope."""
     query = normalize_citation(citation)
     file_path = query if match_file_path and query.endswith(".yaml") else None
     # The codified stem collects path-derived note labels like 32(a)(note).
-    # Compare canonical labels to accept only the exact note after that search.
-    target = query.partition(" note")[0] if is_session_law_note(query) else query
+    # Include aliases with bare or comma-separated markers, then compare scope.
+    note = is_session_law_note(query)
+    target = query.partition(" note")[0] if note else query
     candidates = conn.execute(
         f"""
         SELECT * FROM axiom_encodings
         WHERE citation = :query OR file_path = :file_path OR {RELATED_CITATIONS_SQL}
+           OR (:note AND substr(citation, 1, length(:target) + 1)
+                         IN (:target || ' ', :target || ','))
         """,
-        {"query": query, "file_path": file_path, "target": target},
+        {"query": query, "file_path": file_path, "target": target, "note": note},
     )
     return [
         row for row in candidates

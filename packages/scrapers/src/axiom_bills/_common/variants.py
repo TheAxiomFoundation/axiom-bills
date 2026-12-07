@@ -21,8 +21,10 @@ import json
 import os
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import product
 from pathlib import Path
 
 from .citation_scope import is_session_law_note, normalize_citation, op_affects_encoding
@@ -200,23 +202,39 @@ def _v2_note_target(target: str, marker: str) -> str:
     citation = normalize_citation(target)
     if is_session_law_note(citation):
         stem, _, suffix = citation.partition(" note")
-        # The amendment parser appends narrower scopes directly to the note.
-        if suffix.startswith(" ("):
-            suffix = suffix[1:]
         return f"{stem}{marker}{suffix}"
     return citation
 
 
+@dataclass(frozen=True)
+class _V2FingerprintAliases:
+    values: set[str]
+    complete: bool
+
+    def matches(self, stored: str | None) -> bool | None:
+        if stored in self.values:
+            return True
+        return False if self.complete else None
+
+
 def _v2_fingerprints(ops: list[_FingerprintOp], baseline_yaml: str | None,
-                     block_raws: tuple[str, ...]) -> Iterator[str]:
-    # The old writer hashed the raw target. Try the values in today's
-    # payload and the two note spellings the amendment parser emitted.
-    for formatter in (
-        str,
-        lambda target: _v2_note_target(target, "(note)"),
-        lambda target: _v2_note_target(target, " note"),
-    ):
-        yield _hash_ops(ops, baseline_yaml, block_raws, _RAW_TARGET_SCHEME, formatter)
+                     block_raws: tuple[str, ...]) -> _V2FingerprintAliases:
+    aliases = {
+        _hash_ops(ops, baseline_yaml, block_raws, _RAW_TARGET_SCHEME, str),
+        _hash_ops(ops, baseline_yaml, block_raws, _RAW_TARGET_SCHEME, normalize_citation),
+    }
+    note_count = sum(is_session_law_note(op.target) for op, _, _ in ops)
+    if note_count:
+        # The old parser retained the case of a parenthesized marker.
+        for letters in product(*((char, char.upper()) for char in "note")):
+            marker = f"({''.join(letters)})"
+            aliases.add(_hash_ops(
+                ops, baseline_yaml, block_raws, _RAW_TARGET_SCHEME,
+                lambda target: _v2_note_target(target, marker),
+            ))
+    # With several note ops, the original payload could mix marker spellings.
+    # A match verifies compatibility. A miss cannot establish changed inputs.
+    return _V2FingerprintAliases(aliases, complete=note_count < 2)
 
 
 def _legacy_ops_fingerprint(ops: list[_FingerprintOp],
@@ -290,7 +308,7 @@ def _variant_inputs(
 
 def variant_v2_fingerprints(
     conn: sqlite3.Connection, bill_id: str,
-) -> dict[tuple[str, str], set[str]]:
+) -> dict[tuple[str, str], _V2FingerprintAliases]:
     """Recover v2 fingerprints keyed by local variant ID and current fingerprint."""
     bill = conn.execute("SELECT diffs FROM bills WHERE id = ?", (bill_id,)).fetchone()
     if not bill or not bill["diffs"]:
@@ -312,7 +330,7 @@ def variant_v2_fingerprints(
         current = row["source_ops_fingerprint"]
         # Confirm the local row still represents the inputs we reconstructed.
         if current == _ops_fingerprint(ops, baseline, block_raws):
-            fingerprints[row["id"], current] = set(_v2_fingerprints(ops, baseline, block_raws))
+            fingerprints[row["id"], current] = _v2_fingerprints(ops, baseline, block_raws)
     return fingerprints
 
 
@@ -475,7 +493,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     legacy_fingerprint = _legacy_ops_fingerprint(fingerprint_ops, baseline_yaml)
     row = conn.execute(
         """
-        SELECT id, source_ops_fingerprint, proposed_by, proposed_model
+        SELECT id, source_ops_fingerprint, proposed_by, proposed_model, tier,
+               coalesce(patched_yaml <> '', 0) AS has_patch
           FROM rule_variants WHERE bill_id=? AND file_path=?
         """,
         (bill_id, file_path),
@@ -483,10 +502,13 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     if row:
         stored = row["source_ops_fingerprint"]
         v2_matches = (
-            stored in _v2_fingerprints(fingerprint_ops, baseline_yaml, block_raws)
-            if fingerprint_is_v2(stored) else None
+            _v2_fingerprints(fingerprint_ops, baseline_yaml, block_raws).matches(stored)
+            if row["proposed_by"] == "llm" and fingerprint_is_v2(stored) else None
         )
-        if v2_matches:
+        # Changes in scope rules can invalidate an automatic patch even
+        # when the op and baseline hashes still match the old scheme.
+        if (v2_matches and row["has_patch"] and row["tier"] == tier.value
+                and tier in (Tier.LIST, Tier.STRUCTURAL)):
             assignments = "source_ops_fingerprint=?"
             values = (ops_fingerprint,)
             if _has_legacy_fingerprint_column(conn):

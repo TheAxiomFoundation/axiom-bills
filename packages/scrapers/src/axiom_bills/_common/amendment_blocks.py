@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from .citation_scope import (
     USC_ABBREVIATION_PATTERN,
     USC_NOTE_MARKER_PATTERN,
+    USC_SECTION_PREFIX_PATTERN,
     is_session_law_note,
     normalize_citation,
 )
@@ -277,17 +278,15 @@ ACT_TO_TITLE: dict[str, str] = {
 # "Section 1533(a) of the Endangered Species Act of 1973 (16 U.S.C. 1533(a)) is amended"
 #
 # Match the citation at the start of an outer parenthetical. Subdivision
-# labels are single tokens. A note marker qualifies the citation, and a
-# semicolon or a separate parenthetical can introduce editorial text.
+# labels are single tokens. Read through any note marker before checking
+# for an editorial trailer, since a comma can introduce either one.
 _USC_SUBSCRIPT = r"\s*\((?!\s*note\s*\))\s*[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*\s*\)"
 _USC_TARGET_RE = re.compile(
     rf"\s*(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
-    r"(?:Sec\.?\s*)?"   # optional "Sec." prefix as in "(6 U.S.C. Sec. 279)"
-    rf"(?P<sect>{USC_SECTION_PATTERN})"
-    # A qualifier cannot make the matcher backtrack over a subdivision.
-    rf"(?P<sub>(?:{_USC_SUBSCRIPT})*+)"
-    rf"(?:(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)"
-    r"|(?:\s+et\s+seq\.?)?(?=\s*(?:[;(]|$)))",
+    rf"{USC_SECTION_PREFIX_PATTERN}(?P<sect>{USC_SECTION_PATTERN})"
+    rf"(?P<sub>(?:{_USC_SUBSCRIPT})*)"
+    rf"(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)?"
+    r"(?:\s+et\s+seq\.?)?",
     re.IGNORECASE,
 )
 
@@ -325,18 +324,22 @@ def _normalize_subscripts(raw: str) -> str:
     return re.sub(r"\s*\(\s*", "(", re.sub(r"\s*\)\s*", ")", raw))
 
 
-def _outer_parentheticals(text: str) -> Iterator[str]:
-    """Yield the contents of each balanced, top-level parenthetical."""
+# A quoted needle or replacement can contain a literal unpaired paren.
+_PAREN_OR_QUOTE_RE = re.compile(rf"{QUOTED}|[()]", re.DOTALL)
+
+
+def _outer_parenthetical_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield offsets for each balanced, top-level parenthetical's contents."""
     depth = 0
-    for index, char in enumerate(text):
-        if char == "(":
+    for token in _PAREN_OR_QUOTE_RE.finditer(text):
+        if token[0] == "(":
             if depth == 0:
-                start = index + 1
+                start = token.end()
             depth += 1
-        elif char == ")" and depth:
+        elif token[0] == ")" and depth:
             depth -= 1
             if depth == 0:
-                yield text[start:index]
+                yield start, token.start()
 
 
 # "of such title" / "of such Code" — chain-reference to the previously-
@@ -411,8 +414,18 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
-    for clause in reversed(list(_outer_parentheticals(header_text))):
+    for start, end in reversed(list(_outer_parenthetical_spans(header_text))):
+        clause = header_text[start:end]
         if m := _USC_TARGET_RE.match(clause.replace("§", " ")):
+            trailer = clause[m.end():].strip()
+            # An unparsed subdivision could change the scope of the edit.
+            # A parenthetical directly after a separator could also be a
+            # second subdivision reference, as in `32(a), (b)`.
+            if trailer not in ("", ".") and (
+                not trailer.startswith((",", ";"))
+                or trailer[1:].lstrip().startswith("(")
+            ):
+                return f"unresolved:{section_with_subs}"
             target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
             return normalize_citation(target + m["note"]) if m["note"] else target
 
@@ -571,6 +584,22 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
     + _SEP_RE,
     re.IGNORECASE | re.DOTALL,
 )
+
+
+_HEADER_BOUNDARY_RE = re.compile(
+    r"\b(?-i:section|Section|SECTION)\s+\d|\bis\s+amended\b",
+    re.IGNORECASE,
+)
+
+
+def _header_search_text(text: str) -> str:
+    """Hide nested header keywords while preserving offsets into the bill."""
+    chars = list(text)
+    for start, end in _outer_parenthetical_spans(text):
+        for match in _HEADER_BOUNDARY_RE.finditer(text, start, end):
+            chars[match.start()] = " "
+    return "".join(chars)
+
 
 # When the entire bill section is "by adding at the end of <Act> the
 # following new section:" — rarer; we handle it but with lower priority.
@@ -1136,7 +1165,7 @@ def _find_block_end(text: str, start: int) -> int:
     return min(candidates)
 
 
-def _gather_headers(bill_text: str):
+def _gather_headers(bill_text: str, search_text: str):
     """Yield (match, target_section_with_subs) for every block header in
     bill_text, from both bare ("Section X is amended") and prefixed
     ("Subsection (Y) of section X is amended") patterns.
@@ -1161,14 +1190,15 @@ def _gather_headers(bill_text: str):
 
     # Prefixed first — its match starts BEFORE the bare "Section" keyword,
     # so by registering its position we suppress the bare regex's overlap.
-    for m in _PREFIXED_BLOCK_HEADER_RE.finditer(bill_text):
-        sect = _normalize_subscripts(m.group("sect"))
+    for m in _PREFIXED_BLOCK_HEADER_RE.finditer(search_text):
+        sect = _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")])
         # Append subscripts in the order: section + l3 + l2 + l1.
         # English nesting reads deepest-first; in the citation, the
         # deepest level lands LAST.
-        for level in (m.group("l3"), m.group("l2"), m.group("l1")):
-            if level:
-                sect = sect + f"({level})"
+        for level in ("l3", "l2", "l1"):
+            start, end = m.span(level)
+            if start >= 0:
+                sect += f"({bill_text[start:end]})"
         yield m, sect
         seen_starts.add(m.start())
         # Also record the inner "Section X" position so the bare regex
@@ -1177,7 +1207,7 @@ def _gather_headers(bill_text: str):
         if inner:
             seen_starts.add(m.start() + inner.start())
 
-    for m in _BLOCK_HEADER_RE.finditer(bill_text):
+    for m in _BLOCK_HEADER_RE.finditer(search_text):
         if m.start() in seen_starts:
             continue
         # Check if this bare match is inside a prefixed match we've
@@ -1188,7 +1218,7 @@ def _gather_headers(bill_text: str):
         # Skip if inside a whole-act amendment region.
         if any(0 < (m.start() - s) < 300 for s in seen_starts):
             continue
-        yield m, _normalize_subscripts(m.group("sect"))
+        yield m, _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")])
 
 
 def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
@@ -1197,14 +1227,15 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         return []
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
-    for m, sect in _gather_headers(bill_text):
-        header = m.group("header")
+    search_text = _header_search_text(bill_text)
+    for m, sect in _gather_headers(bill_text, search_text):
+        header = bill_text[m.start("header"):m.end("header")]
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
         if sect.startswith("wholeact"):
             blocks.append(AmendmentBlock(
                 target=f"wholeact:{sect.replace('wholeact-', '').replace('wholeact','?')}",
-                raw=bill_text[m.start():_find_block_end(bill_text, m.end())],
+                raw=bill_text[m.start():_find_block_end(search_text, m.end())],
                 parse_warnings=[],
             ))
             continue
@@ -1212,22 +1243,21 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         target = _resolve_target(header, sect,
                                  context_title=context_title,
                                  chain_title=chain_title)
-        if target and not target.startswith("unresolved"):
-            mt = re.match(r"(\d+)\s+USC\b", target)
-            if mt and not is_session_law_note(target):
-                chain_title = mt.group(1)
-        else:
-            target = _classify_non_usc(header, sect) or target
         if target is None:
+            target = _classify_non_usc(header, sect)
+        if target is None or target.startswith("unresolved:"):
             # Couldn't resolve the citation. Record as a fully-unparsed block.
             blocks.append(AmendmentBlock(
-                target=f"unresolved:{sect}",
-                raw=bill_text[m.start():_find_block_end(bill_text, m.end())],
+                target=target or f"unresolved:{sect}",
+                raw=bill_text[m.start():_find_block_end(search_text, m.end())],
                 parse_warnings=["could not resolve citation from header"],
             ))
             continue
+        mt = re.match(r"(\d+)\s+USC\b", target)
+        if mt and not is_session_law_note(target):
+            chain_title = mt.group(1)
 
-        end = _find_block_end(bill_text, m.end())
+        end = _find_block_end(search_text, m.end())
         body = bill_text[m.end():end]
         warnings: list[str] = []
 

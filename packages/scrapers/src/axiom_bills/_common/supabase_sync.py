@@ -20,8 +20,6 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import httpx
@@ -1085,7 +1083,7 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                     v2_fingerprints = variant_v2_fingerprints(local, previous_bill)
                 aliases = v2_fingerprints.get((row["id"], local_fp))
                 if aliases is not None:
-                    v2_matches = remote_fp in aliases
+                    v2_matches = aliases.matches(remote_fp)
             matches = remote_fp == local_fp or v2_matches
             if not matches and not (
                 local_is_current and inputs_changed(
@@ -1116,6 +1114,7 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                            END
                      WHERE id = ?
                        AND source_ops_fingerprint = ? AND patched_yaml IS NULL
+                       AND tier IN ('list', 'structural')
                        AND (note IS NULL OR note NOT LIKE ?)
                     """,
                     (stale, stale, row["id"], local_fp, f"%{SUPERSEDED_MARKER}%"),
@@ -1129,6 +1128,7 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                        proposed_model = ?, note = NULL
                  WHERE id = ?
                    AND source_ops_fingerprint = ? AND patched_yaml IS NULL
+                   AND tier IN ('list', 'structural')
                 """,
                 (remote["patched_yaml"], remote["proposed_model"], row["id"], local_fp),
             )

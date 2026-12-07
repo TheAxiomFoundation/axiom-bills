@@ -38,7 +38,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .citation_scope import is_session_law_note, normalize_citation
-from .corpus_client import USC_CITATION_RE, _parent_paths, citation_to_path
+from .corpus_client import (
+    _parent_paths,
+    citation_to_path,
+    corpus_path_matches_note,
+    is_corpus_note_path,
+)
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings
 from .reencoder_llm import DEFAULT_MODEL
@@ -260,7 +265,6 @@ def _cached_provision_citation(row: sqlite3.Row) -> str:
         not is_session_law_note(citation)
         or row["jurisdiction"] != "us"
         or row["doc_type"] != "statute"
-        or not USC_CITATION_RE.fullmatch(citation)
     ):
         return citation
     path = row["citation_path"]
@@ -280,13 +284,18 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
         return "No citation given."
     note_query = is_session_law_note(c)
     note_base, _, note_tail = c.partition(" note")
-    legacy_note = f"{note_base}(note){note_tail}" if note_query else c
-    path = None if note_query else citation_to_path(c)
+    path = citation_to_path(c)
     paths = [path, *_parent_paths(path)] if path else [c]
     path_params = {f"path_{rank}": value for rank, value in enumerate(paths)}
     path_list = ", ".join(f":{key}" for key in path_params)
     path_ranks = " ".join(
         f"WHEN :{key} THEN {rank}" for rank, key in enumerate(path_params)
+    )
+    # The old parenthesized marker could have any case. Recheck aliases
+    # against the canonical citation to keep subdivision labels case-sensitive.
+    alias_filter = (
+        "citation COLLATE NOCASE IN (:citation, :legacy_note)"
+        if note_query else "citation = :citation"
     )
     # The cache can label an ancestor row with the requested descendant's
     # display citation. Rank the canonical path and its parents first.
@@ -294,23 +303,27 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
         f"""
         SELECT citation, citation_path, jurisdiction, doc_type, heading, body
           FROM corpus_provisions
-         WHERE citation_path IN ({path_list}) OR citation IN (:citation, :legacy_note)
+         WHERE citation_path IN ({path_list}) OR {alias_filter}
          ORDER BY CASE citation_path {path_ranks} ELSE {len(paths)} END ASC,
                   citation_path
         """,
-        {**path_params, "citation": c, "legacy_note": legacy_note},
-    )
-    # Older lookups could label a codified path with the note citation.
-    codified_path = citation_to_path(note_base) if note_query else None
-    codified_paths = (
-        [codified_path, *_parent_paths(codified_path)] if codified_path else []
+        {**path_params, "citation": c, "legacy_note": f"{note_base}(note){note_tail}"},
     )
     for row in rows:
-        cached_citation = _cached_provision_citation(row)
-        if is_session_law_note(cached_citation) != note_query:
-            continue
-        if row["citation_path"] in codified_paths:
-            continue
+        cached_citation = row["citation"]
+        cached_path = row["citation_path"]
+        if note_query:
+            if not corpus_path_matches_note(c, cached_path):
+                continue
+            if cached_path not in paths and normalize_citation(cached_citation) != c:
+                continue
+        elif is_corpus_note_path(cached_path):
+            if cached_path != c:
+                continue
+        else:
+            cached_citation = _cached_provision_citation(row)
+            if is_session_law_note(cached_citation):
+                continue
         heading = row["heading"] or ""
         return f"{cached_citation} — {heading}:\n{_truncate(row['body'] or '')}"
     return (

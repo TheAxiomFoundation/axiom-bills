@@ -29,24 +29,29 @@ ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
 
 # Consume repeated terminal dots in the same pass as the abbreviation.
 USC_ABBREVIATION_PATTERN = r"U\.?\s*S\.?\s*C\.*"
+USC_SECTION_PREFIX_PATTERN = r"(?:Sec\.?\s*)?"
 _CFR_SPELLING = r"C\.?\s*F\.?\s*R\.*"
 _CODE_PREFIX = re.compile(
-    rf"^(\d+) *({USC_ABBREVIATION_PATTERN}|{_CFR_SPELLING})(?=$|[\d .,;:])",
+    rf"^(\d+) *({USC_ABBREVIATION_PATTERN}|{_CFR_SPELLING})"
+    rf"(?=$|[ .,;:]|{USC_SECTION_PREFIX_PATTERN}\d)",
     re.IGNORECASE,
 )
-_SUBDIVISIONS = r"((?: *\( *[0-9A-Za-z]+ *\))*)"
+_SUBDIVISIONS = r"(?: *\( *[0-9A-Za-z]+(?:-[0-9A-Za-z]+)* *\))*"
 _NUMBERED_SECTION = {
-    "USC": re.compile(rf"({USC_SECTION_PATTERN}){_SUBDIVISIONS}"),
-    "CFR": re.compile(rf"((?:\d+\.)*{NUMBERED_SECTION_PATTERN}){_SUBDIVISIONS}"),
+    "USC": re.compile(
+        rf"{USC_SECTION_PREFIX_PATTERN}({USC_SECTION_PATTERN})({_SUBDIVISIONS})",
+        re.IGNORECASE,
+    ),
+    "CFR": re.compile(rf"((?:\d+\.)*{NUMBERED_SECTION_PATTERN})({_SUBDIVISIONS})"),
 }
 # The note qualifier can be a parenthetical that resembles a subsection.
 USC_NOTE_MARKER_PATTERN = r"(?:\s*\(\s*note\s*\)|(?:\s*,\s*|\s+)note\b)"
 _SESSION_LAW_NOTE = re.compile(
     rf"^\s*(?:(?P<title>\d+)\s*{USC_ABBREVIATION_PATTERN}|IRC\s*(?:section\s+)?)"
-    r"\s*(?:Sec\.?\s*)?"
+    rf"\s*{USC_SECTION_PREFIX_PATTERN}"
     rf"(?P<section>{USC_SECTION_PATTERN})"
     r"(?P<subdivisions>(?:\s*\((?!\s*note\s*\))[^)]+\))*)"
-    rf"{USC_NOTE_MARKER_PATTERN}",
+    rf"{USC_NOTE_MARKER_PATTERN}(?P<note_subdivisions>{_SUBDIVISIONS})",
     re.IGNORECASE,
 )
 # The Internal Revenue Code is codified verbatim as Title 26.
@@ -81,10 +86,12 @@ def normalize_citation(citation: str) -> str:
         title = note["title"] or "26"
         labels = re.findall(r"\(([^)]+)\)", note["subdivisions"])
         subdivisions = "".join(f"({label.strip()})" for label in labels)
+        note_subdivisions = note["note_subdivisions"].replace(" ", "")
         suffix = out[note.end():].strip()
-        if suffix in (".", ",", ";", ":"):
-            suffix = ""
-        return f"{title} USC {note['section']}{subdivisions} note {suffix}".rstrip()
+        canonical_note = f"{title} USC {note['section']}{subdivisions} note{note_subdivisions}"
+        if suffix and suffix not in (".", ",", ";", ":"):
+            canonical_note += f" {suffix}"
+        return canonical_note
 
     out = _IRC_SECTION.sub("26 USC ", out)
     prefix = _CODE_PREFIX.match(out)
@@ -118,12 +125,12 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
     accepts exact matches. Compare canonical citations here.
 
     '26 USC 32' is an ancestor of '26 USC 32(a)(1)';
-    '7 CFR 273' of '7 CFR 273.3'.
+    '7 CFR 273' of '7 CFR 273.3'; '26 USC 32 note' of '26 USC 32 note(1)'.
     """
     if not ancestor or not descendant or ancestor == descendant:
         return False
-    return descendant.startswith((ancestor + "(", ancestor + ".")) and not (
-        is_session_law_note(ancestor) or is_session_law_note(descendant)
+    return descendant.startswith((ancestor + "(", ancestor + ".")) and (
+        is_session_law_note(ancestor) == is_session_law_note(descendant)
     )
 
 

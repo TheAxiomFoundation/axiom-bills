@@ -12,6 +12,7 @@ from axiom_bills._common.citation_scope import (
     normalize_citation,
     op_affects_encoding,
 )
+from axiom_bills._common.corpus_client import citation_to_path
 from axiom_bills._common.diff_precompute import _related_encodings_exist
 from axiom_bills._common.variants import _encodings_for_section
 
@@ -232,3 +233,34 @@ def test_sql_candidates_match_legacy_and_canonical_notes(title, section, labels,
     assert_sql_matches_python(legacy_note, canonical_note, related=True)
     for note in (legacy_note, canonical_note):
         assert_sql_matches_python(stem, note, related=False)
+
+
+@given(st.integers(1, 54), st.sampled_from(SECTIONS["USC"]), SPACING,
+       st.sampled_from(("(note)", " (NOTE)", ", note", " Note")),
+       st.sampled_from(("1", "b", "b-1")))
+@settings(deadline=None)
+def test_note_descendants_share_only_their_enclosing_note_scope(title, section, gap, marker, label):
+    stem = f"{title} USC {section}(a)"
+    note = f"{stem} note"
+    child = f"{note}({label})"
+    raw_child = f"{stem}{marker}{gap}({gap}{label}{gap})."
+    assert normalize_citation(raw_child) == child
+    assert is_ancestor(note, child)
+    assert op_affects_encoding(note, raw_child, "strike-insert")
+    assert op_affects_encoding(child, note, "strike-insert")
+    assert not op_affects_encoding(child, note, "add-end")
+    assert not op_affects_encoding(stem, child, "strike-insert")
+    assert not op_affects_encoding(f"{title} USC {section} note", child, "strike-insert")
+    for root in (note, f"{stem}(NOTE)"):
+        assert_sql_matches_python(root, raw_child, related=True)
+        assert_sql_matches_python(root, child, related=True)
+
+
+@given(spelling=st.sampled_from(CODE_SPELLINGS["USC"]), space=SPACING,
+       prefix=st.sampled_from(("Sec.", "Sec", "SEC.")))
+@example(spelling="U.S.C.", space=" ", prefix="Sec.")
+@settings(deadline=None)
+def test_usc_section_prefix_is_routable(spelling, space, prefix):
+    citation = normalize_citation(f"6{space}{spelling}{space}{prefix}{space}279(b)(2)")
+    assert citation == "6 USC 279(b)(2)"
+    assert citation_to_path(citation) == "us/statute/6/279/b/2"

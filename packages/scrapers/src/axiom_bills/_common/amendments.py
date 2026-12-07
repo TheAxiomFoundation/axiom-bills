@@ -27,6 +27,8 @@ import difflib
 import re
 from dataclasses import dataclass
 
+from .citation_scope import is_session_law_note, normalize_citation
+
 
 @dataclass
 class Op:
@@ -727,12 +729,19 @@ def slice_subsection(section_body: str, citation: str) -> tuple[str | None, tupl
     if not section_body or not citation:
         return None, None
 
-    # Extract the subsection path from the citation: '26 USC 213(d)(2)' → ['d','2']
-    m = re.search(rf"USC\s+{_USC_SECTION_ID}((?:\([^)]+\))+)",
-                  citation, re.IGNORECASE)
-    if not m:
-        return None, None
-    levels = re.findall(r"\(([^)]+)\)", m.group(1))
+    if is_session_law_note(citation):
+        # Labels before the note marker locate the note in the code.
+        # Only labels after it identify text within the note.
+        subdivisions = normalize_citation(citation).partition(" note")[2]
+        if not re.fullmatch(r"(?:\([^)]+\))+", subdivisions):
+            return None, None
+    else:
+        m = re.search(rf"USC\s+{_USC_SECTION_ID}((?:\([^)]+\))+)",
+                      citation, re.IGNORECASE)
+        if not m:
+            return None, None
+        subdivisions = m.group(1)
+    levels = re.findall(r"\(([^)]+)\)", subdivisions)
     if not levels:
         return None, None
 
