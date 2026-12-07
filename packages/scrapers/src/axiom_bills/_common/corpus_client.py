@@ -19,11 +19,12 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import product
 
 import httpx
 
 from .citation_scope import is_session_law_note, normalize_citation
-from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
+from .citations import NUMBERED_SECTION_PATTERN, SUBDIVISION_LABEL_PATTERN, USC_SECTION_PATTERN
 from .db import DEFAULT_DB, connect
 
 
@@ -71,13 +72,13 @@ class CorpusProvision:
 # 'us/statute/26/213(a)(1)' is the canonical Axiom citation_path. Our
 # extracted citation is '26 USC 213(a)(1)'. Map back and forth.
 USC_CITATION_RE = re.compile(
-    r"^(?P<title>\d+)\s+USC\s+"
+    r"(?P<title>\d+)\s+USC\s+"
     rf"(?P<section>{USC_SECTION_PATTERN})"
-    r"(?P<sub>(?:\([^)]+\))*)$"
+    rf"(?P<sub>(?:\({SUBDIVISION_LABEL_PATTERN}\))*)"
 )
 CFR_CITATION_RE = re.compile(
-    rf"^(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>{NUMBERED_SECTION_PATTERN})"
-    r"(?P<sub>(?:\([^)]+\))*)$"
+    rf"(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>{NUMBERED_SECTION_PATTERN})"
+    rf"(?P<sub>(?:\({SUBDIVISION_LABEL_PATTERN}\))*)"
 )
 
 
@@ -94,18 +95,22 @@ def citation_to_path(citation: str) -> str | None:
     The corpus also splits a CFR part and section into two segments: no
     US regulation row carries a dotted 'part.section' segment.
     """
+    # Citation normalization strips section signs. Inside a label a section
+    # sign is invalid, even where stripping it would leave a valid label.
+    if re.search(r"\([^)]*§", citation):
+        return None
     citation = normalize_citation(citation)
     if is_session_law_note(citation):
         # Notes have their own document boundary at the /note segment.
         citation = re.sub(r" note\s*(?=\(|$)", "(note)", citation, count=1)
-    m = USC_CITATION_RE.match(citation)
+    m = USC_CITATION_RE.fullmatch(citation)
     if m:
         title = m.group("title")
         section = m.group("section")
         subs = re.findall(r"\(([^)]+)\)", m.group("sub") or "")
         parts = [title, section, *subs]
         return "us/statute/" + "/".join(parts)
-    m = CFR_CITATION_RE.match(citation)
+    m = CFR_CITATION_RE.fullmatch(citation)
     if m:
         title = m.group("title")
         part = m.group("part")
@@ -142,12 +147,15 @@ def _iso_utc(stamp: str | None) -> str | None:
 
 
 def _cached(citation_path: str, db_path: str = DEFAULT_DB) -> CorpusProvision | None:
+    aliases = corpus_path_aliases(citation_path)
+    placeholders = ", ".join("?" for _ in aliases)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
-            "SELECT * FROM corpus_provisions WHERE citation_path = ?",
-            (citation_path,),
+            f"""SELECT * FROM corpus_provisions WHERE citation_path IN ({placeholders})
+                ORDER BY citation_path != ?, citation_path LIMIT 1""",
+            (*aliases, citation_path),
         ).fetchone()
     finally:
         conn.close()
@@ -169,8 +177,10 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
     corpus".
     """
     url = f"{SUPABASE_URL}/rest/v1/current_provisions"
+    aliases = corpus_path_aliases(citation_path)
+    path_filter = f"eq.{citation_path}" if len(aliases) == 1 else f"in.({','.join(aliases)})"
     params = {
-        "citation_path": f"eq.{citation_path}",
+        "citation_path": path_filter,
         "select": "citation_path,jurisdiction,doc_type,heading,body,effective_date,source_url,has_rulespec",
     }
     headers = {
@@ -202,7 +212,7 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
     rows = response.json()
     if not rows:
         return None
-    row = rows[0]
+    row = min(rows, key=lambda r: (r["citation_path"] != citation_path, r["citation_path"]))
     return CorpusProvision(
         citation_path=row["citation_path"],
         citation="",   # filled in by caller before caching
@@ -220,6 +230,22 @@ def _statute_note_index(segments: list[str]) -> int | None:
     if segments[:2] != ["us", "statute"]:
         return None
     return next((i for i in range(4, len(segments)) if segments[i].lower() == "note"), None)
+
+
+_NOTE_MARKER_CASES = tuple("".join(letters) for letters in product("Nn", "Oo", "Tt", "Ee"))
+
+
+def corpus_path_aliases(path: str) -> tuple[str, ...]:
+    """List the exact path and aliases that vary only the statute note marker."""
+    segments = path.split("/")
+    note_index = _statute_note_index(segments)
+    if note_index is None:
+        return (path,)
+    marker = segments[note_index]
+    return (path, *(
+        "/".join((*segments[:note_index], spelling, *segments[note_index + 1:]))
+        for spelling in _NOTE_MARKER_CASES if spelling != marker
+    ))
 
 
 def is_corpus_note_path(path: str) -> bool:

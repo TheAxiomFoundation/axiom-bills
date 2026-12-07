@@ -76,6 +76,13 @@ V2_MIXED_CASE_NOTE_FINGERPRINT = "v2:b230dc4db148a00d2b9f071bdb9b76018c4c0e88e1e
 V2_MULTIPLE_NOTE_CASES_FINGERPRINT = (
     "v2:d4fe4de9b706ff05c72849af7a4cd1aa0a86f8eff264ad891f409c246f65dbf6"
 )
+# These hashes use the historical operation target "26 USC 32 note (1)".
+V2_SPACED_NOTE_FINGERPRINT = (
+    "v2:561392989d27a73bd9c1dcf16e20788c8a3de4a492169b8d263d4834d3bfaa2f"
+)
+LEGACY_SPACED_NOTE_FINGERPRINT = (
+    "abc3c0ad6a765166997750ab44cb2c3aadf1a762ef90f5b89ca3d471e3169fb1"
+)
 
 
 def _diffs_payload(needle: str = "$600", payload: str = "$750",
@@ -262,8 +269,9 @@ def test_v2_patch_is_recomputed_when_no_longer_applicable(conn, proposed_by, rep
         (None, "statutes/26/32/a/note.yaml", "26 USC 32(a) note"),
         (V2_NOTE_FINGERPRINT, "statutes/26/32/a/note.yaml", "26 USC 32(a) note"),
         (V2_UPPERCASE_NOTE_FINGERPRINT, "statutes/26/32/NOTE.yaml", "26 USC 32 note"),
+        (V2_SPACED_NOTE_FINGERPRINT, "statutes/26/32/note/1.yaml", "26 USC 32 note(1)"),
     ],
-    ids=["current", "v2", "v2-uppercase"],
+    ids=["current", "v2", "v2-uppercase", "v2-spaced-subdivision"],
 )
 def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
                                                     prior_fingerprint, note_path,
@@ -371,6 +379,21 @@ def test_recompute_with_same_inputs_is_a_no_op(conn):
     assert counts["unchanged"] == 1
     assert counts["variants"] == 0
     assert dict(_variant(conn)) == before
+
+
+def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    before = _variant(conn)
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/session-law/117-2/9621'"
+    )
+
+    assert compute_for_bill(conn, "b1")["no_op"] == 1
+
+    variant = _variant(conn)
+    assert variant["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert variant["patched_yaml"] is None
+    assert variant["proposed_by"] is None
 
 
 def test_recompute_preserves_llm_proposal_when_inputs_unchanged(conn):
@@ -624,6 +647,23 @@ def test_definition_change_alone_is_redrafted_without_a_superseded_note(conn):
     assert v["proposed_by"] != "llm"          # the LLM draft was replaced
     assert v["source_ops_fingerprint"].startswith(f"{FINGERPRINT_SCHEME}:")
     assert "Superseded" not in (v["note"] or "")
+
+
+def test_legacy_note_spelling_change_is_redrafted_without_supersede(conn, tmp_path):
+    file_path, _ = _index_note(conn, "statutes/26/32/note/1.yaml")
+    baseline_path = tmp_path / "rulespec-us" / file_path
+    baseline_path.parent.mkdir(parents=True)
+    baseline_path.write_text(BASELINE_YAML)
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                 (_note_diffs_payload("26 USC 32 note(1)"),))
+    assert compute_for_bill(conn, "b1")["structural"] == 1
+    _store_llm_draft(conn, LEGACY_SPACED_NOTE_FINGERPRINT)
+
+    compute_for_bill(conn, "b1")
+
+    variant = _variant(conn)
+    assert variant["patched_yaml"] is None
+    assert "Superseded" not in variant["note"]
 
 
 def test_older_scheme_draft_for_changed_inputs_is_marked_superseded(conn):

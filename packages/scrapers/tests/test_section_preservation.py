@@ -166,6 +166,27 @@ def test_legacy_note_diff_with_unverified_corpus_path_stays_a_miss(matched_path,
     assert merged is fresh
 
 
+def test_stored_unscoped_note_edit_preserves_only_corpus_text():
+    citation = "26 USC 32 note"
+    path = "us/statute/26/32/note"
+    op = {**OP, "target": f"{citation}(a)(1)"}
+    fresh = _payload(_missed(citation, unapplied_ops=[op]))
+    stored = _payload(_matched(citation, matched_corpus_path=path,
+                               citation_path=path,
+                               applied_ops=[{**op, "scope_source": "unscoped"}]))
+
+    merged, kept = preserve_stored_sections(fresh, stored)
+
+    assert kept == 1
+    (section,) = merged["sections"]
+    assert section["current_text"] == stored["sections"][0]["current_text"]
+    assert section["applied_text"] == section["current_text"]
+    assert section["diff"] == []
+    assert section["applied_ops"] == []
+    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["corpus_diff_dropped"] is True
+
+
 def test_never_mutates_its_inputs():
     fresh, stored = _payload(_missed()), _payload(_matched())
     fresh_before, stored_before = copy.deepcopy(fresh), copy.deepcopy(stored)

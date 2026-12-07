@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable
 
 import httpx
 
+from .citation_scope import is_session_law_note
 from .section_preservation import (
     has_corpus_miss,
     preserve_stored_sections,
@@ -1006,9 +1007,10 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                                      "legacy_ops_fingerprint") else "")
         pending = [dict(r) for r in local.execute(f"""
             SELECT v.id, v.bill_id, v.file_path, v.source_ops_fingerprint,
-                   b.jurisdiction, b.session_id, b.chamber, b.number{legacy_col}
+                   e.citation, b.jurisdiction, b.session_id, b.chamber, b.number{legacy_col}
               FROM rule_variants v
               JOIN bills b ON b.id = v.bill_id
+              JOIN axiom_encodings e ON e.id = v.encoding_id
              WHERE v.patched_yaml IS NULL
                AND v.tier IN ('list', 'structural')
                AND v.source_ops_fingerprint IS NOT NULL
@@ -1058,15 +1060,17 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
         from .variants import (
             SUPERSEDED_MARKER,
             fingerprint_is_current_scheme,
+            fingerprint_is_legacy,
             fingerprint_is_v2,
+            historical_fingerprint_aliases,
             inputs_changed,
-            variant_v2_fingerprints,
+            variant_fingerprint_inputs,
         )
 
         # Pending rows are grouped by bill. Reconstruct the inputs once
-        # per bill with v2 proposals and keep only that bill's aliases.
+        # per bill with historical proposals.
         previous_bill = None
-        v2_fingerprints = {}
+        reconstructed = {}
         for row in pending:
             remote = remote_by_key.get(
                 (bill_id_map[row["bill_id"]], row["file_path"])
@@ -1076,19 +1080,26 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
             remote_fp = remote["source_ops_fingerprint"]
             local_fp = row["source_ops_fingerprint"]
             local_is_current = fingerprint_is_current_scheme(local_fp)
-            v2_matches = None
-            if local_is_current and fingerprint_is_v2(remote_fp):
+            remote_is_v2 = fingerprint_is_v2(remote_fp)
+            aliases = None
+            if local_is_current and (remote_is_v2 or fingerprint_is_legacy(remote_fp)):
                 if row["bill_id"] != previous_bill:
                     previous_bill = row["bill_id"]
-                    v2_fingerprints = variant_v2_fingerprints(local, previous_bill)
-                aliases = v2_fingerprints.get((row["id"], local_fp))
-                if aliases is not None:
-                    v2_matches = aliases.matches(remote_fp)
-            matches = remote_fp == local_fp or v2_matches
+                    reconstructed = variant_fingerprint_inputs(local, previous_bill)
+                inputs = reconstructed.get((row["id"], local_fp))
+                if inputs is not None:
+                    aliases = historical_fingerprint_aliases(remote_fp, *inputs)
+            matches = remote_fp == local_fp or (
+                remote_is_v2 and aliases is not None and aliases.matches(remote_fp)
+            )
+            # A single stored legacy hash cannot rule out a spelling
+            # alias for note variants without reconstructed inputs.
+            legacy = None if is_session_law_note(row["citation"]) else row.get(
+                "legacy_ops_fingerprint",
+            )
             if not matches and not (
                 local_is_current and inputs_changed(
-                    remote_fp, local_fp, row.get("legacy_ops_fingerprint"),
-                    v2_matches=v2_matches,
+                    remote_fp, local_fp, legacy, aliases=aliases,
                 )
             ):
                 # Leave older, unverifiable proposals for redrafting.

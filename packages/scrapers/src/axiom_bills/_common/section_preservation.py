@@ -162,8 +162,9 @@ def preserve_stored_sections(
     * a session-law note's stored corpus paths identify that note.
 
     When the parsed operations also match (see ``_same_instruction``)
-    the whole stored section comes back. Otherwise only its corpus facts
-    do, under the fresh operations, marked ``corpus_diff_dropped``.
+    and no applied note edit had an unresolved scope, the whole stored
+    section comes back. Otherwise only its corpus facts do, under the
+    fresh operations, marked ``corpus_diff_dropped``.
 
     ``corpus_text_as_of`` is the stored section's ``corpus_fetched_at``
     when it has one, and ``corpus_text_as_of_exact`` is then true. That
@@ -210,12 +211,19 @@ def preserve_stored_sections(
             merged.append(section)
             continue
         source = candidates[position]
+        unscoped_note_edit = False
         if is_session_law_note(citation):
             paths = {source.get("matched_corpus_path"), source.get("citation_path")} - {None, ""}
             if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
                 merged.append(section)
                 continue
-        if _same_instruction(section, source, same_bill_text=same_bill_text):
+            unscoped_note_edit = any(
+                op.get("scope_source") == "unscoped"
+                for op in source.get("applied_ops") or ()
+            )
+        if not unscoped_note_edit and _same_instruction(
+            section, source, same_bill_text=same_bill_text
+        ):
             kept = copy.deepcopy(source)
             for field in _ENCODING_FIELDS:
                 if field in section:

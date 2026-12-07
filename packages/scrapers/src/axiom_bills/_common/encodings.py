@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,7 @@ from .citation_scope import (
     normalize_citation,
     related_citations,
 )
+from .corpus_client import citation_to_path, corpus_path_aliases, is_corpus_note_path
 from .db import connect, DEFAULT_DB
 
 
@@ -41,7 +43,13 @@ from .db import connect, DEFAULT_DB
 _CONFORMING_SOURCE_RE = re.compile(
     r"^\d+\s+(?:USC|CFR)\s+\S+"        # 26 USC 32(a) / 7 CFR 273.3
     r"|^policy:"                        # policy:usda/snap/...
-    r"|^Pub\.?\s*L\.?"                  # Pub. L. 117-2 session laws
+    r"|^Pub\.?\s*L\.?"                # Pub. L. 117-2 session laws
+)
+_CODIFIED_SOURCE_RE = re.compile(r"^\d+\s+(?:USC|CFR)(?:\s|$)")
+_PUBLIC_LAW_SOURCE_RE = re.compile(
+    r"^(?:Pub(?:lic)?\.?\s*L(?:aw)?\.?|P\.?\s*L\.?)"
+    r"\s*(?:No\.?\s*)?\d+\s*[-‐-—]\s*\d+\b",
+    re.IGNORECASE,
 )
 
 
@@ -135,6 +143,42 @@ def find_related_encodings(
         if (file_path is not None and row["file_path"] == file_path)
         or related_citations(query, normalize_citation(row["citation"]))
     ]
+
+
+def is_session_law_rule_source(source: str) -> bool:
+    """Whether an explicit rule source identifies a note or a public law."""
+    return is_session_law_note(source) or bool(_PUBLIC_LAW_SOURCE_RE.match(source.strip()))
+
+
+def rule_scope_matches(
+    citation: str, rule_source: str, corpus_paths: Iterable[str | None],
+) -> bool:
+    """Compare a requested legal citation with one rule's source and provenance."""
+    target = normalize_citation(citation)
+    source = normalize_citation(rule_source)
+    source_is_note = is_session_law_note(source)
+    note_paths = [path for path in corpus_paths if path and is_corpus_note_path(path)]
+    if is_session_law_note(target):
+        target_path = citation_to_path(target)
+        if target_path is None:
+            return False
+        if source_is_note and not related_citations(target, source):
+            return False
+        # A direct session-law path confirms provenance, but only a statute
+        # note path locates the rule within a note attached to the Code.
+        located_paths = [path for path in note_paths if path.startswith("us/statute/")]
+        if not located_paths:
+            return source_is_note
+        return any(
+            path == candidate
+            or path.startswith(candidate + "/")
+            or candidate.startswith(path + "/")
+            for candidate in corpus_path_aliases(target_path)
+            for path in located_paths
+        )
+    if note_paths or is_session_law_rule_source(source):
+        return False
+    return related_citations(target, source) or _CODIFIED_SOURCE_RE.match(source) is None
 
 
 def _index_rules(conn, encoding_id: str, yaml_doc: dict,

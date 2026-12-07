@@ -23,9 +23,11 @@ from .test_hydrate_reconciliations import (
 )
 from .test_variants import (
     BASELINE_YAML,
+    LEGACY_SPACED_NOTE_FINGERPRINT,
     V2_MIXED_CASE_NOTE_FINGERPRINT,
     V2_MULTIPLE_NOTE_CASES_FINGERPRINT,
     V2_NOTE_FINGERPRINT,
+    V2_SPACED_NOTE_FINGERPRINT,
     V2_UPPERCASE_NOTE_FINGERPRINT,
     _index_note,
     _multiple_note_ops_payload,
@@ -94,19 +96,27 @@ def test_matching_fingerprint_is_hydrated(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("payload", ["$750", "$800"], ids=["same", "changed"])
-def test_v2_note_proposal_hydration(tmp_path, monkeypatch, payload):
+@pytest.mark.parametrize(
+    ("note_path", "citation", "fingerprint"),
+    [
+        ("statutes/26/32/a/note.yaml", "26 USC 32(a) note", V2_NOTE_FINGERPRINT),
+        ("statutes/26/32/note/1.yaml", "26 USC 32 note(1)", V2_SPACED_NOTE_FINGERPRINT),
+    ],
+    ids=["root-note", "spaced-subdivision"],
+)
+def test_v2_note_proposal_hydration(tmp_path, monkeypatch, payload, note_path, citation, fingerprint):
     db_path = _make_db(tmp_path)
     monkeypatch.setenv("RULESPEC_US_ROOT", str(tmp_path))
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        file_path, _ = _index_note(conn)
+        file_path, _ = _index_note(conn, note_path)
         baseline_path = tmp_path / file_path
         baseline_path.parent.mkdir(parents=True)
         baseline_path.write_text(BASELINE_YAML)
         conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
-                     (_note_diffs_payload("26 USC 32(a) note", payload=payload),))
+                     (_note_diffs_payload(citation, payload=payload),))
         assert compute_for_bill(conn, "b1")["structural"] == 1
-    _patch_remote(monkeypatch, _remote(V2_NOTE_FINGERPRINT, file_path))
+    _patch_remote(monkeypatch, _remote(fingerprint, file_path))
 
     counts = supabase_sync.hydrate_llm_proposals(db_path)
 
@@ -213,6 +223,30 @@ def test_definition_change_alone_raises_no_stale_signal(tmp_path, monkeypatch):
     v = _variant(db_path)
     assert v["patched_yaml"] is None
     assert not v["note"]
+
+
+def test_legacy_note_spelling_change_raises_no_stale_signal(tmp_path, monkeypatch):
+    db_path = _make_db(tmp_path)
+    monkeypatch.setenv("RULESPEC_US_ROOT", str(tmp_path))
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        file_path, _ = _index_note(conn, "statutes/26/32/note/1.yaml")
+        baseline_path = tmp_path / file_path
+        baseline_path.parent.mkdir(parents=True)
+        baseline_path.write_text(BASELINE_YAML)
+        conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                     (_note_diffs_payload("26 USC 32 note(1)"),))
+        assert compute_for_bill(conn, "b1")["structural"] == 1
+    _patch_remote(monkeypatch, _remote(LEGACY_SPACED_NOTE_FINGERPRINT, file_path))
+
+    counts = supabase_sync.hydrate_llm_proposals(db_path)
+
+    variant = _variant(db_path)
+    assert counts["older_scheme"] == 1
+    assert counts["stale_remote"] == 0
+    assert counts["hydrated"] == 0
+    assert variant["patched_yaml"] is None
+    assert "Superseded" not in variant["note"]
 
 
 def test_older_scheme_draft_for_changed_inputs_is_stamped(tmp_path, monkeypatch):

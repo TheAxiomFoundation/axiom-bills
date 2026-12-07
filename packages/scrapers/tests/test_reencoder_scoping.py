@@ -44,6 +44,17 @@ ATOMS = [
 ]
 
 
+def _baseline_with_proof_paths(rule_source, paths):
+    baseline = yaml.safe_load(BASELINE)
+    rule = baseline["rules"][0]
+    rule["source"] = rule_source
+    rule["metadata"] = {"proof": {"atoms": [
+        {"path": path, "source": {"corpus_citation_path": corpus_path}}
+        for path, corpus_path in paths.items()
+    ]}}
+    return yaml.safe_dump(baseline)
+
+
 def test_op_only_patches_rules_in_its_target_scope():
     """Striking $10,000 in 999(b) must not touch the 999(a) rule that
     happens to ground the same number."""
@@ -128,6 +139,85 @@ def test_scalar_substitution_reaches_nested_scope_in_same_note(op_target, rule_s
 
     assert result.tier == Tier.SUBSTITUTION
     assert result.patched_rules == ["cap_a"]
+
+
+@pytest.mark.parametrize(
+    ("rule_source", "proof_path", "indexed"),
+    [
+        ("Pub. L. 117-2 § 9621", "us/session-law/117-2/9621", True),
+        ("26 USC 999(a)", "us/statute/26/999/NOTE/a", True),
+        ("Public Law 117–2 § 9621", None, True),
+        ("P.L. No. 117-2 § 9621", None, True),
+        ("Pub. L. 117-2 § 9621", None, False),
+    ],
+    ids=["session-law-path", "note-path", "public-law", "pl-no", "yaml-source"],
+)
+def test_scalar_substitution_cannot_patch_rule_grounded_in_session_law(
+    rule_source, proof_path, indexed,
+):
+    atoms = [Atom(rule_name="cap_a", path="versions[0].formula", kind="amount",
+                  text="10000", rule_source=rule_source if indexed else "")]
+    baseline_yaml = _baseline_with_proof_paths(
+        rule_source, {"versions[0].formula": proof_path} if proof_path else {},
+    )
+
+    result = reencode_rule_file(
+        baseline_yaml,
+        [Op(kind="strike-insert", target="26 USC 999", needle="$10,000", payload="$12,000")],
+        atoms,
+        effective_from=date(2027, 1, 1),
+    )
+
+    assert result.tier == Tier.NO_OP
+    assert result.patched_rules == []
+    assert result.patched_yaml == baseline_yaml
+
+
+def test_scalar_substitution_rejects_note_source_with_conflicting_proof_path():
+    source = "26 USC 999 note(a)"
+    baseline_yaml = _baseline_with_proof_paths(
+        source, {"versions[0].formula": "us/statute/26/999/NOTE/b"},
+    )
+    atoms = [Atom(
+        rule_name="cap_a", path="versions[0].formula", kind="amount",
+        text="10000", rule_source=source,
+    )]
+
+    result = reencode_rule_file(
+        baseline_yaml,
+        [Op(kind="strike-insert", target=source, needle="$10,000", payload="$12,000")],
+        atoms,
+        effective_from=date(2027, 1, 1),
+    )
+
+    assert result.tier == Tier.NO_OP
+    assert result.patched_yaml == baseline_yaml
+
+
+def test_scalar_substitution_checks_the_matched_atom_scope_within_a_rule():
+    source = "26 USC 999 note"
+    baseline_yaml = _baseline_with_proof_paths(
+        source,
+        {
+            "versions[0].formula": "us/statute/26/999/note/b",
+            "description": "us/statute/26/999/note/a",
+        },
+    )
+    atoms = [Atom(
+        rule_name="cap_a", path="versions[0].formula", kind="amount",
+        text="10000", rule_source=source,
+    )]
+
+    result = reencode_rule_file(
+        baseline_yaml,
+        [Op(kind="strike-insert", target="26 USC 999 note(a)",
+            needle="$10,000", payload="$12,000")],
+        atoms,
+        effective_from=date(2027, 1, 1),
+    )
+
+    assert result.tier == Tier.NO_OP
+    assert result.patched_yaml == baseline_yaml
 
 
 def test_atoms_without_source_stay_permissive():

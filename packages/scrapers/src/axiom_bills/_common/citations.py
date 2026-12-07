@@ -20,6 +20,7 @@ NUMBERED_SECTION_PATTERN = r"\d+[a-zA-Z]{0,3}"
 USC_SECTION_PATTERN = (
     rf"{NUMBERED_SECTION_PATTERN}(?:[-\u2010-\u2015]{NUMBERED_SECTION_PATTERN})?"
 )
+SUBDIVISION_LABEL_PATTERN = r"[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*"
 
 
 Extractor = Callable[[str], list[tuple[str, str]]]

@@ -289,6 +289,13 @@ _USC_TARGET_RE = re.compile(
     r"(?:\s+et\s+seq\.?)?",
     re.IGNORECASE,
 )
+_COORDINATED_CITATION_RE = re.compile(
+    r"(?:(?:and/or|and|or|through|to|as\s+well\s+as)\s+(?:also\s+)?|&\s*)?"
+    rf"(?:[§(]|\d+\s*{USC_ABBREVIATION_PATTERN}|{USC_SECTION_PATTERN}(?=\s*(?:$|[,;.(]))"
+    r"|(?:sec(?:tions?)?\.?|subsections?|paragraphs?|subparagraphs?|"
+    r"clauses?|subclauses?)\s*[\d(])",
+    re.IGNORECASE,
+)
 
 # "Section X of title N, United States Code, is amended" — direct USC
 # reference without a parenthetical. Common when the bill amends a
@@ -399,7 +406,8 @@ _WHOLE_ACT_AMEND_RE = re.compile(
 
 def _resolve_target(header_text: str, section_with_subs: str,
                     context_title: str | None = None,
-                    chain_title: str | None = None) -> str | None:
+                    chain_title: str | None = None,
+                    *, leading_subdivisions: str = "") -> str | None:
     """Resolve a block header to a normalized USC citation.
 
     Priority order:
@@ -419,15 +427,35 @@ def _resolve_target(header_text: str, section_with_subs: str,
         if m := _USC_TARGET_RE.match(clause.replace("§", " ")):
             trailer = clause[m.end():].strip()
             # An unparsed subdivision could change the scope of the edit.
-            # A parenthetical directly after a separator could also be a
-            # second subdivision reference, as in `32(a), (b)`.
+            # A citation following a separator may coordinate multiple
+            # targets, as in `32(a), and (b)`.
             if trailer not in ("", ".") and (
                 not trailer.startswith((",", ";"))
-                or trailer[1:].lstrip().startswith("(")
+                or _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
             ):
                 return f"unresolved:{section_with_subs}"
             target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
-            return normalize_citation(target + m["note"]) if m["note"] else target
+            if not m["note"]:
+                return target
+            note_target = normalize_citation(target + m["note"])
+            if not leading_subdivisions:
+                return note_target
+
+            # In a prefixed header, the named subdivisions address the
+            # session law. The labels before `note` address its USC anchor.
+            # Require an explicit note path when the named section itself
+            # has labels, since those may identify the session-law note.
+            note_subdivisions = note_target.partition(" note")[2]
+            header_subdivisions = section_with_subs[section_with_subs.index("("):]
+            if note_subdivisions == header_subdivisions:
+                return note_target
+            if (
+                note_subdivisions
+                or header_subdivisions != leading_subdivisions
+                or not re.fullmatch(rf"(?:{_USC_SUBSCRIPT})+", leading_subdivisions)
+            ):
+                return f"unresolved:{section_with_subs}"
+            return note_target + leading_subdivisions
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:
@@ -1166,7 +1194,7 @@ def _find_block_end(text: str, start: int) -> int:
 
 
 def _gather_headers(bill_text: str, search_text: str):
-    """Yield (match, target_section_with_subs) for every block header in
+    """Yield (match, section_with_subs, leading_subdivisions) for every header in
     bill_text, from both bare ("Section X is amended") and prefixed
     ("Subsection (Y) of section X is amended") patterns.
 
@@ -1178,14 +1206,14 @@ def _gather_headers(bill_text: str, search_text: str):
     """
     seen_starts: set[int] = set()
 
-    for m in _WHOLE_ACT_AMEND_RE.finditer(bill_text):
+    for m in _WHOLE_ACT_AMEND_RE.finditer(search_text):
         # Synthesize a section identifier from the act and (optional) title.
         title = m.group("title")
         if title:
             sect = f"wholeact-title{title}"
         else:
             sect = "wholeact"
-        yield m, sect
+        yield m, sect, ""
         seen_starts.add(m.start())
 
     # Prefixed first — its match starts BEFORE the bare "Section" keyword,
@@ -1195,11 +1223,12 @@ def _gather_headers(bill_text: str, search_text: str):
         # Append subscripts in the order: section + l3 + l2 + l1.
         # English nesting reads deepest-first; in the citation, the
         # deepest level lands LAST.
+        leading_subdivisions = ""
         for level in ("l3", "l2", "l1"):
             start, end = m.span(level)
             if start >= 0:
-                sect += f"({bill_text[start:end]})"
-        yield m, sect
+                leading_subdivisions += f"({bill_text[start:end].strip()})"
+        yield m, sect + leading_subdivisions, leading_subdivisions
         seen_starts.add(m.start())
         # Also record the inner "Section X" position so the bare regex
         # doesn't double-emit. Find the actual "section" keyword inside.
@@ -1218,7 +1247,7 @@ def _gather_headers(bill_text: str, search_text: str):
         # Skip if inside a whole-act amendment region.
         if any(0 < (m.start() - s) < 300 for s in seen_starts):
             continue
-        yield m, _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")])
+        yield m, _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")]), ""
 
 
 def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
@@ -1228,7 +1257,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
     search_text = _header_search_text(bill_text)
-    for m, sect in _gather_headers(bill_text, search_text):
+    for m, sect, leading_subdivisions in _gather_headers(bill_text, search_text):
         header = bill_text[m.start("header"):m.end("header")]
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
@@ -1242,7 +1271,8 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         context_title = _scan_context_title(bill_text[:m.start()], bill_text)
         target = _resolve_target(header, sect,
                                  context_title=context_title,
-                                 chain_title=chain_title)
+                                 chain_title=chain_title,
+                                 leading_subdivisions=leading_subdivisions)
         if target is None:
             target = _classify_non_usc(header, sect)
         if target is None or target.startswith("unresolved:"):
@@ -1424,15 +1454,12 @@ def apply_op(op: Op, body: str, block_target: str, *,
             if sliced is not None:
                 op.scope_source = "sliced"
                 work_text, sub_offsets = sliced
-            elif op.kind not in ("strike-insert", "strike"):
+            elif is_session_law_note(op.target) or op.kind not in ("strike-insert", "strike"):
                 return body, False, (
                     f"couldn't locate {op.target} within {block_target}"
                 )
             else:
-                # Neither corpus nor the slicer could delimit the scope.
-                # Fall back to the whole block, but demand a UNIQUE
-                # boundary-safe match: a needle occurring exactly once is
-                # in the named scope whether or not we could bound it.
+                # Retain the unique-needle fallback for codified strikes.
                 op.scope_source = "unscoped"
                 scope_unresolved = True
     else:
@@ -1549,9 +1576,8 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
                     f"not a corpus row"
                 )
             else:
-                # No corpus row and no locatable slice: `corpus_body` is
-                # a wider section than the bill targets. Ops run against
-                # it only under the unique-match rule in apply_op.
+                # Show the enclosing text and let apply_op establish
+                # whether it can locate the target scope.
                 block_slice = corpus_body
                 out.notes.append(
                     f"corpus has no row for {block.target}; showing the "

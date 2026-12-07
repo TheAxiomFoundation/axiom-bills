@@ -3,6 +3,8 @@ synthetic corpus body. Real-bill end-to-end tests live in the API.
 """
 from __future__ import annotations
 
+import pytest
+
 from axiom_bills._common.amendment_blocks import (
     apply_block,
     parse_bill_amendments,
@@ -62,6 +64,41 @@ def test_apply_strike_insert_to_paragraph_inside_a_note():
 
     assert len(result.applied) == 1
     assert result.after_text == body.replace("Qualifying amount is $600", "Qualifying amount is $750")
+
+
+def test_note_paragraph_amend_to_read_preserves_the_next_paragraph():
+    bill = (
+        "Paragraph (1) of section 101 of the Example Act (26 U.S.C. 32 note) "
+        "is amended to read as follows: ``(1) Revised amount.''."
+    )
+    body = "(1) Original amount.\n\n(2) Other amount."
+    (block,) = parse_bill_amendments(bill)
+
+    result = apply_block(block, body, _slice, body_is_exact=False)
+
+    assert block.target == "26 USC 32 note(1)"
+    assert [op.kind for op in result.applied] == ["amend-to-read"]
+    assert result.before_text.rstrip() == "(1) Original amount."
+    assert result.after_text == "(1) Revised amount."
+
+
+@pytest.mark.parametrize("verb", ["", " and inserting ``$750''"])
+def test_child_note_strike_without_located_scope_leaves_sibling_intact(verb):
+    bill = (
+        "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
+        "    (1) in subsection (a)--\n"
+        f"        (A) in paragraph (1), by striking ``$600''{verb}."
+    )
+    body = "(a) This is the first subsection.\n\n(b) Existing amount is $600."
+    (block,) = parse_bill_amendments(bill)
+    assert [op.target for op in block.operations] == ["26 USC 32 note(a)(1)"]
+
+    result = apply_block(block, body, _slice)
+
+    assert result.applied == []
+    assert len(result.unapplied) == 1
+    assert "couldn't locate" in result.unapplied[0][1]
+    assert result.after_text == body
 
 
 def test_apply_lizard_pattern_scope_narrowed():

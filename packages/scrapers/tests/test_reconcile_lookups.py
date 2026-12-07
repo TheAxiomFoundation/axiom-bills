@@ -138,6 +138,86 @@ def test_resolve_rules_filters_mixed_sources_within_an_encoding(conn):
     assert [rule["name"] for rule in encoding["rules"]] == ["note_rule"]
 
 
+@pytest.mark.parametrize("provenance", ["atom", "module"])
+def test_resolve_rules_filters_session_law_provenance_for_codified_lookup(conn, provenance):
+    _index_encoding(conn, "statutes/26/32.yaml")
+    conn.executemany(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES (?, 'e1', ?, ?)",
+        [
+            ("r1", "codified_rule", "26 USC 32(a)"),
+            ("r2", "session_law_rule", "Pub. L. 117-2 § 9621"),
+            ("r3", "note_rule", "26 USC 32(b)"),
+        ],
+    )
+    paths = [("r2", "us/session-law/117-2/9621"), ("r3", "us/statute/26/32/NOTE/b")]
+    if provenance == "atom":
+        conn.executemany(
+            "INSERT INTO encoded_rule_atoms (id, rule_id, corpus_citation_path, text) "
+            "VALUES ('atom-' || ?, ?, ?, '600')",
+            [(rule, rule, path) for rule, path in paths],
+        )
+    else:
+        conn.executemany(
+            "UPDATE encoded_rules SET module_corpus_citation_path = ? WHERE id = ?",
+            [(path, rule) for rule, path in paths],
+        )
+
+    (encoding,) = json.loads(_resolve_rules(conn, None, "26 USC 32"))
+    assert [rule["name"] for rule in encoding["rules"]] == ["codified_rule"]
+
+    (encoding,) = json.loads(_resolve_rules(conn, None, "statutes/26/32.yaml"))
+    assert {rule["name"] for rule in encoding["rules"]} == {
+        "codified_rule", "session_law_rule", "note_rule",
+    }
+
+
+@pytest.mark.parametrize("note", ["", " note"])
+def test_resolve_rules_filters_sibling_rule_scopes_within_an_encoding(conn, note):
+    _index_encoding(conn, "statutes/26/32.yaml", citation=f"26 USC 32{note}")
+    conn.executemany(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES (?, 'e1', ?, ?)",
+        [
+            ("r1", "parent_rule", f"26 USC 32{note}"),
+            ("r2", "descendant_rule", f"26 USC 32{note}(a)(1)"),
+            ("r3", "sibling_rule", f"26 USC 32{note}(b)"),
+        ],
+    )
+
+    (encoding,) = json.loads(_resolve_rules(conn, None, f"26 USC 32{note}(a)"))
+    assert {rule["name"] for rule in encoding["rules"]} == {"parent_rule", "descendant_rule"}
+
+
+def test_scoped_rule_lookup_omits_full_file_variant_for_mixed_scopes(conn):
+    for migration in ("007_rule_variants.sql", "008_rule_variant_provenance.sql"):
+        conn.executescript((MIGRATIONS / migration).read_text())
+    file_path = "statutes/26/32.yaml"
+    _index_encoding(conn, file_path)
+    conn.executemany(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES (?, 'e1', ?, ?)",
+        [("r1", "requested_rule", "26 USC 32(a)"), ("r2", "sibling_rule", "26 USC 32(b)")],
+    )
+    patched_yaml = "rules: [{name: requested_rule}, {name: sibling_rule}]"
+    conn.execute(
+        """
+        INSERT INTO rule_variants
+          (id, bill_id, encoding_id, file_path, tier, patched_rule_names, patched_yaml)
+        VALUES ('v1', 'b1', 'e1', ?, 'substitution', '["requested_rule"]', ?)
+        """,
+        (file_path, patched_yaml),
+    )
+
+    (scoped,) = json.loads(_resolve_rules(conn, "b1", "26 USC 32(a)"))
+    assert [rule["name"] for rule in scoped["rules"]] == ["requested_rule"]
+    assert "bill_variant" not in scoped
+
+    for full_query in (file_path, "26 USC 32"):
+        (full,) = json.loads(_resolve_rules(conn, "b1", full_query))
+        assert full["bill_variant"]["patched_yaml"] == patched_yaml
+
+
 @pytest.mark.parametrize(
     "cached_citation",
     ["26 USC 32", "26 USC 32 note"],
@@ -191,6 +271,14 @@ def test_resolve_provision_finds_uppercase_legacy_note_alias(conn):
 
     assert "Session law body" in _resolve_provision(conn, "26 USC 32 note(b)")
     assert _resolve_provision(conn, "26 USC 32 note(B)").startswith("No provision matching")
+
+
+def test_resolve_provision_finds_uppercase_note_path_and_preserves_subdivision_case(conn):
+    _cache_provision(conn, "us/statute/26/33/NOTE", "Session law", "Note root body")
+    _cache_provision(conn, "us/statute/26/33/NOTE/b", "Paragraph b", "Note paragraph body")
+
+    assert "Note root body" in _resolve_provision(conn, "26 USC 33 note(B)(1)")
+    assert "Note paragraph body" in _resolve_provision(conn, "26 USC 33 note(b)(1)")
 
 
 def test_lookup_rules_accepts_hyphenated_section_citation(conn):

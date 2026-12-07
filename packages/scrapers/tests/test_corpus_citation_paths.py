@@ -28,6 +28,23 @@ def test_cfr_path_has_no_dotted_segment():
     assert all("." not in segment for segment in path.split("/"))
 
 
+@pytest.mark.parametrize("citation", [
+    "26 USC 33 note(b/1)",
+    "26 USC 33(b/1) note",
+    "26 USC 33(b/1)",
+    "7 CFR 273.3(b/1)",
+    "26 USC 33 note(b§)",
+])
+def test_corpus_path_rejects_invalid_subdivision(citation):
+    assert citation_to_path(citation) is None
+
+
+def test_corpus_path_preserves_valid_subdivision_labels():
+    assert citation_to_path("26 USC 33 note ( A-1 ) ( ii )") == (
+        "us/statute/26/33/note/A-1/ii"
+    )
+
+
 def test_statute_fallback_stops_at_the_section():
     assert _parent_paths("us/statute/26/3121/a/1") == [
         "us/statute/26/3121/a", "us/statute/26/3121",

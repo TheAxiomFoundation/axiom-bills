@@ -127,6 +127,36 @@ def test_fetch_falls_back_only_within_the_note(tmp_path, monkeypatch):
     assert asked == ["us/statute/26/32/note/b", "us/statute/26/32/a/note"]
 
 
+@pytest.mark.parametrize("marker", ["NOTE", "NoTe"])
+def test_fetch_matches_note_marker_case_only(tmp_path, monkeypatch, marker):
+    db_path = _db(tmp_path)
+    root = f"us/statute/26/33/{marker}"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executemany(
+            "INSERT INTO corpus_provisions (citation_path, citation, jurisdiction, doc_type) "
+            "VALUES (?, ?, 'us', 'statute')",
+            [(root, "26 USC 33 note"), (f"{root}/A", "26 USC 33 note(A)")],
+        )
+        conn.commit()
+    asked = []
+
+    def miss(path):
+        asked.append(path)
+        return None
+
+    monkeypatch.setattr(corpus_client, "_fetch_supabase", miss)
+    monkeypatch.setattr(corpus_client, "_MISS_CACHE", set())
+
+    exact = fetch("26 USC 33 note", db_path=db_path)
+    upper = fetch("26 USC 33 note(A)", db_path=db_path)
+    lower = fetch("26 USC 33 note(a)", db_path=db_path)
+
+    assert exact.citation_path == root and exact.is_exact_match
+    assert upper.citation_path == f"{root}/A" and upper.is_exact_match
+    assert lower.citation_path == root and not lower.is_exact_match
+    assert asked == ["us/statute/26/33/note/a"]
+
+
 def test_returned_and_cached_fetch_times_are_the_same(tmp_path, monkeypatch):
     """One clock: the object handed back and the cache row agree, so the
     same text never gets two dates."""

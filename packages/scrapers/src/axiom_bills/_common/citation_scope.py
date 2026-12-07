@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 
-from .citations import NUMBERED_SECTION_PATTERN, USC_SECTION_PATTERN
+from .citations import NUMBERED_SECTION_PATTERN, SUBDIVISION_LABEL_PATTERN, USC_SECTION_PATTERN
 
 
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
@@ -36,7 +36,7 @@ _CODE_PREFIX = re.compile(
     rf"(?=$|[ .,;:]|{USC_SECTION_PREFIX_PATTERN}\d)",
     re.IGNORECASE,
 )
-_SUBDIVISIONS = r"(?: *\( *[0-9A-Za-z]+(?:-[0-9A-Za-z]+)* *\))*"
+_SUBDIVISIONS = rf"(?: *\( *{SUBDIVISION_LABEL_PATTERN} *\))*"
 _NUMBERED_SECTION = {
     "USC": re.compile(
         rf"{USC_SECTION_PREFIX_PATTERN}({USC_SECTION_PATTERN})({_SUBDIVISIONS})",

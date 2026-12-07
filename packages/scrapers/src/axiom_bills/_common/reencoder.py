@@ -37,7 +37,7 @@ from typing import Iterable
 
 import yaml
 
-from .citation_scope import is_session_law_note, normalize_citation, related_citations
+from .encodings import is_session_law_rule_source, rule_scope_matches
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -65,12 +65,15 @@ class Atom:
     level, e.g. '26 USC 32(b)(2)'). When present, it scopes matching:
     an op striking "$10,000" in 32(b) must not patch a rule grounded in
     32(a) that happens to use the same number.
+
+    `corpus_citation_path` records the indexed source document for this atom.
     """
     rule_name: str
     path: str
     kind: str
     text: str
     rule_source: str = ""
+    corpus_citation_path: str | None = None
 
 
 @dataclass
@@ -112,31 +115,15 @@ def _classify_op(op: Op) -> Tier:
     return _TIER_BY_OP_KIND.get(op.kind, Tier.STRUCTURAL)
 
 
-def _section_root(citation: str) -> str:
-    """'26 USC 32(b)(2)' → '26 USC 32'."""
-    i = citation.find("(")
-    return (citation[:i] if i != -1 else citation).strip()
-
-
-def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
-    """Scope check: can an op targeting `op_target` change a rule
-    grounded in `rule_source`?
-
-    Notes require matching or nested scopes within the same note. For
-    codified text, scope is only enforced when both citations are comparable
-    and name the same section. An op striking text in 32(b) cannot reach a
-    rule sourced at 32(a).
-    """
-    # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
-    # normalize both sides or the scope check silently degrades to
-    # permissive for every dotted-format file.
-    op_target = normalize_citation(op_target)
-    rule_source = normalize_citation(rule_source)
-    if is_session_law_note(op_target) or is_session_law_note(rule_source):
-        return related_citations(op_target, rule_source)
-    if not op_target or not rule_source or _section_root(op_target) != _section_root(rule_source):
-        return True
-    return related_citations(op_target, rule_source)
+def _proof_corpus_paths(rule: dict) -> dict[str, set[str]]:
+    proof = (rule.get("metadata") or {}).get("proof") or {}
+    paths: dict[str, set[str]] = {}
+    for atom in proof.get("atoms") or []:
+        source = atom.get("source") if isinstance(atom, dict) else None
+        path = source.get("corpus_citation_path") if isinstance(source, dict) else None
+        if isinstance(path, str) and path:
+            paths.setdefault(atom.get("path") or "", set()).add(path)
+    return paths
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -237,9 +224,16 @@ def reencode_rule_file(
     rules = data.get("rules", [])
     rules_by_name = {r["name"]: r for r in rules}
 
-    atoms_by_rule: dict[str, list[Atom]] = {}
-    for a in atoms:
-        atoms_by_rule.setdefault(a.rule_name, []).append(a)
+    module = data.get("module") or {}
+    module_path = (module.get("source_verification") or {}).get("corpus_citation_path")
+    proof_by_rule = {name: _proof_corpus_paths(rule) for name, rule in rules_by_name.items()}
+    paths_by_rule = {
+        name: {path for paths in proof.values() for path in paths}
+        for name, proof in proof_by_rule.items()
+    }
+    for atom in atoms:
+        if atom.rule_name in paths_by_rule and atom.corpus_citation_path:
+            paths_by_rule[atom.rule_name].add(atom.corpus_citation_path)
 
     rules_were_patched: set[str] = set()
 
@@ -275,10 +269,21 @@ def reencode_rule_file(
         for atom in atoms:
             if atom.text.strip() != n_norm:
                 continue
-            if not _op_reaches_rule(op.target, atom.rule_source):
-                continue
             rule = rules_by_name.get(atom.rule_name)
             if rule is None:
+                continue
+            source = atom.rule_source
+            yaml_source = rule.get("source") or ""
+            if not source and is_session_law_rule_source(yaml_source):
+                source = yaml_source
+            rule_paths = paths_by_rule[atom.rule_name] or [module_path]
+            if not rule_scope_matches(op.target, source, rule_paths):
+                continue
+            atom_paths = (
+                [atom.corpus_citation_path] if atom.corpus_citation_path
+                else proof_by_rule[atom.rule_name].get(atom.path)
+            )
+            if atom_paths and not rule_scope_matches(op.target, source, atom_paths):
                 continue
             _append_patched_version(rule, atom.path, p_norm,
                                     effective_from=effective_from)

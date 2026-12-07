@@ -41,11 +41,12 @@ from .citation_scope import is_session_law_note, normalize_citation
 from .corpus_client import (
     _parent_paths,
     citation_to_path,
+    corpus_path_aliases,
     corpus_path_matches_note,
     is_corpus_note_path,
 )
 from .db import DEFAULT_DB
-from .encodings import find_related_encodings
+from .encodings import find_related_encodings, rule_scope_matches
 from .reencoder_llm import DEFAULT_MODEL
 
 
@@ -192,8 +193,8 @@ LOOKUP_RULES_TOOL = {
     "description": "Look up encoded RuleSpec rules by legal citation "
                    "(e.g. '26 USC 32(a)') or rule file path (e.g. "
                    "'statutes/26/32.yaml'). Returns rule names, kinds, "
-                   "sources, proof atoms, and any pending 'if enacted' "
-                   "variant drafted for this bill.",
+                   "sources, and proof atoms. Includes the bill's pending "
+                   "'if enacted' variant for a lookup covering the whole file.",
     "input_schema": {
         "type": "object",
         "required": ["citation"],
@@ -285,7 +286,11 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     note_query = is_session_law_note(c)
     note_base, _, note_tail = c.partition(" note")
     path = citation_to_path(c)
-    paths = [path, *_parent_paths(path)] if path else [c]
+    paths = [
+        alias
+        for scope in (path, *_parent_paths(path))
+        for alias in corpus_path_aliases(scope)
+    ] if path else [c]
     path_params = {f"path_{rank}": value for rank, value in enumerate(paths)}
     path_list = ", ".join(f":{key}" for key in path_params)
     path_ranks = " ".join(
@@ -337,17 +342,16 @@ def _encoding_payload(
     enc: sqlite3.Row,
     bill_id: str | None,
     *,
-    note_query: bool | None,
+    citation: str | None,
 ) -> dict:
     rules = []
+    excluded_rules = False
     for r in conn.execute(
         """
-        SELECT id, rule_name, rule_kind, rule_source, rule_dtype
+        SELECT id, rule_name, rule_kind, rule_source, rule_dtype, module_corpus_citation_path
           FROM encoded_rules WHERE encoding_id = ?
         """, (enc["id"],),
     ):
-        if note_query is not None and is_session_law_note(r["rule_source"]) != note_query:
-            continue
         atoms = [
             {"path": a["atom_path"], "kind": a["atom_kind"],
              "corpus_citation_path": a["corpus_citation_path"],
@@ -359,6 +363,12 @@ def _encoding_payload(
                 """, (r["id"],),
             )
         ]
+        proof_paths = [a["corpus_citation_path"] for a in atoms if a["corpus_citation_path"]]
+        if citation is not None and not rule_scope_matches(
+            citation, r["rule_source"], proof_paths or [r["module_corpus_citation_path"]],
+        ):
+            excluded_rules = True
+            continue
         rules.append({
             "name": r["rule_name"], "kind": r["rule_kind"],
             "source": r["rule_source"], "dtype": r["rule_dtype"],
@@ -368,7 +378,9 @@ def _encoding_payload(
         "repo": enc["repo"], "citation": enc["citation"],
         "file_path": enc["file_path"], "rules": rules,
     }
-    if bill_id:
+    # The variant stores whole-file YAML. Return it only when the rule query
+    # covers the file, or when the caller explicitly requests that file.
+    if bill_id and (citation is None or (rules and not excluded_rules)):
         try:
             v = conn.execute(
                 """
@@ -400,7 +412,6 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     c = normalize_citation((citation or "").strip())
     if not c:
         return "No citation given."
-    note_query = is_session_law_note(c)
     enc_rows = find_related_encodings(conn, c, match_file_path=True)
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '
@@ -410,7 +421,7 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
             conn,
             enc,
             bill_id,
-            note_query=None if enc["file_path"] == c else note_query,
+            citation=None if enc["file_path"] == c else c,
         )
         for enc in enc_rows[:3]
     ]
@@ -849,7 +860,7 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             encoded_model_json = (
                 _truncate(json.dumps(
                     _encoding_payload(
-                        conn, enc, bill_id, note_query=is_session_law_note(citation),
+                        conn, enc, bill_id, citation=citation,
                     ), indent=2), 8000)
                 if enc is not None else
                 f"(rules for {file_path} are not indexed locally — use "

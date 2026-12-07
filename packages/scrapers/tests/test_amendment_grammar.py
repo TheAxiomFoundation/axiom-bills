@@ -6,6 +6,7 @@ paragraph (N)" as a structural strike. These tests pin both.
 """
 from __future__ import annotations
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -229,6 +230,42 @@ def test_explicit_usc_note_uses_dedicated_corpus_path():
     assert citation_to_path(block.target) == "us/statute/26/32/a/note"
 
 
+@pytest.mark.parametrize(("section", "note"), [("101", "note(2)"), ("101(a)", "note")])
+def test_prefixed_note_header_with_ambiguous_subdivisions_is_unresolved(section, note):
+    text = (
+        f"Paragraph (1) of section {section} of the Example Act (26 U.S.C. 32 {note}) "
+        "is amended to read as follows: ``(1) Revised amount.''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target.startswith("unresolved:")
+    assert block.operations == []
+    assert block.parse_warnings
+
+
+def test_prefixed_note_header_matches_subdivisions_already_in_citation():
+    text = (
+        "Paragraph (1) of subsection (a) of section 101 of the Example Act "
+        "(26 U.S.C. 32 note(a)(1)) "
+        "is amended to read as follows: ``(1) Revised amount.''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target == "26 USC 32 note(a)(1)"
+    assert [op.target for op in block.operations] == [block.target]
+
+
+def test_prefixed_note_header_adds_nested_subdivisions_after_note_marker():
+    text = (
+        "Paragraph (1) of subsection (b) of section 101 of the Example Act "
+        "(26 U.S.C. 32(a) note) is amended by striking ``X'' and inserting ``Y''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target == "26 USC 32(a) note(b)(1)"
+    assert [op.target for op in block.operations] == [block.target]
+
+
 @settings(deadline=None)
 @given(section=st.integers(100, 999), depth=st.integers(1, 3))
 @example(section=321, depth=1)
@@ -274,6 +311,44 @@ def test_editorial_punctuation_preserves_leading_citation(separator, section):
     target = f"33 USC {section}"
     assert block.target == target
     assert block.operations[0].target == target
+
+
+@pytest.mark.parametrize("trailer", [
+    ", and (b)", "; or (b)", ", and 26 U.S.C. 33", "; and also (b)",
+])
+def test_coordinated_usc_citation_is_unresolved(trailer):
+    text = (
+        f"Section 101 of the Example Act (26 U.S.C. 32(a){trailer}) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target.startswith("unresolved:")
+    assert block.operations == []
+    assert block.parse_warnings
+
+
+def test_statutes_at_large_reference_remains_editorial():
+    text = (
+        "Section 101 of the Example Act (26 U.S.C. 32 note; 123 Stat. 456) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target == "26 USC 32 note"
+    assert [op.kind for op in block.operations] == ["strike-insert"]
+
+
+def test_nested_editorial_text_does_not_create_whole_act_amendment():
+    text = (
+        "Section 101 of the Example Act (26 U.S.C. 32; editorial text: "
+        "The Example Act is amended by adding at the end the following new section:) "
+        "is amended by striking ``X'' and inserting ``Y''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target == "26 USC 32"
+    assert [op.kind for op in block.operations] == ["strike-insert"]
 
 
 @settings(deadline=None)
