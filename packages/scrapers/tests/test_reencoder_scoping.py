@@ -220,6 +220,28 @@ def test_scalar_substitution_checks_the_matched_atom_scope_within_a_rule():
     assert result.patched_yaml == baseline_yaml
 
 
+@pytest.mark.parametrize("provenance", ["index", "yaml"])
+def test_scalar_substitution_rejects_an_atom_from_a_codified_sibling(provenance):
+    source = "26 USC 999"
+    formula_path = "versions[0].formula"
+    sibling_path = "us/statute/26/999/b"
+    proof_paths = {"description": "us/statute/26/999/a"}
+    if provenance == "yaml":
+        proof_paths[formula_path] = sibling_path
+    baseline_yaml = _baseline_with_proof_paths(source, proof_paths)
+    atom = Atom(
+        rule_name="cap_a", path=formula_path, kind="amount", text="10000", rule_source=source,
+        corpus_citation_path=sibling_path if provenance == "index" else None,
+    )
+    op = Op(kind="strike-insert", target="26 USC 999(a)", needle="$10,000", payload="$12,000")
+
+    result = reencode_rule_file(baseline_yaml, [op], [atom], effective_from=date(2027, 1, 1))
+
+    assert result.tier == Tier.NO_OP
+    assert result.patched_rules == []
+    assert result.patched_yaml == baseline_yaml
+
+
 def test_atoms_without_source_stay_permissive():
     atoms = [Atom(rule_name="cap_a", path="versions[0].formula",
                   kind="amount", text="10000")]

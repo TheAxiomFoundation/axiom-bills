@@ -47,12 +47,12 @@ def test_apply_strike_insert_to_subsection():
 
 def test_apply_strike_insert_to_paragraph_inside_a_note():
     bill = (
-        "Section 32(a) of the Internal Revenue Code (26 U.S.C. 32(a)(note)) "
+        "Section 32 of the Internal Revenue Code (26 U.S.C. 32(a)(note)) "
         "is amended--\n"
         "    (1) in paragraph (1), by striking ``$600'' and inserting ``$750''."
     )
     body = (
-        "(a) Existing amount is $600.\n\n"
+        "The introductory amount is $600.\n\n"
         "(1) Qualifying amount is $600.\n\n"
         "(2) Other amount is $600."
     )
@@ -80,6 +80,52 @@ def test_note_paragraph_amend_to_read_preserves_the_next_paragraph():
     assert [op.kind for op in result.applied] == ["amend-to-read"]
     assert result.before_text.rstrip() == "(1) Original amount."
     assert result.after_text == "(1) Revised amount."
+
+
+@pytest.mark.parametrize(
+    "bill, body_is_exact",
+    [
+        (
+            "Paragraph (1) of section 101 of the Example Act (26 U.S.C. 32 note) "
+            "is amended by striking ``old rate''.",
+            False,
+        ),
+        (
+            "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
+            "    (1) in paragraph (1), by striking ``old rate''.",
+            True,
+        ),
+    ],
+    ids=("ancestor-block", "nested-operation"),
+)
+def test_note_level_strike_does_not_apply_to_paragraphs_under_subsections(bill, body_is_exact):
+    body = (
+        "(a) First subsection.—(1) The old rate applies.\n\n"
+        "(b) Second subsection.—(1) The old rate applies."
+    )
+    (block,) = parse_bill_amendments(bill)
+    assert [op.target for op in block.operations] == ["26 USC 32 note(1)"]
+
+    result = apply_block(block, body, _slice, body_is_exact=body_is_exact)
+
+    assert result.applied == []
+    assert len(result.unapplied) == 1
+    assert result.before_text == result.after_text == body
+
+
+@pytest.mark.parametrize("provenance", ["sliced", "corpus"])
+def test_note_strike_records_the_scope_of_a_located_block(provenance):
+    body = "(1) The old rate applies.\n\n(2) The old rate applies."
+    (block,) = parse_bill_amendments(
+        "Paragraph (1) of section 101 of the Example Act (26 U.S.C. 32 note) "
+        "is amended by striking ``old rate'' and inserting ``new rate''."
+    )
+    rows = {block.target: "(1) The old rate applies."} if provenance == "corpus" else {}
+
+    result = apply_block(block, body, _slice, resolve_scope=_corpus(rows), body_is_exact=False)
+
+    assert [op.scope_source for op in result.applied] == [provenance]
+    assert result.after_text.strip() == "(1) The new rate applies."
 
 
 @pytest.mark.parametrize("verb", ["", " and inserting ``$750''"])

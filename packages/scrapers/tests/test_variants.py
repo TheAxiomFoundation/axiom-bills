@@ -80,6 +80,13 @@ V2_MULTIPLE_NOTE_CASES_FINGERPRINT = (
 V2_SPACED_NOTE_FINGERPRINT = (
     "v2:561392989d27a73bd9c1dcf16e20788c8a3de4a492169b8d263d4834d3bfaa2f"
 )
+# The old writer retained spacing in and between nested note labels.
+V2_NESTED_NOTE_FINGERPRINT = (
+    "v2:7b0638a7426fe8bd5c07cfbadbca398099df72cf4adf337ae520e4aa6e3a60b5"
+)
+V2_PADDED_NOTE_LABEL_FINGERPRINT = (
+    "v2:ea67aa287414011e733ef62a0c88af833f46e5d988fc8980541f9846ff3f7648"
+)
 LEGACY_SPACED_NOTE_FINGERPRINT = (
     "abc3c0ad6a765166997750ab44cb2c3aadf1a762ef90f5b89ca3d471e3169fb1"
 )
@@ -194,7 +201,7 @@ def test_diff_finds_exact_note_using_path_derived_index_citation(conn, monkeypat
             id, bill_id, version_label, source_url, format, text, text_sha256
         ) VALUES ('t1', 'b1', 'introduced-txt', 'u', 'txt', ?, 'sha')""",
         (
-            "Section 32(a) of the Internal Revenue Code of 1986 (26 U.S.C. 32(a)(note)) "
+            "Section 32 of the Internal Revenue Code of 1986 (26 U.S.C. 32(a)(note)) "
             "is amended by striking ``$600'' and inserting ``$750''.",
         ),
     )
@@ -314,6 +321,46 @@ def test_recompute_preserves_variant_for_exact_note(conn, monkeypatch, tmp_path,
     assert "Superseded" not in (v["note"] or "")
 
 
+@pytest.mark.parametrize(
+    ("legacy_citation", "fingerprint", "preserves_draft"),
+    [
+        ("26 USC 32 note (1) (A)", V2_NESTED_NOTE_FINGERPRINT, True),
+        ("26 USC 32 note (1) ( A )", V2_PADDED_NOTE_LABEL_FINGERPRINT, False),
+    ],
+    ids=["spaced-labels", "padded-label"],
+)
+def test_v2_nested_note_spacing_does_not_supersede_draft(
+    conn, tmp_path, legacy_citation, fingerprint, preserves_draft,
+):
+    file_path, canonical_citation = _index_note(conn, "statutes/26/32/note/1/A.yaml")
+    baseline_path = tmp_path / "rulespec-us" / file_path
+    baseline_path.parent.mkdir(parents=True)
+    baseline_path.write_text(BASELINE_YAML)
+    conn.execute("UPDATE axiom_encodings SET citation=? WHERE id='note'", (legacy_citation,))
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                 (_note_diffs_payload(legacy_citation),))
+    assert compute_for_bill(conn, "b1")["structural"] == 1
+    _store_llm_draft(conn, fingerprint)
+    before = _variant(conn)
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'",
+                 (_note_diffs_payload(canonical_citation),))
+
+    counts = compute_for_bill(conn, "b1")
+
+    variant = _variant(conn)
+    assert variant["id"] == before["id"]
+    assert variant["source_ops_fingerprint"].startswith(f"{FINGERPRINT_SCHEME}:")
+    assert "Superseded" not in (variant["note"] or "")
+    if preserves_draft:
+        assert counts["unchanged"] == 1
+        assert variant["patched_yaml"] == before["patched_yaml"] == "x: 1"
+        assert variant["proposed_by"] == "llm"
+    else:
+        assert counts["structural"] == 1
+        assert variant["patched_yaml"] is None
+        assert variant["proposed_by"] is None
+
+
 def test_unverifiable_v2_note_draft_is_redrafted_without_false_supersede(conn, tmp_path):
     file_path, _ = _index_note(conn, "statutes/26/32/note.yaml")
     baseline_path = tmp_path / "rulespec-us" / file_path
@@ -394,6 +441,50 @@ def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
     assert variant["source_ops_fingerprint"] == before["source_ops_fingerprint"]
     assert variant["patched_yaml"] is None
     assert variant["proposed_by"] is None
+
+
+def test_auto_patch_refreshes_when_one_of_two_substitutions_leaves_scope(conn, tmp_path):
+    note_path = "us/statute/26/32/note/a"
+    baseline_yaml = BASELINE_YAML.replace("us/statute/26/32", note_path).replace(
+        "26 USC 32(a)", "26 USC 32 note",
+    )
+    baseline_yaml += "      - effective_from: 2021-01-01\n        formula: 700\n"
+    (tmp_path / "rulespec-us/statutes/26/32.yaml").write_text(baseline_yaml)
+    conn.execute("UPDATE axiom_encodings SET citation='26 USC 32 note' WHERE id='e1'")
+    conn.execute("UPDATE encoded_rules SET rule_source='26 USC 32 note' WHERE id='r1'")
+    conn.execute("UPDATE encoded_rule_atoms SET corpus_citation_path=? WHERE id='a1'", (note_path,))
+    conn.execute(
+        """INSERT INTO encoded_rule_atoms
+           (id, rule_id, atom_path, atom_kind, text, corpus_citation_path)
+           VALUES ('a2', 'r1', 'versions[1].formula', 'amount', '700', ?)""",
+        (note_path,),
+    )
+    diffs = json.loads(_diffs_payload(citation="26 USC 32 note(a)"))
+    ops = diffs["sections"][0]["applied_ops"]
+    ops.append(dict(ops[0], needle="$700", payload="$850"))
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    before = _variant(conn)
+    assert before["diff_summary"] == "$600 → $750; $700 → $850"
+    assert "850" in before["patched_yaml"]
+
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/note/b' WHERE id='a2'"
+    )
+    counts = compute_for_bill(conn, "b1")
+
+    updated = _variant(conn)
+    assert counts["substitution"] == 1
+    assert updated["id"] == before["id"]
+    assert updated["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert updated["patched_rule_names"] == before["patched_rule_names"]
+    assert updated["diff_summary"] == "$600 → $750"
+    assert "850" not in updated["patched_yaml"]
+    assert compute_for_bill(conn, "b1")["unchanged"] == 1
+
+    conn.execute("DELETE FROM rule_variants")
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    assert updated["patched_yaml"] == _variant(conn)["patched_yaml"]
 
 
 def test_recompute_preserves_llm_proposal_when_inputs_unchanged(conn):

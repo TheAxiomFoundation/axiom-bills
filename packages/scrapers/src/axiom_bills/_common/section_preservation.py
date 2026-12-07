@@ -29,7 +29,7 @@ import copy
 from collections import Counter, defaultdict
 
 from .citation_scope import is_session_law_note, normalize_citation
-from .corpus_client import corpus_path_matches_note
+from .corpus_client import citation_to_path, corpus_path_aliases, corpus_path_matches_note
 
 # Derived from the rulespec index, not from corpus text, so the fresh
 # run's values are the current ones even when its corpus lookup missed.
@@ -162,7 +162,7 @@ def preserve_stored_sections(
     * a session-law note's stored corpus paths identify that note.
 
     When the parsed operations also match (see ``_same_instruction``)
-    and no applied note edit had an unresolved scope, the whole stored
+    and no applied note edit had an unverified scope, the whole stored
     section comes back. Otherwise only its corpus facts do, under the
     fresh operations, marked ``corpus_diff_dropped``.
 
@@ -211,17 +211,30 @@ def preserve_stored_sections(
             merged.append(section)
             continue
         source = candidates[position]
-        unscoped_note_edit = False
+        unverified_note_edit = False
         if is_session_law_note(citation):
             paths = {source.get("matched_corpus_path"), source.get("citation_path")} - {None, ""}
             if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
                 merged.append(section)
                 continue
-            unscoped_note_edit = any(
+            note_path = citation_to_path(citation)
+            exact_paths = corpus_path_aliases(note_path) if note_path else ()
+            has_ancestor_path = any(
+                path.startswith("us/statute/") and path not in exact_paths
+                for path in paths
+            )
+            # Older appliers used loose marker slices and labeled them
+            # as block scope when slicing to the block's own target.
+            unverified_note_edit = any(
                 op.get("scope_source") == "unscoped"
+                or (
+                    op.get("kind") in ("strike", "strike-insert")
+                    and (op.get("scope_source") == "sliced"
+                         or (has_ancestor_path and op.get("scope_source") == "block"))
+                )
                 for op in source.get("applied_ops") or ()
             )
-        if not unscoped_note_edit and _same_instruction(
+        if not unverified_note_edit and _same_instruction(
             section, source, same_bill_text=same_bill_text
         ):
             kept = copy.deepcopy(source)

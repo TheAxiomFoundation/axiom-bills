@@ -172,6 +172,36 @@ def test_resolve_rules_filters_session_law_provenance_for_codified_lookup(conn, 
     }
 
 
+@pytest.mark.parametrize("provenance", ["atom", "module"])
+def test_resolve_rules_filters_sibling_codified_proof_paths(conn, provenance):
+    _index_encoding(conn, "statutes/26/32.yaml")
+    paths = {
+        "section_rule": "us/statute/26/32",
+        "requested_rule": "us/statute/26/32/a/1",
+        "sibling_rule": "us/statute/26/32/b",
+    }
+    conn.executemany(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES (?, 'e1', ?, '26 USC 32')",
+        [(rule, rule) for rule in paths],
+    )
+    if provenance == "atom":
+        conn.executemany(
+            "INSERT INTO encoded_rule_atoms (id, rule_id, corpus_citation_path, text) "
+            "VALUES ('atom-' || ?, ?, ?, '600')",
+            [(rule, rule, path) for rule, path in paths.items()],
+        )
+    else:
+        conn.executemany(
+            "UPDATE encoded_rules SET module_corpus_citation_path = ? WHERE id = ?",
+            [(path, rule) for rule, path in paths.items()],
+        )
+
+    (encoding,) = json.loads(_resolve_rules(conn, None, "26 USC 32(a)"))
+
+    assert {rule["name"] for rule in encoding["rules"]} == {"section_rule", "requested_rule"}
+
+
 @pytest.mark.parametrize("note", ["", " note"])
 def test_resolve_rules_filters_sibling_rule_scopes_within_an_encoding(conn, note):
     _index_encoding(conn, "statutes/26/32.yaml", citation=f"26 USC 32{note}")

@@ -169,8 +169,8 @@ def _ops_fingerprint(ops: list[_FingerprintOp],
     so a re-ingest can move this fingerprint with the bill unchanged; the
     prompt did change, so the redraft is right.
 
-    Not hashed: `effective_from`. It falls back to the bill's status
-    date (see `_upsert_variant`), which moves with every action.
+    A status date change does not invalidate a matching LLM draft.
+    Automatic patches include the effective date in their generated YAML.
     """
     return _hash_ops(ops, baseline_yaml, block_raws, FINGERPRINT_SCHEME, normalize_citation)
 
@@ -202,10 +202,12 @@ def _hash_ops(ops: list[_FingerprintOp], baseline_yaml: str | None,
     return f"{scheme}:{digest}"
 
 
-def _historical_note_target(target: str, marker: str) -> str:
+def _historical_note_target(target: str, marker: str, *, spaced_labels: bool = False) -> str:
     citation = normalize_citation(target)
     if is_session_law_note(citation):
         stem, _, suffix = citation.partition(" note")
+        if spaced_labels:
+            suffix = suffix.replace(")(", ") (")
         return f"{stem}{marker}{suffix.lstrip()}".rstrip()
     return citation
 
@@ -225,18 +227,26 @@ def _fingerprint_spelling_aliases(
     ops: list[_FingerprintOp], fingerprint: Callable[[Callable[[str], str]], str],
 ) -> _FingerprintAliases:
     aliases = {fingerprint(str), fingerprint(normalize_citation)}
-    note_count = sum(is_session_law_note(op.target) for op, _, _ in ops)
-    if note_count:
+    note_suffixes = [
+        normalize_citation(op.target).partition(" note")[2]
+        for op, _, _ in ops if is_session_law_note(op.target)
+    ]
+    nested = any(suffix.count("(") > 1 for suffix in note_suffixes)
+    if note_suffixes:
         # Before note subdivisions were normalized, the canonical note
         # marker and its first subdivision were separated by a space.
         aliases.add(fingerprint(lambda target: _historical_note_target(target, " note ")))
+        if nested:
+            aliases.add(fingerprint(
+                lambda target: _historical_note_target(target, " note ", spaced_labels=True)
+            ))
         # The old parser retained the case of a parenthesized marker.
         for letters in product(*((char, char.upper()) for char in "note")):
             marker = f"({''.join(letters)})"
             aliases.add(fingerprint(lambda target: _historical_note_target(target, marker)))
-    # With several note ops, the original payload could mix marker spellings.
-    # A match verifies compatibility. A miss cannot establish changed inputs.
-    return _FingerprintAliases(aliases, complete=note_count < 2)
+    # Older payloads could mix marker spellings across operations and preserve
+    # irregular spacing in nested labels. Such inputs may have other aliases.
+    return _FingerprintAliases(aliases, complete=len(note_suffixes) < 2 and not nested)
 
 
 def _v2_fingerprints(ops: list[_FingerprintOp], baseline_yaml: str | None,
@@ -515,7 +525,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     row = conn.execute(
         """
         SELECT id, source_ops_fingerprint, proposed_by, proposed_model, tier,
-               patched_rule_names, coalesce(patched_yaml <> '', 0) AS has_patch
+               patched_rule_names, patched_yaml, diff_summary
           FROM rule_variants WHERE bill_id=? AND file_path=?
         """,
         (bill_id, file_path),
@@ -530,7 +540,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
         # Changes in scope rules can invalidate an automatic patch even
         # when the op and baseline hashes still match the old scheme.
         if (fingerprint_is_v2(stored) and aliases is not None and aliases.matches(stored)
-                and row["has_patch"] and row["tier"] == tier.value
+                and row["patched_yaml"] and row["tier"] == tier.value
                 and tier in (Tier.LIST, Tier.STRUCTURAL)):
             assignments = "source_ops_fingerprint=?"
             values = (ops_fingerprint,)
@@ -549,6 +559,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             row["tier"] == tier.value
             and row["proposed_by"] == proposed_by
             and row["patched_rule_names"] == rule_names
+            and row["patched_yaml"] == patched_yaml
+            and row["diff_summary"] == diff_summary
         )
         if stored == ops_fingerprint and (was_llm or same_result):
             _store_legacy_fingerprint(conn, bill_id, file_path,

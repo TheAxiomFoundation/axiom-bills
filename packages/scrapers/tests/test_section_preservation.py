@@ -187,6 +187,33 @@ def test_stored_unscoped_note_edit_preserves_only_corpus_text():
     assert section["corpus_diff_dropped"] is True
 
 
+@pytest.mark.parametrize(("citation", "scope", "current_text"), [
+    ("26 USC 32 note(1)", "block", "(1) Use the old rate."),
+    ("26 USC 32 note", "sliced", "(a) First. (1) Use the old rate."),
+], ids=("ancestor-block-scope", "nested-slice"))
+def test_stored_note_strike_with_unverified_slice_drops_diff(citation, scope, current_text):
+    path = "us/statute/26/32/note"
+    op = {"kind": "strike-insert", "target": "26 USC 32 note(1)", "needle": "old rate",
+          "payload": "new rate", "raw": 'by striking "old rate" and inserting "new rate"'}
+    fresh = _missed(citation, unapplied_ops=[op])
+    stored = _matched(citation, matched_corpus_path=path, citation_path=path,
+                      exact_corpus_match=scope == "sliced", sliced_subsection=scope == "block",
+                      current_text=current_text,
+                      applied_text=current_text.replace("old rate", "new rate"),
+                      applied_ops=[{**op, "scope_source": scope}])
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert kept == 1
+    (section,) = merged["sections"]
+    assert section["current_text"] == stored["current_text"]
+    assert section["applied_text"] == stored["current_text"]
+    assert section["diff"] == []
+    assert section["applied_ops"] == []
+    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["corpus_diff_dropped"] is True
+
+
 def test_never_mutates_its_inputs():
     fresh, stored = _payload(_missed()), _payload(_matched())
     fresh_before, stored_before = copy.deepcopy(fresh), copy.deepcopy(stored)

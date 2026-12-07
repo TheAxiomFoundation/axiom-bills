@@ -729,7 +729,8 @@ def slice_subsection(section_body: str, citation: str) -> tuple[str | None, tupl
     if not section_body or not citation:
         return None, None
 
-    if is_session_law_note(citation):
+    is_note = is_session_law_note(citation)
+    if is_note:
         # Labels before the note marker locate the note in the code.
         # Only labels after it identify text within the note.
         subdivisions = normalize_citation(citation).partition(" note")[2]
@@ -771,27 +772,40 @@ def slice_subsection(section_body: str, citation: str) -> tuple[str | None, tupl
     if not structural:
         return None, None
 
-    # Walk the marker chain with backtracking rather than a single pass.
-    #
-    # The old search committed to the first marker matching each level and
-    # reset the whole chain whenever it met anything at or above the top
-    # level's depth. One spurious structural marker — a "; and (2)" read as
-    # a list continuation, a citation's parens exposed by a shield miss —
-    # therefore discarded every later paragraph in the section. Trying each
-    # candidate and backing out costs nothing on the common path and
-    # survives a stray marker.
-    #
-    # Depth is used relatively (each level must sit deeper than its parent)
-    # instead of being matched against a precomputed absolute depth per
-    # citation level. Absolute matching demanded the classifier and the
-    # citation agree exactly, and an off-by-one anywhere meant no slice.
-    found = _descend_marker_chain(structural, levels, len(section_body),
-                                  _resolve_depths(structural))
+    resolved = _resolve_depths(structural)
+    if is_note:
+        found = _note_marker_span(structural, levels, len(section_body), resolved)
+    else:
+        found = _descend_marker_chain(structural, levels, len(section_body), resolved)
     if found is None:
         return None, None
 
     slice_start, slice_end = found
     return section_body[slice_start:slice_end], (slice_start, slice_end)
+
+
+def _note_marker_span(structural, levels, body_len, resolved):
+    """Find one full marker chain starting at the note's top level."""
+    # A note can use numeric markers at its top level. Infer the top level
+    # from the body and require the entire path, so a paragraph (1) under
+    # (a) is only reachable through note(a)(1).
+    root_depth = min(resolved)
+    ancestors: list[tuple[int, str]] = []
+    found = None
+    for index, ((_, start, _, label), depth) in enumerate(zip(structural, resolved, strict=True)):
+        while ancestors and ancestors[-1][0] >= depth:
+            ancestors.pop()
+        ancestors.append((depth, label))
+        if ancestors[0][0] != root_depth or [entry[1] for entry in ancestors] != levels:
+            continue
+        if found is not None:
+            return None
+        end = next(
+            (structural[j][1] for j in range(index + 1, len(structural)) if resolved[j] <= depth),
+            body_len,
+        )
+        found = (start, end)
+    return found
 
 
 def _descend_marker_chain(structural, levels, body_len, resolved):

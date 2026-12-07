@@ -52,7 +52,7 @@ from .citation_scope import (
     is_session_law_note,
     normalize_citation,
 )
-from .citations import USC_SECTION_PATTERN
+from .citations import SUBDIVISION_LABEL_PATTERN, USC_SECTION_PATTERN
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -280,20 +280,30 @@ ACT_TO_TITLE: dict[str, str] = {
 # Match the citation at the start of an outer parenthetical. Subdivision
 # labels are single tokens. Read through any note marker before checking
 # for an editorial trailer, since a comma can introduce either one.
-_USC_SUBSCRIPT = r"\s*\((?!\s*note\s*\))\s*[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*\s*\)"
+_USC_SUBSCRIPT = rf"\s*\((?!\s*note\s*\))\s*{SUBDIVISION_LABEL_PATTERN}\s*\)"
 _USC_TARGET_RE = re.compile(
-    rf"\s*(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}\s*"
-    rf"{USC_SECTION_PREFIX_PATTERN}(?P<sect>{USC_SECTION_PATTERN})"
+    rf"\s*(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}[\s§]*"
+    rf"{USC_SECTION_PREFIX_PATTERN}[\s§]*(?P<sect>{USC_SECTION_PATTERN})"
     rf"(?P<sub>(?:{_USC_SUBSCRIPT})*)"
     rf"(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)?"
     r"(?:\s+et\s+seq\.?)?",
     re.IGNORECASE,
 )
-_COORDINATED_CITATION_RE = re.compile(
-    r"(?:(?:and/or|and|or|through|to|as\s+well\s+as)\s+(?:also\s+)?|&\s*)?"
-    rf"(?:[§(]|\d+\s*{USC_ABBREVIATION_PATTERN}|{USC_SECTION_PATTERN}(?=\s*(?:$|[,;.(]))"
+_CITATION_CONNECTOR = r"(?:(?:and/or|and|or|through|to|as\s+well\s+as)(?:\s+also)?\b|&)"
+_ADDITIONAL_CITATION = (
+    rf"§|\d+\s*{USC_ABBREVIATION_PATTERN}"
+    rf"|{USC_SECTION_PATTERN}(?=\s*(?:$|[,;.(]|{_CITATION_CONNECTOR}))"
     r"|(?:sec(?:tions?)?\.?|subsections?|paragraphs?|subparagraphs?|"
-    r"clauses?|subclauses?)\s*[\d(])",
+    r"clauses?|subclauses?)\s*[\d(§]"
+)
+_COORDINATED_CITATION_RE = re.compile(
+    rf"(?:{_CITATION_CONNECTOR}\s*)?(?:\(|{_ADDITIONAL_CITATION})",
+    re.IGNORECASE,
+)
+_COORDINATED_OUTER_CITATION_RE = re.compile(
+    rf"\s*(?:[,;]\s*(?:{_CITATION_CONNECTOR}\s*)?|{_CITATION_CONNECTOR}\s*)"
+    rf"(?:{_USC_SUBSCRIPT}|\(\s*(?:§|\d+\s*{USC_ABBREVIATION_PATTERN})"
+    rf"|{_ADDITIONAL_CITATION})",
     re.IGNORECASE,
 )
 
@@ -422,40 +432,43 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
-    for start, end in reversed(list(_outer_parenthetical_spans(header_text))):
-        clause = header_text[start:end]
-        if m := _USC_TARGET_RE.match(clause.replace("§", " ")):
-            trailer = clause[m.end():].strip()
-            # An unparsed subdivision could change the scope of the edit.
-            # A citation following a separator may coordinate multiple
-            # targets, as in `32(a), and (b)`.
-            if trailer not in ("", ".") and (
-                not trailer.startswith((",", ";"))
-                or _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
-            ):
+    citation = None
+    for start, end in _outer_parenthetical_spans(header_text):
+        if m := _USC_TARGET_RE.match(header_text[start:end]):
+            if _COORDINATED_OUTER_CITATION_RE.match(header_text, end + 1):
                 return f"unresolved:{section_with_subs}"
-            target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
-            if not m["note"]:
-                return target
-            note_target = normalize_citation(target + m["note"])
-            if not leading_subdivisions:
-                return note_target
+            citation = m
 
-            # In a prefixed header, the named subdivisions address the
-            # session law. The labels before `note` address its USC anchor.
-            # Require an explicit note path when the named section itself
-            # has labels, since those may identify the session-law note.
-            note_subdivisions = note_target.partition(" note")[2]
-            header_subdivisions = section_with_subs[section_with_subs.index("("):]
-            if note_subdivisions == header_subdivisions:
-                return note_target
-            if (
-                note_subdivisions
-                or header_subdivisions != leading_subdivisions
-                or not re.fullmatch(rf"(?:{_USC_SUBSCRIPT})+", leading_subdivisions)
-            ):
-                return f"unresolved:{section_with_subs}"
-            return note_target + leading_subdivisions
+    if m := citation:
+        trailer = m.string[m.end():].strip()
+        # An unparsed subdivision or a coordinated citation can change
+        # which text the amendment addresses.
+        if trailer not in ("", ".") and (
+            not trailer.startswith((",", ";"))
+            or _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
+        ):
+            return f"unresolved:{section_with_subs}"
+        target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
+        if not m["note"]:
+            return target
+
+        note_target = normalize_citation(target + m["note"])
+        _, opening, labels = section_with_subs.partition("(")
+        header_subdivisions = opening + labels
+        note_subdivisions = note_target.partition(" note")[2]
+        if not header_subdivisions or note_subdivisions == header_subdivisions:
+            return note_target
+
+        # The USC subdivisions before `note` address its anchor. Session-law
+        # subdivisions named on the section need an explicit matching path.
+        # A leading qualifier can supply the path when it is the only scope.
+        if (
+            note_subdivisions
+            or header_subdivisions != leading_subdivisions
+            or not re.fullmatch(rf"(?:{_USC_SUBSCRIPT})+", leading_subdivisions)
+        ):
+            return f"unresolved:{section_with_subs}"
+        return note_target + leading_subdivisions
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:
@@ -576,10 +589,11 @@ _SEP_RE = (
 # with optional trailing letter and optional hyphenated suffix
 # (`300j-12`-style). Up to 3 trailing letters cover Title 42 health
 # statutes like `300hh-14`.
+_HEADER_SECTION = rf"{USC_SECTION_PATTERN}(?:\([^)]+\)|(?=\s){_USC_SUBSCRIPT})*"
 _BLOCK_HEADER_RE = re.compile(
     r"(?P<header>"
     r"(?-i:Section|SECTION)\s+"
-    rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
+    rf"(?P<sect>{_HEADER_SECTION})"
     # Tempered gap: must not bridge across another "Section N" start.
     # Without this, the bill's own enumerator ("SECTION 1. EXTENSION OF
     # ...") swallowed the real header ("Section 48(c)(1)(E) of the
@@ -604,7 +618,7 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l2>[^)]+)\)\s+of\s+)?"
     + r"(?:" + _LEVEL_LC + r"\s+\((?P<l3>[^)]+)\)\s+of\s+)?"
     + r"(?-i:section|Section|SECTION)\s+"
-    + rf"(?P<sect>{USC_SECTION_PATTERN}(?:\([^)]+\))*)"
+    + rf"(?P<sect>{_HEADER_SECTION})"
     # Same tempered gap as _BLOCK_HEADER_RE — never bridge a "Section N".
     + r"(?:(?!(?-i:Section|SECTION)\s+\d).){0,200}?"
     + r")"
@@ -1419,7 +1433,8 @@ def _resolve_strike(op: Op, work_text: str, payload: str, *,
 
 
 def apply_op(op: Op, body: str, block_target: str, *,
-             resolve_scope=None, body_is_exact: bool = True) -> tuple[str, bool, str]:
+             resolve_scope=None, body_is_exact: bool = True,
+             block_scope_source: str = "block") -> tuple[str, bool, str]:
     """Apply a single Op to ``body`` (the text covering ``block_target``).
 
     Returns (new_body, applied, note). `note` carries a short reason
@@ -1463,7 +1478,7 @@ def apply_op(op: Op, body: str, block_target: str, *,
                 op.scope_source = "unscoped"
                 scope_unresolved = True
     else:
-        op.scope_source = "block" if body_is_exact else "ancestor"
+        op.scope_source = block_scope_source if body_is_exact else "ancestor"
         if not body_is_exact:
             # `body` is a wider section corpus fell back to, and neither
             # corpus nor the slicer could find this block's own text
@@ -1558,19 +1573,19 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
     # Narrow to the block's own target. When corpus already handed us
     # that exact row there is nothing to narrow; otherwise try corpus
     # for the row, then the marker heuristics.
-    block_scope_exact = body_is_exact
+    block_scope_source = "block" if body_is_exact else "ancestor"
     if body_is_exact:
         block_slice = corpus_body
     else:
         span = _corpus_span(block.target, corpus_body, resolve_scope)
         if span is not None:
             block_slice = corpus_body[span[0]:span[1]]
-            block_scope_exact = True
+            block_scope_source = "corpus"
         else:
             sliced = slice_for_target(corpus_body, block.target)
             if sliced and sliced[0]:
                 block_slice = sliced[0]
-                block_scope_exact = True
+                block_scope_source = "sliced"
                 out.notes.append(
                     f"scope for {block.target} came from marker heuristics, "
                     f"not a corpus row"
@@ -1589,7 +1604,9 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
     for op in block.operations:
         new_current, ok, note = apply_op(
             op, current, block.target,
-            resolve_scope=resolve_scope, body_is_exact=block_scope_exact)
+            resolve_scope=resolve_scope, body_is_exact=block_scope_source != "ancestor",
+            block_scope_source=block_scope_source,
+        )
         if ok:
             out.applied.append(op)
             current = new_current

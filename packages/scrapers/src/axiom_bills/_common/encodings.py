@@ -150,6 +150,10 @@ def is_session_law_rule_source(source: str) -> bool:
     return is_session_law_note(source) or bool(_PUBLIC_LAW_SOURCE_RE.match(source.strip()))
 
 
+def _related_corpus_paths(first: str, second: str) -> bool:
+    return first == second or first.startswith(second + "/") or second.startswith(first + "/")
+
+
 def rule_scope_matches(
     citation: str, rule_source: str, corpus_paths: Iterable[str | None],
 ) -> bool:
@@ -157,9 +161,10 @@ def rule_scope_matches(
     target = normalize_citation(citation)
     source = normalize_citation(rule_source)
     source_is_note = is_session_law_note(source)
-    note_paths = [path for path in corpus_paths if path and is_corpus_note_path(path)]
+    paths = [path for path in corpus_paths if path]
+    note_paths = [path for path in paths if is_corpus_note_path(path)]
+    target_path = citation_to_path(target)
     if is_session_law_note(target):
-        target_path = citation_to_path(target)
         if target_path is None:
             return False
         if source_is_note and not related_citations(target, source):
@@ -170,15 +175,22 @@ def rule_scope_matches(
         if not located_paths:
             return source_is_note
         return any(
-            path == candidate
-            or path.startswith(candidate + "/")
-            or candidate.startswith(path + "/")
+            _related_corpus_paths(path, candidate)
             for candidate in corpus_path_aliases(target_path)
             for path in located_paths
         )
     if note_paths or is_session_law_rule_source(source):
         return False
-    return related_citations(target, source) or _CODIFIED_SOURCE_RE.match(source) is None
+    if _CODIFIED_SOURCE_RE.match(source) and not related_citations(target, source):
+        return False
+    # A section-level source can cover a finer target while the proof
+    # actually points to a sibling. Require compatible codified provenance
+    # whenever the index or rule file specifies it.
+    located_paths = [path for path in paths if path.startswith(("us/statute/", "us/regulation/"))]
+    return (
+        target_path is None or not located_paths
+        or any(_related_corpus_paths(path, target_path) for path in located_paths)
+    )
 
 
 def _index_rules(conn, encoding_id: str, yaml_doc: dict,
