@@ -250,6 +250,49 @@ def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatc
 
 
 @pytest.mark.parametrize(
+    "body,subsection",
+    [
+        ("(a) Primary provision.—(1) The new rate applies.\n\n"
+         "(c) Other subsection.—The old rate applies.", "a"),
+        ("(c) Eligibility.—(1) The old rate applies.", "c"),
+    ],
+    ids=("ambiguous-sibling", "explicit-first-subsection"),
+)
+def test_fallback_note_strike_respects_subsection_depth(monkeypatch, body, subsection):
+    citation = f"26 USC 32 note({subsection})(1)"
+    bill_text = (
+        f"Section 101 of the Example Act (26 U.S.C. 32 note({subsection})(1)) "
+        "is amended by striking ``old rate''."
+    )
+    parent = _provision(citation_path="us/statute/26/32/note", citation="26 USC 32 note",
+                        body=body, is_exact_match=False)
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", lambda target, *, db_path: parent)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript((MIGRATIONS / "004_encodings_and_citations.sql").read_text())
+        conn.execute(
+            """INSERT INTO bill_texts (
+                id, bill_id, version_label, source_url, format, text, text_sha256
+            ) VALUES ('t1', 'b1', 'introduced-txt', 'u', 'txt', ?, 'sha')""",
+            (bill_text,),
+        )
+        (section,) = diff_precompute.compute_one_bill(conn, "b1")["sections"]
+
+    assert section["citation"] == citation
+    if subsection == "a":
+        assert section["applied_ops"] == []
+        (op,) = section["unapplied_ops"]
+        assert op["target"] == citation
+        assert "scope we cannot delimit" in op["note"]
+        assert section["current_text"] == section["applied_text"]
+    else:
+        (op,) = section["applied_ops"]
+        assert op["scope_source"] == "sliced"
+        assert section["applied_text"] == "(1) The applies."
+        assert section["unapplied_ops"] == []
+
+
+@pytest.mark.parametrize(
     "fetch_stamp",
     ("datetime('now')", "'2026-07-02T13:58:48+00:00'", "'2026-07-02T13:58:48Z'"),
     ids=("sqlite-loader", "iso-offset", "iso-z"),

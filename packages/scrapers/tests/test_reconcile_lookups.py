@@ -6,8 +6,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, strategies as st
 
-from axiom_bills._common.encodings import parse_citation_from_path
+from axiom_bills._common.encodings import parse_citation_from_path, rule_scope_matches
 from axiom_bills._common.reconcile_llm import (
     _execute_lookup,
     _resolve_provision,
@@ -200,6 +201,37 @@ def test_resolve_rules_filters_sibling_codified_proof_paths(conn, provenance):
     (encoding,) = json.loads(_resolve_rules(conn, None, "26 USC 32(a)"))
 
     assert {rule["name"] for rule in encoding["rules"]} == {"section_rule", "requested_rule"}
+
+
+def test_resolve_rules_filters_sibling_cfr_part_proof(conn):
+    _index_encoding(conn, "regulations/7-cfr/273/3.yaml")
+    conn.execute(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES ('r1', 'e1', 'sibling_rule', '7 CFR 273.3')"
+    )
+    conn.execute(
+        "INSERT INTO encoded_rule_atoms (id, rule_id, corpus_citation_path, text) "
+        "VALUES ('a1', 'r1', 'us/regulation/7/274/1', '600')"
+    )
+
+    for citation in ("7 CFR 273.3", "7 CFR 273"):
+        (encoding,) = json.loads(_resolve_rules(conn, None, citation))
+        assert encoding["rules"] == [], citation
+
+
+@given(title=st.integers(1, 50), part=st.integers(1, 9999), section=st.integers(1, 999))
+@example(title=7, part=273, section=3)
+def test_cfr_part_rule_scope_requires_compatible_proof(title, part, section):
+    citation = f"{title} C.F.R. {part}"
+    source = f"{title} CFR {part}.{section}"
+    assert rule_scope_matches(citation, source, [f"us/regulation/{title}/{part}/{section}"])
+
+    for path in (
+        f"us/regulation/{title}/{part + 1}/1",
+        f"us/regulation/{title}/{part}0/1",
+        f"us/regulation/{title + 1}/{part}/1",
+    ):
+        assert not rule_scope_matches(citation, source, [path])
 
 
 @pytest.mark.parametrize("note", ["", " note"])

@@ -292,7 +292,7 @@ _USC_TARGET_RE = re.compile(
 _CITATION_CONNECTOR = r"(?:(?:and/or|and|or|through|to|as\s+well\s+as)(?:\s+also)?\b|&)"
 _ADDITIONAL_CITATION = (
     rf"§|\d+\s*{USC_ABBREVIATION_PATTERN}"
-    rf"|{USC_SECTION_PATTERN}(?=\s*(?:$|[,;.(]|{_CITATION_CONNECTOR}))"
+    rf"|{USC_SECTION_PATTERN}(?={USC_NOTE_MARKER_PATTERN}|\s*(?:$|[,;.()]|{_CITATION_CONNECTOR}))"
     r"|(?:sec(?:tions?)?\.?|subsections?|paragraphs?|subparagraphs?|"
     r"clauses?|subclauses?)\s*[\d(§]"
 )
@@ -302,8 +302,7 @@ _COORDINATED_CITATION_RE = re.compile(
 )
 _COORDINATED_OUTER_CITATION_RE = re.compile(
     rf"\s*(?:[,;]\s*(?:{_CITATION_CONNECTOR}\s*)?|{_CITATION_CONNECTOR}\s*)"
-    rf"(?:{_USC_SUBSCRIPT}|\(\s*(?:§|\d+\s*{USC_ABBREVIATION_PATTERN})"
-    rf"|{_ADDITIONAL_CITATION})",
+    rf"(?:{_USC_SUBSCRIPT}|(?:\(\s*)*(?:{_ADDITIONAL_CITATION}))",
     re.IGNORECASE,
 )
 
@@ -417,7 +416,7 @@ _WHOLE_ACT_AMEND_RE = re.compile(
 def _resolve_target(header_text: str, section_with_subs: str,
                     context_title: str | None = None,
                     chain_title: str | None = None,
-                    *, leading_subdivisions: str = "") -> str | None:
+                    *, leading_subdivisions: str = "", warnings: list[str]) -> str | None:
     """Resolve a block header to a normalized USC citation.
 
     Priority order:
@@ -432,29 +431,33 @@ def _resolve_target(header_text: str, section_with_subs: str,
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill).
     """
+    _, opening, labels = section_with_subs.partition("(")
+    header_subdivisions = opening + labels
+    if not re.fullmatch(rf"(?:\({SUBDIVISION_LABEL_PATTERN}\))*", header_subdivisions):
+        warnings.append("malformed subdivision in amendment header")
+        return f"unresolved:{section_with_subs}"
+
     citation = None
     for start, end in _outer_parenthetical_spans(header_text):
         if m := _USC_TARGET_RE.match(header_text[start:end]):
-            if _COORDINATED_OUTER_CITATION_RE.match(header_text, end + 1):
+            trailer = m.string[m.end():].strip()
+            if _COORDINATED_OUTER_CITATION_RE.match(header_text, end + 1) or (
+                trailer.startswith((",", ";"))
+                and _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
+            ):
+                warnings.append("coordinated citations in amendment header")
+                return f"unresolved:{section_with_subs}"
+            if trailer not in ("", ".") and not trailer.startswith((",", ";")):
+                warnings.append("unparsed text after USC citation in amendment header")
                 return f"unresolved:{section_with_subs}"
             citation = m
 
     if m := citation:
-        trailer = m.string[m.end():].strip()
-        # An unparsed subdivision or a coordinated citation can change
-        # which text the amendment addresses.
-        if trailer not in ("", ".") and (
-            not trailer.startswith((",", ";"))
-            or _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
-        ):
-            return f"unresolved:{section_with_subs}"
         target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
         if not m["note"]:
             return target
 
         note_target = normalize_citation(target + m["note"])
-        _, opening, labels = section_with_subs.partition("(")
-        header_subdivisions = opening + labels
         note_subdivisions = note_target.partition(" note")[2]
         if not header_subdivisions or note_subdivisions == header_subdivisions:
             return note_target
@@ -589,7 +592,8 @@ _SEP_RE = (
 # with optional trailing letter and optional hyphenated suffix
 # (`300j-12`-style). Up to 3 trailing letters cover Title 42 health
 # statutes like `300hh-14`.
-_HEADER_SECTION = rf"{USC_SECTION_PATTERN}(?:\([^)]+\)|(?=\s){_USC_SUBSCRIPT})*"
+# Capture malformed spaced tokens so target resolution can reject them.
+_HEADER_SECTION = rf"{USC_SECTION_PATTERN}(?:\([^)]*\)|\s+\((?!\s*note\s*\))\s*[^()\s]*\s*\))*"
 _BLOCK_HEADER_RE = re.compile(
     r"(?P<header>"
     r"(?-i:Section|SECTION)\s+"
@@ -1283,10 +1287,12 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             ))
             continue
         context_title = _scan_context_title(bill_text[:m.start()], bill_text)
+        warnings: list[str] = []
         target = _resolve_target(header, sect,
                                  context_title=context_title,
                                  chain_title=chain_title,
-                                 leading_subdivisions=leading_subdivisions)
+                                 leading_subdivisions=leading_subdivisions,
+                                 warnings=warnings)
         if target is None:
             target = _classify_non_usc(header, sect)
         if target is None or target.startswith("unresolved:"):
@@ -1294,7 +1300,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             blocks.append(AmendmentBlock(
                 target=target or f"unresolved:{sect}",
                 raw=bill_text[m.start():_find_block_end(search_text, m.end())],
-                parse_warnings=["could not resolve citation from header"],
+                parse_warnings=warnings or ["could not resolve citation from header"],
             ))
             continue
         mt = re.match(r"(\d+)\s+USC\b", target)
@@ -1303,7 +1309,6 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
 
         end = _find_block_end(search_text, m.end())
         body = bill_text[m.end():end]
-        warnings: list[str] = []
 
         # If the header itself says "is amended to read as follows: ___",
         # the whole block is a single amend-to-read op.

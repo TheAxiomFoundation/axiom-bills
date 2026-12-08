@@ -4,6 +4,8 @@ synthetic corpus body. Real-bill end-to-end tests live in the API.
 from __future__ import annotations
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from axiom_bills._common.amendment_blocks import (
     apply_block,
@@ -145,6 +147,36 @@ def test_child_note_strike_without_located_scope_leaves_sibling_intact(verb):
     assert len(result.unapplied) == 1
     assert "couldn't locate" in result.unapplied[0][1]
     assert result.after_text == body
+
+
+@given(
+    labels=st.sampled_from((("a", "b"), ("a", "c"), ("b", "d"), ("h", "i"))),
+    paragraph=st.integers(min_value=1, max_value=9),
+    needle_in_target=st.booleans(),
+)
+@example(labels=("a", "c"), paragraph=1, needle_in_target=False)
+def test_sliced_note_strike_preserves_text_outside_target(labels, paragraph, needle_in_target):
+    target, sibling = labels
+    prefix = f"({target}) Primary provision.—"
+    target_span = f"({paragraph}) The {'old' if needle_in_target else 'new'} rate applies."
+    suffix = f"\n\n({sibling}) Other subsection.—The old rate applies."
+    body = prefix + target_span + suffix
+    (block,) = parse_bill_amendments(
+        "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
+        f"    (1) in subsection ({target})--\n"
+        f"        (A) in paragraph ({paragraph}), by striking ``old rate''."
+    )
+    assert [op.target for op in block.operations] == [f"26 USC 32 note({target})({paragraph})"]
+
+    result = apply_block(block, body, _slice)
+
+    if result.applied:
+        (op,) = result.applied
+        assert op.scope_source == "sliced"
+        assert needle_in_target
+        assert result.after_text == prefix + target_span.replace("old rate", "") + suffix
+    else:
+        assert result.after_text == body
 
 
 def test_apply_lizard_pattern_scope_narrowed():

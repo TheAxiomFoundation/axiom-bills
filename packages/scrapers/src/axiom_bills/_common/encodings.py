@@ -33,6 +33,7 @@ from .citation_scope import (
     normalize_citation,
     related_citations,
 )
+from .citations import NUMBERED_SECTION_PATTERN
 from .corpus_client import citation_to_path, corpus_path_aliases, is_corpus_note_path
 from .db import connect, DEFAULT_DB
 
@@ -46,6 +47,7 @@ _CONFORMING_SOURCE_RE = re.compile(
     r"|^Pub\.?\s*L\.?"                # Pub. L. 117-2 session laws
 )
 _CODIFIED_SOURCE_RE = re.compile(r"^\d+\s+(?:USC|CFR)(?:\s|$)")
+_CFR_PART_RE = re.compile(rf"(?P<title>\d+) CFR (?P<part>{NUMBERED_SECTION_PATTERN})")
 _PUBLIC_LAW_SOURCE_RE = re.compile(
     r"^(?:Pub(?:lic)?\.?\s*L(?:aw)?\.?|P\.?\s*L\.?)"
     r"\s*(?:No\.?\s*)?\d+\s*[-‐-—]\s*\d+\b",
@@ -183,6 +185,10 @@ def rule_scope_matches(
         return False
     if _CODIFIED_SOURCE_RE.match(source) and not related_citations(target, source):
         return False
+    # CFR parts have no provision lookup path, but their prefix still
+    # bounds the rule's indexed proof.
+    if target_path is None and (part := _CFR_PART_RE.fullmatch(target)):
+        target_path = f"us/regulation/{part['title']}/{part['part']}"
     # A section-level source can cover a finer target while the proof
     # actually points to a sibling. Require compatible codified provenance
     # whenever the index or rule file specifies it.

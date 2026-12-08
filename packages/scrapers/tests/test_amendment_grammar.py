@@ -362,6 +362,42 @@ def test_coordinated_usc_citation_list_is_unresolved(citation):
     assert block.parse_warnings
 
 
+@pytest.mark.parametrize("form", ["inside", "outside"])
+@settings(deadline=None)
+@given(section=st.integers(33, 999), connector=st.sampled_from((", and ", ", ", " or ", " and ")))
+@example(section=33, connector=", and ")
+def test_coordinated_usc_note_or_parenthesized_section_is_unresolved(form, section, connector):
+    if form == "inside":
+        citation = f"(26 U.S.C. 32(a){connector}{section} note)"
+    else:
+        citation = f"(26 U.S.C. 32(a)){connector}(section {section})"
+    text = (
+        f"Section 101 of the Example Act {citation} "
+        "is amended by striking ``old rate''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target == "unresolved:101"
+    assert block.operations == []
+    assert block.parse_warnings
+
+
+@pytest.mark.parametrize("separator", [" ", ""], ids=["spaced", "attached"])
+@settings(deadline=None)
+@given(label=st.text(alphabet="bcd123", min_size=1, max_size=4), symbol=st.sampled_from(("§", "–", "/")))
+@example(label="b", symbol="§")
+def test_malformed_leading_note_subdivision_is_unresolved(separator, label, symbol):
+    text = (
+        f"Section 101 (a){separator}({label}{symbol}) of the Example Act (26 U.S.C. 32 note(a)) "
+        "is amended by striking ``old rate''."
+    )
+    (block,) = parse_bill_amendments(text)
+
+    assert block.target.startswith("unresolved:")
+    assert block.operations == []
+    assert block.parse_warnings
+
+
 @pytest.mark.parametrize("citation", ["32 note(b§)", "32(b§) note", "32(b§)"])
 def test_malformed_explicit_usc_subdivision_is_unresolved(citation):
     text = (

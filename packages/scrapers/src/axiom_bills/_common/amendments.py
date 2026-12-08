@@ -772,11 +772,11 @@ def slice_subsection(section_body: str, citation: str) -> tuple[str | None, tupl
     if not structural:
         return None, None
 
-    resolved = _resolve_depths(structural)
     if is_note:
-        found = _note_marker_span(structural, levels, len(section_body), resolved)
+        found = _note_marker_span(structural, levels, len(section_body))
     else:
-        found = _descend_marker_chain(structural, levels, len(section_body), resolved)
+        found = _descend_marker_chain(structural, levels, len(section_body),
+                                      _resolve_depths(structural))
     if found is None:
         return None, None
 
@@ -784,8 +784,19 @@ def slice_subsection(section_body: str, citation: str) -> tuple[str | None, tupl
     return section_body[slice_start:slice_end], (slice_start, slice_end)
 
 
-def _note_marker_span(structural, levels, body_len, resolved):
-    """Find one full marker chain starting at the note's top level."""
+def _note_marker_span(structural, levels, body_len):
+    """Find one full marker chain with a provable boundary in the note."""
+    resolved = []
+    for index, (depths, _, _, _) in enumerate(structural):
+        depth = min(depths)
+        if len(depths) > 1:
+            # An opening marker followed by its direct child establishes the
+            # shallow reading, even for a note starting at (c) instead of (a).
+            # A later ambiguous marker could start a sibling after a gap.
+            if index != 0 or len(structural) < 2 or structural[1][0] != (depth + 1,):
+                return None
+        resolved.append(depth)
+
     # A note can use numeric markers at its top level. Infer the top level
     # from the body and require the entire path, so a paragraph (1) under
     # (a) is only reachable through note(a)(1).
