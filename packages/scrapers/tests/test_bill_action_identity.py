@@ -258,7 +258,10 @@ def _respelled_copy(action: tuple, data: st.DataObject) -> BillAction:
         action_text=text,
         undated=undated,
         chamber=data.draw(st.sampled_from([None, Chamber.LOWER, Chamber.UPPER])),
-        normalized_status=data.draw(st.sampled_from([None, NormalizedStatus.INTRODUCED])),
+        # Spelling and STATUS_ORDER rank these differently.
+        normalized_status=data.draw(st.sampled_from([None, NormalizedStatus.INTRODUCED,
+                                                     NormalizedStatus.IN_COMMITTEE,
+                                                     NormalizedStatus.ENACTED])),
         # The text "None" must not tie with a missing URL.
         source_url=data.draw(st.sampled_from([None, "None", "https://example.test/a"])),
     )
@@ -326,6 +329,42 @@ def test_a_null_and_the_text_none_pick_the_same_local_row_in_either_order() -> N
 
     assert plans[0] == plans[1]
     assert [write["source_url"] for write in plans[0]] == ["None"]
+
+
+@pytest.mark.parametrize("chambers", [(Chamber.LOWER, Chamber.LOWER), (Chamber.LOWER, Chamber.UPPER),
+                                      (Chamber.UPPER, Chamber.LOWER)])
+@pytest.mark.parametrize("enacted_first", [True, False])
+@pytest.mark.parametrize("writes", [1, 2])
+def test_a_copy_at_an_earlier_stage_never_moves_the_bill_back(tmp_path, chambers, enacted_first,
+                                                             writes) -> None:
+    moment = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    enacted, committee = (
+        BillAction(occurred_at=moment, action_text="Chapter 12", chamber=chamber, normalized_status=status)
+        for chamber, status in zip(chambers, (NormalizedStatus.ENACTED, NormalizedStatus.IN_COMMITTEE))
+    )
+    copies = [enacted, committee] if enacted_first else [committee, enacted]
+    path = _scrape_db(tmp_path, [_bill(copies if writes == 1 else copies[:1])], "local", "us-zz")
+    if writes == 2:
+        bills_db.write(ScrapeResult(jurisdiction="us-zz", session=Session(name="2026"),
+                                    bills=[_bill(copies[1:])]), db_path=str(path))
+
+    with closing(sqlite3.connect(path)) as conn:
+        statuses = conn.execute("SELECT normalized_status, chamber FROM bill_actions").fetchall()
+        [(bill_status,)] = conn.execute("SELECT current_status FROM bills").fetchall()
+
+    assert statuses == [("enacted", chambers[0].value)]
+    assert bill_status == "enacted"
+
+
+def test_the_sync_plan_keeps_the_furthest_status_among_copies() -> None:
+    moment = "2026-04-01T12:00:00+00:00"
+    copies = [_scraped(moment, "Chapter 12", chamber=chamber, normalized_status=status)
+              for chamber, status in (("lower", "enacted"), ("upper", "in_committee"))]
+
+    plans = [supabase_sync._action_changes(rows, []) for rows in (copies, copies[::-1])]
+
+    assert plans[0] == plans[1]
+    assert [(write["normalized_status"], write["chamber"]) for write in plans[0]] == [("enacted", "lower")]
 
 
 # --- The sync's plan -------------------------------------------------------

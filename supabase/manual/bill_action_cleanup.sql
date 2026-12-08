@@ -47,18 +47,21 @@
 --   row that shares its exact time and text with another row takes the dated one.
 --
 -- Maryland's feed gives its current status and passage by the General Assembly
--- no date, so the parser dates them with the feed's StatusCurrentAsOf, one time
--- for the whole file. The fix gives them undated u1 fingerprints; older rows carry
--- each refresh's time. The feed's milestone fields carry dates or minutes. So
--- cleanup treats a Maryland row as one of these snapshots when its time has
+-- no date, so the old parser dated them with the feed's StatusCurrentAsOf. The
+-- fix gives them undated u1 fingerprints; older rows carry each refresh's time.
+-- Cleanup treats a Maryland row as one of these snapshots when its time has
 -- seconds or fractions of a second, at least 3 Maryland bills hold a row at
--- that exact time, and no row of its exact event holds the a1 fingerprint the
--- current parser gives a dated action. Such an a1 row records a milestone the
--- parser dated from the feed, so it neither counts toward the 3 bills nor
--- folds. Copy records those times, build collapses each snapshot by bill
--- and text to its earliest date, and verify checks against the same times. A
--- dated row that fails the test keeps its exact time and text. A stored u1 row
--- absorbs the snapshots of its text and takes the earliest of their dates.
+-- that exact time, and no row of its exact event holds the valid a1
+-- fingerprint of that time and text. The rule assumes what this repository's
+-- one-bill fixture can't show: that StatusCurrentAsOf is one time for the
+-- whole file, and that milestone times carry only dates or whole minutes. Sync
+-- writes an a1 fingerprint only for an action its parser dated, and cleanup
+-- writes it for the dated rows it keeps, so an event under one is dated: it
+-- neither counts toward the 3 bills nor folds. Copy records the snapshot
+-- times, build collapses each snapshot by bill and text to its earliest date,
+-- and verify checks against the same times. A dated row that fails the test
+-- keeps its exact time and text. A stored u1 row absorbs the snapshots of its
+-- text and takes the earliest of their dates.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
@@ -68,8 +71,10 @@
 --   back with the new actions and metadata changes made since the swap. If the
 --   old event key already represents a new action, its original row receives
 --   the new metadata and retains its identity and first-seen fields. Rebuild
---   the original fingerprint key, then run abort to discard the replacement.
---   Refreshes can resume once the key is back.
+--   the original fingerprint key, then run abort to discard the replacement
+--   and lift the write freeze. Refreshes can resume after abort. Between swap
+--   and swap-back, the journal trigger refuses an insert that swap-back
+--   couldn't replay onto a retired row of its own.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
@@ -91,6 +96,14 @@ create table if not exists bill_action_cleanup.state (
 );
 
 alter table bill_action_cleanup.state add column if not exists rolled_back_at timestamptz;
+-- The rules the cleanup was prepared under; see bill_action_cleanup.rules().
+alter table bill_action_cleanup.state add column if not exists rules text;
+
+-- Names the rules copy, build and verify apply. Change it whenever a step would
+-- treat a stored row differently, so this file never takes over ledgers an
+-- earlier install built under other rules.
+create or replace function bill_action_cleanup.rules() returns text
+language sql immutable as $$ select 'a1-dated-events-2026-12-08' $$;
 
 create table if not exists bill_action_cleanup.post_swap_writes (
   id uuid primary key,
@@ -98,6 +111,9 @@ create table if not exists bill_action_cleanup.post_swap_writes (
 );
 
 alter table bill_action_cleanup.post_swap_writes add column if not exists retired_event_id uuid;
+-- Swap-back writes each mapped insert onto its own retired row.
+create unique index if not exists post_swap_writes_retired_event_id
+  on bill_action_cleanup.post_swap_writes (retired_event_id);
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -121,12 +137,15 @@ create table if not exists bill_action_cleanup.verified (
 
 alter table bill_action_cleanup.state add column if not exists snapshots_found_at timestamptz;
 
--- An earlier install may have copied or verified rows under its old rules.
+-- An earlier install may have copied or verified rows under its old rules. One
+-- prepared before state.rules existed has a null there.
 do $$
 begin
-  if (to_regclass('bill_action_cleanup.undated_bills') is not null
-      or to_regclass('bill_action_cleanup.maryland_times') is null)
-     and exists (select from bill_action_cleanup.state) then
+  if exists (select from bill_action_cleanup.state
+              where rules is distinct from bill_action_cleanup.rules())
+     or ((to_regclass('bill_action_cleanup.undated_bills') is not null
+          or to_regclass('bill_action_cleanup.maryland_times') is null)
+         and exists (select from bill_action_cleanup.state)) then
     raise exception 'previous cleanup is active: before swap, abort it before reinstalling; after swap, reconcile both tables before continuing';
   end if;
 end
@@ -161,9 +180,10 @@ language sql stable parallel safe as $$
   end
 $$;
 
--- Whether a stored row of this exact event (bill, moment, text) holds the a1
--- fingerprint the current parsers give a dated action. A parser dated that
--- event from its source, so cleanup never reads it as a Maryland snapshot.
+-- Whether a stored row of this exact event (bill, moment, text) holds the
+-- valid a1 fingerprint of that moment and text. Sync writes one only for an
+-- action its parser dated, and cleanup for the dated rows it keeps, so cleanup
+-- never reads that event as a Maryland snapshot.
 -- Copy, build and verify call it before the swap, while bills.bill_actions is
 -- still the old table.
 create or replace function bill_action_cleanup.dated_by_source(
@@ -195,7 +215,7 @@ language sql stable parallel safe as $$
                  and d.action_text = a.action_text and d.fingerprint <> a.fingerprint))
          -- Build fills snapshot_times after the copy, so the copy stores
          -- Maryland snapshots at their exact times and verify reads them as undated.
-         -- An event the current parsers dated keeps its time.
+         -- An event stored under its valid a1 fingerprint keeps its time.
          or (exists (select from bill_action_cleanup.snapshot_times t where t.occurred_at = a.occurred_at)
              and exists (select from bills.bills b where b.id = a.bill_id and b.jurisdiction = 'us-md')
              and not bill_action_cleanup.dated_by_source(a.bill_id, a.occurred_at, a.action_text))
@@ -246,6 +266,30 @@ begin
       if same_action_text is false then
         raise unique_violation using message = 'action text hash conflicts with a retired event';
       end if;
+    end if;
+    -- Swap-back writes a live row's changes onto the retired row at its exact
+    -- event when the retired table has the event key and such a row exists, and
+    -- otherwise onto the retired row with its ID. A retired row that a live row
+    -- already writes onto that way, or that another insert claimed, can't take
+    -- this insert's metadata too. Sync never sends such an insert: a stored row
+    -- with an undated action's text counts as present, and a dated action's own
+    -- fingerprint and event are already in the live table.
+    if replay_event_id is not null and (
+         exists (select from bill_action_cleanup.post_swap_writes w
+                  where w.retired_event_id = replay_event_id)
+         or exists (
+           select from bills.bill_actions a
+            where a.id = replay_event_id
+              and (to_regclass('bill_action_cleanup_old.bill_actions_event_key') is null
+                   or not exists (select from bill_action_cleanup_old.bill_actions e
+                                   where e.bill_id = a.bill_id and e.occurred_at = a.occurred_at
+                                     and e.action_text = a.action_text)))
+         or (to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null
+             and exists (select from bills.bill_actions a
+                           join bill_action_cleanup_old.bill_actions o on o.id = replay_event_id
+                          where a.id <> new.id and a.bill_id = o.bill_id
+                            and a.occurred_at = o.occurred_at and a.action_text = o.action_text))) then
+      raise unique_violation using message = 'swap-back could not keep this action apart from a retired row another live row already claims';
     end if;
   end if;
   if tg_op = 'UPDATE' and
@@ -338,8 +382,9 @@ begin
     alter table bill_action_cleanup.bill_actions enable row level security;
   end if;
 
-  insert into bill_action_cleanup.state (heap_pages)
-    values (pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint);
+  insert into bill_action_cleanup.state (heap_pages, rules)
+    values (pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint,
+            bill_action_cleanup.rules());
   return bill_action_cleanup.status();
 end
 $$;
@@ -439,8 +484,8 @@ $$;
 -- Collapses the Maryland snapshots at one snapshot time. Build runs the times
 -- latest first. A row whose action already has an undated row folds into it,
 -- moving its dates earlier and leaving its metadata, which came from a later
--- snapshot. Any other row at the time becomes that undated row. An event the
--- current parsers dated (dated_by_source) stays as it is.
+-- snapshot. Any other row at the time becomes that undated row. An event stored
+-- under its valid a1 fingerprint (dated_by_source) stays as it is.
 create or replace function bill_action_cleanup.collapse_snapshot(snapshot_time timestamptz)
 returns void
 language plpgsql

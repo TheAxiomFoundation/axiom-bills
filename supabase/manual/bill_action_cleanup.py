@@ -48,7 +48,8 @@ To go back after swap, before finish:
     # a direct connection. abort refuses until the key is valid.
     bill_action_cleanup.py --ref <project ref> abort
 
-Either way, refreshes can resume once the key is back.
+Either way, refreshes can resume once the key is back and abort has lifted
+the write freeze.
 
 Against any other Postgres, use --url <connection string> in place of --ref, with
 psql on PATH.

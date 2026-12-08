@@ -100,22 +100,34 @@ def is_undated_fingerprint(fingerprint: str) -> bool:
 ACTION_METADATA = ("chamber", "normalized_status", "source_url")
 
 
+_STATUS_RANK = {status.value: rank for status, rank in STATUS_ORDER.items()}
+
+
 def _value_rank(value: object) -> tuple[bool, str]:
     """A missing value sorts below every text, the text "None" included."""
     return (value is not None, "" if value is None else str(value))
 
 
+def _status_rank(value: object) -> tuple[bool, int, str]:
+    """Legislative progress, as the bill's status roll-up ranks it, then the text."""
+    return (value is not None, -1 if value is None else _STATUS_RANK.get(str(value), -1),
+            "" if value is None else str(value))
+
+
 def action_rank(row: Mapping[str, object]) -> tuple:
     """Sort key among copies of one action, so their order never decides.
 
-    The metadata comes first, then the moment and its spelling. An undated
-    action takes the first date seen apart from this, so a stored row that
-    already merged earlier copies ranks by the metadata it kept, and merging in
-    any order or in any number of steps gives one result.
+    The status comes first, by STATUS_ORDER, so a copy never moves an action,
+    and with it the bill, back to an earlier stage. The chamber and URL follow,
+    then the moment and its spelling. An undated action takes the first date
+    seen apart from this, so a stored row that already merged earlier copies
+    ranks by the metadata it kept, and merging in any order or in any number of
+    steps gives one result.
     """
     occurred = row["occurred_at"]
     moment = occurred if isinstance(occurred, datetime) else datetime.fromisoformat(str(occurred))
-    return (*(_value_rank(row[c]) for c in ACTION_METADATA), action_instant(moment),
+    return (_status_rank(row["normalized_status"]), _value_rank(row["chamber"]),
+            _value_rank(row["source_url"]), action_instant(moment),
             _value_rank(occurred if isinstance(occurred, str) else moment.isoformat()))
 
 
@@ -337,8 +349,9 @@ def _insert_actions(
     """Store one row per action, whatever order its copies arrive in.
 
     The copies of an action share its fingerprint. The stored row and this
-    scrape's copies settle together: the metadata action_rank puts last, and
-    for an undated action the first date seen. Returns the number of new rows.
+    scrape's copies settle together: the metadata action_rank ranks highest
+    (the furthest status first), and for an undated action the first date
+    seen. Returns the number of new rows.
     """
     copies: dict[str, list[dict]] = {}
     for action in actions:

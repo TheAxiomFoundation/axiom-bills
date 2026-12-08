@@ -801,17 +801,34 @@ def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> Non
     assert [row["fingerprint"] for row in old_table.actions()] == [dated]
 
 
-@pytest.mark.parametrize("earlier_rules", ["undated_bills", "registered_snapshots"])
+@pytest.mark.parametrize("earlier_rules", ["undated_bills", "registered_snapshots", "unversioned", "other_version"])
 def test_install_refuses_to_resume_a_cleanup_prepared_under_earlier_rules(old_table, earlier_rules) -> None:
-    old_table.step("install")
-    old_table.step("prepare")
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
     if earlier_rules == "undated_bills":
         old_table.database.run("create table bill_action_cleanup.undated_bills (bill_id uuid primary key)")
-    else:
+    elif earlier_rules == "registered_snapshots":
         old_table.database.run("drop table bill_action_cleanup.maryland_times")
+    elif earlier_rules == "unversioned":
+        # 4ce2fe45 and earlier: no rules column, so a reinstall finds it null.
+        old_table.database.run("alter table bill_action_cleanup.state drop column rules")
+    else:
+        old_table.database.run("update bill_action_cleanup.state set rules = 'an-earlier-rule-set'")
 
     with pytest.raises(RuntimeError, match="previous cleanup is active"):
         old_table.step("install")
+
+
+def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
+    before = old_table.step("status")
+
+    old_table.step("install")
+
+    assert old_table.step("status") == before
+    assert old_table.database.run("select rules = bill_action_cleanup.rules() from bill_action_cleanup.state") == "t"
+    old_table.step("swap")
 
 
 def test_the_latest_ingest_wins_within_a_batch_even_when_the_heap_disagrees(old_table) -> None:
@@ -1427,6 +1444,42 @@ def test_swap_back_reserves_retired_fingerprints_until_the_key_is_rebuilt(old_ta
     assert {row["id"]: row for row in old_table.actions()} == original
 
 
+def test_swap_back_never_replays_two_writes_onto_one_retired_row(old_table) -> None:
+    action = "Amended"
+    snapshot = action_fingerprint(STAMPS[0], action, undated=True)
+    dated = action_fingerprint(STAMPS[0], action)
+    # The undated copy has the later ingest, so the live dated row keeps its ID.
+    _store(old_table.database, [
+        Copy(MARYLAND, STAMPS[0], action, hours_in=1, fingerprint=snapshot),
+        Copy(MARYLAND, STAMPS[0], action, fingerprint=dated),
+    ])
+    original = {row["id"]: row for row in old_table.actions()}
+    retired_snapshot = next(row_id for row_id, row in original.items() if row["fingerprint"] == snapshot)
+    old_table.through_verify()
+    old_table.step("swap")
+    assert [(row["id"], row["fingerprint"]) for row in old_table.actions()] == [(retired_snapshot, dated)]
+
+    old_table.database.run(f"""
+        set role service_role;
+        update bills.bill_actions set source_url = 'https://example.test/updated' where id = '{retired_snapshot}'
+    """)
+    # This insert would map onto the retired row the update already replays onto.
+    with pytest.raises(PsqlError, match="could not keep this action apart"):
+        old_table.database.run(f"""
+            set role service_role;
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
+            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'https://example.test/inserted',
+                    '{snapshot}')
+        """)
+    assert old_table.database.run("select count(*) from bill_action_cleanup.post_swap_writes") == "1"
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    original[retired_snapshot]["source_url"] = "https://example.test/updated"
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
 def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
     rows = _rows_exactly(old_table.database)
@@ -1610,6 +1663,15 @@ def test_the_migration_counts_up_to_the_guard_when_there_is_no_estimate(old_tabl
     else:
         with pytest.raises(PsqlError, match=f"exceeds the size guard of {guard} rows"):
             old_table.database.run(with_guard)
+
+
+@pytest.mark.parametrize("guard", [-1, 9223372036854775807])
+def test_the_migration_refuses_a_guard_it_cannot_count_past(old_table, guard) -> None:
+    with_guard = f"set axiom_bills.event_key_row_guard = {guard};\n{MIGRATION.read_text(encoding='utf-8')}"
+
+    with pytest.raises(PsqlError, match="event_key_row_guard must be between 0 and"):
+        old_table.database.run(with_guard)
+    assert "bill_actions_event_key" not in _catalog(old_table.database)["indexes"]
 
 
 @pytest.mark.parametrize("index", [
