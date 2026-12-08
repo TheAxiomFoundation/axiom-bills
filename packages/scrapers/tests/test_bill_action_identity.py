@@ -18,6 +18,7 @@ These properties hold for every input:
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import sqlite3
@@ -96,8 +97,24 @@ def _local_row(bill, moment, text, is_undated, chamber, status, url) -> dict:
     }
 
 
+def _respelled(moment: datetime) -> st.SearchStrategy[datetime]:
+    """The same instant, written in another zone or with none (read as UTC)."""
+    instant = bills_db.action_instant(moment)
+    return zones.map(lambda zone: instant.astimezone(zone) if zone else instant.replace(tzinfo=None))
+
+
+# A few actions that one example's local and stored rows share, so copies of
+# one action meet in most examples.
+shared_action = st.shared(
+    st.lists(st.tuples(bills, moments, texts), min_size=1, max_size=3), key="actions"
+).flatmap(st.sampled_from)
+
 local_rows = st.lists(
-    st.builds(_local_row, bills, moments, texts, st.booleans(), chambers, statuses, urls),
+    st.builds(_local_row, bills, moments, texts, st.booleans(), chambers, statuses, urls)
+    # A dated copy names the shared instant; an undated one can carry any date.
+    | shared_action.flatmap(lambda action: st.booleans().flatmap(lambda is_undated: st.builds(
+        _local_row, st.just(action[0]), moments if is_undated else _respelled(action[1]), st.just(action[2]),
+        st.just(is_undated), chambers, statuses, urls))),
     max_size=12,
 )
 
@@ -120,19 +137,14 @@ def _stored_row(bill, moment, text, chamber, status, url, scheme, bare_hash, ing
     }
 
 
+schemes = st.sampled_from(["bare", "bare", "dated", "undated"])
+bare_hashes = st.text("0123456789abcdef", min_size=64, max_size=64)
 stored_rows = st.lists(
-    st.builds(
-        _stored_row,
-        bills,
-        moments,
-        texts,
-        chambers,
-        statuses,
-        urls,
-        st.sampled_from(["bare", "bare", "dated", "undated"]),
-        st.text("0123456789abcdef", min_size=64, max_size=64),
-        st.integers(0, 2000),
-    ),
+    st.builds(_stored_row, bills, moments, texts, chambers, statuses, urls, schemes, bare_hashes,
+              st.integers(0, 2000))
+    | shared_action.flatmap(lambda action: st.builds(
+        _stored_row, st.just(action[0]), _respelled(action[1]), st.just(action[2]), chambers, statuses,
+        urls, schemes, bare_hashes, st.integers(0, 2000))),
     max_size=20,
     unique_by=lambda row: (row["bill_id"], row["fingerprint"]),
 )
@@ -298,13 +310,28 @@ def test_an_undated_observation_changes_no_dated_row(local, remote) -> None:
 
 @given(local=local_rows, remote=stored_rows, data=st.data())
 def test_row_order_changes_nothing(local, remote, data) -> None:
-    shuffled = data.draw(st.permutations(remote))
+    shuffled_local = data.draw(st.permutations(local))
+    shuffled_remote = data.draw(st.permutations(remote))
 
     def key(write: dict) -> tuple:
         return write["bill_id"], write["fingerprint"]
 
-    assert sorted(supabase_sync._action_changes(local, shuffled), key=key) == sorted(
+    assert sorted(supabase_sync._action_changes(shuffled_local, shuffled_remote), key=key) == sorted(
         supabase_sync._action_changes(local, remote), key=key
+    )
+
+
+@given(local=local_rows, data=st.data())
+def test_local_order_changes_nothing_before_anything_is_stored(local, data) -> None:
+    # With nothing stored, an undated action's first date and metadata reach
+    # the plan, so the order its copies arrive in would show.
+    shuffled = data.draw(st.permutations(local))
+
+    def key(write: dict) -> tuple:
+        return write["bill_id"], write["fingerprint"]
+
+    assert sorted(supabase_sync._action_changes(shuffled, []), key=key) == sorted(
+        supabase_sync._action_changes(local, []), key=key
     )
 
 
@@ -369,6 +396,28 @@ def test_two_local_copies_of_an_action_pick_the_same_row_in_either_order() -> No
         [write] = plans[0]
         assert write["occurred_at"] == datetime.fromisoformat(moment).isoformat()
         assert write["chamber"] == "upper"
+
+
+@pytest.mark.parametrize("undated", [False, True], ids=["dated", "undated"])
+@pytest.mark.parametrize("stored", [False, True], ids=["new", "stored"])
+def test_three_local_copies_of_an_action_pick_the_same_row_in_any_order(undated, stored) -> None:
+    first = "2026-06-01T00:00:00+00:00"
+    copies = [
+        _scraped(f"2026-06-0{day}T00:00:00+00:00" if undated else first, undated=undated, chamber=chamber,
+                 bill_id=BILL if day % 2 else BILL.replace("-", ""))
+        for day, chamber in ((1, "lower"), (3, "upper"), (2, "joint"))
+    ]
+    # A stored undated row keeps the date it was first seen; a dated one, its own.
+    stored_at = "2026-05-01T00:00:00+00:00" if undated else first
+    remote = [_stored(stored_at, fingerprint=copies[0]["fingerprint"])] if stored else []
+
+    plans = [supabase_sync._action_changes(list(order), remote) for order in itertools.permutations(copies)]
+
+    assert all(plan == plans[0] for plan in plans)
+    [write] = plans[0]
+    assert write["chamber"] == "upper"
+    assert write["fingerprint"] == copies[0]["fingerprint"]
+    assert write["occurred_at"] == (stored_at if stored else datetime.fromisoformat(first).isoformat())
 
 
 def test_a_change_goes_to_the_latest_copy_of_an_old_action() -> None:
@@ -494,10 +543,13 @@ def test_the_sync_reads_a_few_bills_at_a_time_through_the_unique_index(tmp_path)
         def get(self, path, params, headers):
             seen.append(params)
             wanted = params["bill_id"].removeprefix("in.(").removesuffix(")").split(",")
-            return _FilledResp([stored[bill_id] for bill_id in wanted])
+            start, end = (int(part) for part in headers["Range"].split("-"))
+            return _FilledResp([stored[bill_id] for bill_id in wanted][start:end + 1])
 
     assert supabase_sync._sync_actions(_FilledClient(), conn, {}) == 0
-    assert len(seen) == 3
+    # Three groups of bills, each read through to an empty page.
+    assert len(seen) == 6
+    assert len({p["bill_id"] for p in seen}) == 3
     assert all(len(p["bill_id"].split(",")) <= 20 for p in seen)
     assert {p["order"] for p in seen} == {"bill_id.asc,fingerprint.asc"}
     assert "ingested_at" in seen[0]["select"]
@@ -547,14 +599,18 @@ def test_delaware_flags_only_an_action_with_no_date() -> None:
     assert [(a.action_text, a.undated) for a in bill.actions] == [("Introduced", False), ("Signed", True)]
 
 
-def test_oregon_flags_a_location_with_no_modified_date() -> None:
-    row = {"MeasurePrefix": "HB", "MeasureNumber": 1, "SessionKey": "2026R1",
-           "CurrentLocation": "House Chamber"}
-    dated = parse_measure({**row, "ModifiedDate": "2026-03-05T16:54:28"}, "2026", [], [], [])
-    undated = parse_measure(row, "2026", [], [], [])
-    assert dated is not None and undated is not None
-    assert not dated.actions[-1].undated
-    assert undated.actions[-1].undated
+OREGON_ROW = {"MeasurePrefix": "HB", "MeasureNumber": 4001, "SessionKey": "2026R1",
+              "CurrentLocation": "In House Committee"}
+
+
+def test_oregon_names_its_current_location_by_its_text() -> None:
+    # ModifiedDate stamps the whole record: in 2026R1, HB 4001 stayed in House
+    # committee from 2 February while its ModifiedDate moved on 12 February.
+    for modified in ("2026-02-02T09:51:51", "2026-02-12T22:04:58", None):
+        row = {**OREGON_ROW, "ModifiedDate": modified} if modified else OREGON_ROW
+        bill = parse_measure(row, "2026", [], [], [])
+        assert bill is not None
+        assert bill.actions[-1].undated
 
 
 def test_massachusetts_flags_a_filing_with_no_date_at_all() -> None:
@@ -775,6 +831,22 @@ def test_a_ci_run_adds_nothing_to_actions_held_in_old_copies(tmp_path, rest) -> 
 
     assert counts["bill_actions"] == 0
     assert _snapshot(rest) == before
+
+
+def test_oregon_adds_nothing_when_only_the_modified_date_moves(tmp_path, rest) -> None:
+    def scrape(modified: str) -> Bill:
+        bill = parse_measure({**OREGON_ROW, "ModifiedDate": modified}, "2026", [], [], [])
+        assert bill is not None
+        return bill.model_copy(update={"jurisdiction": "us-zz"})
+
+    _ci_run(tmp_path, [scrape("2026-02-02T09:51:51")], "first")
+    before = _snapshot(rest)
+
+    counts = _ci_run(tmp_path, [scrape("2026-02-12T22:04:58")], "second")
+
+    assert counts["bill_actions"] == 0
+    assert _snapshot(rest) == before
+    assert [r["action_text"] for r in before] == ["In House Committee"]
 
 
 def test_maryland_adds_nothing_when_only_the_feed_time_moves(tmp_path, rest) -> None:

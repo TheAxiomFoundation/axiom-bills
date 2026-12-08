@@ -112,6 +112,7 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
     rows: list[dict] = []
     page_size = 1000
     start = 0
+    previous: list[dict] = []
     while True:
         end = start + page_size - 1
         resp = _send_with_retry(
@@ -128,10 +129,17 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
                 f"{resp.text[:500]}"
             )
         batch = resp.json()
-        rows.extend(batch)
-        if len(batch) < page_size:
+        # The server's max-rows setting can return fewer rows than asked for
+        # before the end, so only an empty page ends the read. Every read is
+        # ordered by a unique key, so a repeated page means the server ignored
+        # Range, and reading on would never end.
+        if not batch:
             return rows
-        start += page_size
+        if batch == previous:
+            raise RuntimeError(f"Supabase read from {table} returned the same page twice; Range was ignored")
+        rows.extend(batch)
+        previous = batch
+        start += len(batch)
 
 
 def _remote_rows_by_in(
@@ -407,8 +415,12 @@ def _undated_rank(row: dict) -> tuple:
 
 
 def _local_rank(row: dict) -> tuple:
-    """Sort key among local rows for one action: the latest observation wins."""
-    return (_instant(row["occurred_at"]), *(str(row[c]) for c in _ACTION_METADATA))
+    """Sort key among local rows for one action: the latest observation wins.
+
+    The whole row breaks ties, so the order the rows arrive in never decides.
+    """
+    return (_instant(row["occurred_at"]), *(str(row[c]) for c in _ACTION_METADATA),
+            sorted((key, str(value)) for key, value in row.items()))
 
 
 def _action_write(local: dict, target: dict | None, *, occurred_at: datetime,
@@ -453,23 +465,24 @@ def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dic
         if is_undated_fingerprint(row["fingerprint"]):
             undated_copies.setdefault((bill, text), []).append(row)
 
-    # One local row per action. Two local bills can map to one stored bill, so
-    # pick the same row whatever order they arrive in: the latest observation's
-    # metadata, with an undated action's first date seen.
-    dated: dict[_ActionEvent, dict] = {}
-    undated: dict[tuple, dict] = {}
+    # One local row per action. Several local bills can map to one stored bill,
+    # so pick the same row whatever order they arrive in: the latest
+    # observation's metadata, with an undated action's first date seen.
+    dated_rows: dict[_ActionEvent, list[dict]] = {}
+    undated_rows: dict[tuple, list[dict]] = {}
     for row in local_rows:
         event = _action_event(row)
         bill, _, text = event
         if is_undated_fingerprint(row["fingerprint"]):
-            previous = undated.get((bill, text))
-            if previous is not None:
-                first_seen = min(previous["occurred_at"], row["occurred_at"], key=_instant)
-                row = {**max(previous, row, key=_local_rank), "occurred_at": first_seen}
-            undated[bill, text] = row
+            undated_rows.setdefault((bill, text), []).append(row)
         else:
-            previous = dated.get(event)
-            dated[event] = row if previous is None else max(previous, row, key=_local_rank)
+            dated_rows.setdefault(event, []).append(row)
+    dated = {event: max(rows, key=_local_rank) for event, rows in dated_rows.items()}
+    undated = {
+        key: {**max(rows, key=_local_rank),
+              "occurred_at": min((row["occurred_at"] for row in rows), key=lambda value: (_instant(value), value))}
+        for key, rows in undated_rows.items()
+    }
 
     writes: list[dict | None] = []
     for event, row in dated.items():
@@ -541,8 +554,8 @@ def _refuse_old_action_fingerprints(local: sqlite3.Connection) -> None:
         raise RuntimeError(
             f"{old:,} local bill {held} fingerprints from before the "
             f"{ACTION_SCHEME} and {UNDATED_ACTION_SCHEME} schemes, so syncing them would store "
-            "those actions again. Nothing was written. Rebuild the local database "
-            "with make migrate and a fresh scrape, then sync."
+            "those actions again. Nothing was written. Delete the local database "
+            "(make reset-db does that for db/axiom_bills.sqlite), scrape again, then sync."
         )
 
 
