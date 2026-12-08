@@ -519,6 +519,15 @@ FOLDS = [
     *_feed(STAMPS[4], "Signed", hours_in=3),
 ]
 
+# Snapshot times that legacy rows reach on every Maryland bill, with one bill
+# also holding a parser-dated a1 event of another text at the first: that
+# event keeps its time while the snapshots around it fold.
+MIXED = [
+    *_feed(STAMPS[0], "Passed by the General Assembly"),
+    Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=action_fingerprint(STAMPS[0], "Amended")),
+    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=1),
+]
+
 # A stored u1 row absorbs the snapshots of its text and keeps its metadata,
 # while a u1 row that shares its exact time and text with another copy goes
 # by that time.
@@ -540,6 +549,8 @@ ABSORBS = [
 @example(copies=FOLDS, pages=1000)
 @example(copies=ABSORBS, pages=1)
 @example(copies=ABSORBS, pages=1000)
+@example(copies=MIXED, pages=1)
+@example(copies=MIXED, pages=1000)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture
@@ -732,6 +743,26 @@ def test_legacy_rows_at_a_time_three_maryland_bills_share_fold_as_a_snapshot(old
     rows = _parsed(old_table.actions())
     assert [(row["bill_id"], row["occurred_at"]) for row in rows] == [(bill, earlier) for bill in MARYLAND_BILLS]
     assert {row["fingerprint"] for row in rows} == {action_fingerprint(earlier, "Amended", undated=True)}
+
+
+@pytest.mark.parametrize("pages", [1, 1000])
+def test_a_parser_dated_event_at_a_snapshot_time_keeps_its_time(old_table, pages) -> None:
+    ids = _store(old_table.database, MIXED)
+    places = _places(old_table.database, ids)
+
+    old_table.through_verify(pages=pages)
+    status = old_table.step("status")
+    old_table.step("swap")
+
+    assert status["snapshot_times"] == 2 and status["rows_missing"] == 0
+    _assert_matches_the_model(old_table, MIXED, ids, places, pages=pages)
+    rows = _parsed(old_table.actions())
+    [amended] = [row for row in rows if row["action_text"] == "Amended"]
+    assert (amended["occurred_at"], amended["fingerprint"]) == (STAMPS[0], action_fingerprint(STAMPS[0], "Amended"))
+    passed = [row for row in rows if row["action_text"] == "Passed by the General Assembly"]
+    assert sorted(row["bill_id"] for row in passed) == sorted(MARYLAND_BILLS)
+    assert {(row["occurred_at"], row["fingerprint"]) for row in passed} == {
+        (STAMPS[0], action_fingerprint(STAMPS[0], "Passed by the General Assembly", undated=True))}
 
 
 def test_a_parser_dated_event_does_not_count_toward_a_snapshot_time(old_table) -> None:
@@ -1569,7 +1600,7 @@ def test_the_migration_counts_a_table_with_no_estimate(old_table) -> None:
 
 @pytest.mark.parametrize(("guard", "builds"), [(2, False), (3, True)])
 def test_the_migration_counts_up_to_the_guard_when_there_is_no_estimate(old_table, guard, builds) -> None:
-    _store(old_table.database, [Copy(OTHER, DAYS[day], "Introduced") for day in range(3)])
+    _store(old_table.database, [Copy(OTHER, DAYS[0] + timedelta(days=day), "Introduced") for day in range(3)])
     old_table.database.run("update pg_class set reltuples = -1 where oid = 'bills.bill_actions'::regclass")
     with_guard = f"set axiom_bills.event_key_row_guard = {guard};\n{MIGRATION.read_text(encoding='utf-8')}"
 
@@ -1589,6 +1620,18 @@ def test_the_migration_counts_up_to_the_guard_when_there_is_no_estimate(old_tabl
 ], ids=["not-unique", "wrong-key", "partial"])
 def test_the_migration_refuses_a_same_named_index_that_is_not_the_key(old_table, index) -> None:
     old_table.database.run(index)
+
+    with pytest.raises(PsqlError, match="exists but is not a valid unique key"):
+        old_table.database.run_file(MIGRATION)
+
+
+def test_the_migration_refuses_the_invalid_key_a_failed_concurrent_build_leaves(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[0], "Introduced")])
+    with pytest.raises(PsqlError, match="could not create unique index"):
+        old_table.database.run("create unique index concurrently bill_actions_event_key"
+                               " on bills.bill_actions (bill_id, occurred_at, md5(action_text))")
+    assert old_table.database.run(
+        "select indisvalid from pg_index where indexrelid = 'bills.bill_actions_event_key'::regclass") == "f"
 
     with pytest.raises(PsqlError, match="exists but is not a valid unique key"):
         old_table.database.run_file(MIGRATION)

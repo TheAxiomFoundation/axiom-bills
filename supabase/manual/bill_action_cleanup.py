@@ -72,6 +72,9 @@ SQL_FILE = Path(__file__).with_name("bill_action_cleanup.sql")
 
 REBUILD_UNIQUE_INDEX = """\
 -- Run these over a direct connection, one at a time, before any sync writes.
+-- If an earlier attempt stopped partway: when the index exists but is invalid,
+-- first run drop index concurrently bills.bill_actions_bill_id_fingerprint_key;
+-- when it is valid, run only the alter table statement.
 set statement_timeout = 0;
 create unique index concurrently bill_actions_bill_id_fingerprint_key
   on bills.bill_actions (bill_id, fingerprint);

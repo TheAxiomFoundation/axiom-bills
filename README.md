@@ -199,7 +199,8 @@ The event-key migration adds a unique index on bill, instant and action text
 hash. It fails on exact copies of an event and refuses a table whose estimated
 row count exceeds 5 million, so a table holding exact copies, or one over that
 size, needs the cleanup first. An index already under the key's name must be
-that key, valid and immediate. When an insert hits the event key,
+that key, valid and immediate. Apply the migration after the cleanup's
+`finish`: a `swap-back` before then takes the replacement table's key with it. When an insert hits the event key,
 sync re-reads the bills and replans while each re-read shows a new winning row.
 
 `packages/scrapers/tests/test_bill_action_identity.py` checks the sync's
@@ -338,7 +339,7 @@ RateLimitedClient  → Congress.gov / NYSenate JSON
         ↓
   axiom_bills._common.db.write()
         ↓
-  SQLite: bills (upsert), bill_actions (append-only by fingerprint),
+  SQLite: bills (upsert), bill_actions (one row per fingerprint),
           bill_versions, scrape_runs
         ↓
   _refresh_current_status() rolls up actions → bills.current_status
