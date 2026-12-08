@@ -3,8 +3,10 @@
 -- Design notes:
 -- * Bill primary key is (jurisdiction, session, chamber, number). Never the
 --   number alone — bill numbers collide across sessions and chambers.
--- * Actions are append-only. Status is derived from the highest-ranked
---   action with a non-null normalized_status. Never overwrite an action.
+-- * A re-scrape keeps one action row per fingerprint and never deletes one;
+--   it can update a stored row's metadata (see _insert_actions in db.py).
+--   Status is derived from the highest-ranked action with a non-null
+--   normalized_status.
 -- * normalized_status is a TEXT field with a CHECK constraint (SQLite has
 --   no enum type). The Python writer keeps the vocabulary stable.
 -- * subjects and sponsors stored as JSON text (SQLite has no array).

@@ -198,11 +198,8 @@ def test_remote_bill_ids_does_not_fall_back_to_ambiguous_bill_number(monkeypatch
 
 
 def test_remote_rows_by_in_orders_by_filter_column_not_id(monkeypatch) -> None:
-    # Regression: ordering child lookups by id.asc let Postgres walk the id PK
-    # index filtering `bill_id in (...)` row-by-row, which grew into a 57014
-    # statement timeout on bill_actions. The query must lead its order with the
-    # filter column so the planner uses the index that already covers it,
-    # falling back to id only as a stable-pagination tiebreak.
+    # Leading the sort with the filter column lets Postgres use an index on
+    # that column. The id provides a stable pagination tiebreak.
     seen: list[dict] = []
 
     class _FakeResp:
@@ -227,3 +224,31 @@ def test_remote_rows_by_in_orders_by_filter_column_not_id(monkeypatch) -> None:
 
     assert seen, "expected at least one query"
     assert seen[0]["order"] == "bill_id.asc,id.asc"
+
+
+def test_a_read_carries_on_past_a_server_row_cap() -> None:
+    # PostgREST returns at most its max-rows setting per request, which can be
+    # fewer than the page asked for.
+    stored = [{"id": str(n)} for n in range(7)]
+    asked: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["Range"])
+        start, end = (int(part) for part in request.headers["Range"].split("-"))
+        return httpx.Response(200, json=stored[start:min(end + 1, start + 3)])
+
+    client = httpx.Client(transport=httpx.MockTransport(server), base_url="https://example.test")
+
+    assert supabase_sync._select_all(client, "bill_actions", {}) == stored
+    assert asked == ["0-999", "3-1002", "6-1005", "7-1006"]
+
+
+def test_a_read_stops_when_the_server_ignores_range() -> None:
+    # Reading on until an empty page would never end.
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"id": "1"}, {"id": "2"}])
+
+    client = httpx.Client(transport=httpx.MockTransport(server), base_url="https://example.test")
+
+    with pytest.raises(RuntimeError, match="returned the same page twice"):
+        supabase_sync._select_all(client, "bill_actions", {})
