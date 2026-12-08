@@ -12,8 +12,12 @@ Before you start:
   deletions, including cascades from bills, and changes to stored action
   identities or first-seen timestamps are blocked. Inserts use IDs and
   fingerprints free on both tables. If an insert overlaps a retired exact
-  event, swap-back applies its metadata to that event's original row.
+  event, swap-back applies its metadata to that event's original row when the
+  old table has the event key, and otherwise puts it back as another row.
 - Check available disk space in Studio's Compute and Disk page.
+- Until the swap, a refresh reads every stored copy of its bills' actions, so
+  one for a state with many copies, such as Montana, Utah or Wyoming, may hit
+  the statement timeout after earlier groups have written.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
 environment):
@@ -28,14 +32,20 @@ environment):
     # Look at some bill pages. About a week later:
     bill_action_cleanup.py --ref <project ref> finish
 
-To go back before finish:
+To go back before swap:
 
-    bill_action_cleanup.py --ref <project ref> swap-back    # after swap only
+    bill_action_cleanup.py --ref <project ref> abort
+    # Then rebuild the fingerprint key with the statements abort prints, over
+    # a direct connection.
+
+To go back after swap, before finish:
+
+    bill_action_cleanup.py --ref <project ref> swap-back
     # Rebuild the fingerprint key with the statements swap-back prints, over
     # a direct connection. abort refuses until the key is valid.
     bill_action_cleanup.py --ref <project ref> abort
 
-Refreshes can resume once the key is back.
+Either way, refreshes can resume once the key is back.
 
 Against any other Postgres, use --url <connection string> in place of --ref, with
 psql on PATH.

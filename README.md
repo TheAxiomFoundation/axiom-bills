@@ -158,10 +158,11 @@ CI runs them on `postgres:17`.
 Earlier refreshes could store another copy of an action already in Supabase,
 because the action fingerprint hashed a new local bill ID on each run. Sync now
 names an action by its moment and text (`a1:`), or by its text alone (`u1:`)
-when the source gives it no date. An unchanged repeat sync writes no action
-rows. An undated action updates only a `u1:` row, and any stored row with its
-text counts as present. Sync refuses a local SQLite file that still holds the
-older fingerprints: rebuild it with `make migrate` and a fresh scrape.
+when the source gives it no date of its own. An unchanged repeat sync writes no
+action rows. An undated action updates only a `u1:` row, and any stored row with
+its text counts as present. Sync refuses a local SQLite file that still holds
+the older fingerprints: delete it and scrape again (`make reset-db` deletes and
+remigrates `db/axiom_bills.sqlite`).
 
 Maryland's feed gives its milestone times no zone. The parser reads them as
 UTC, as earlier refreshes on UTC runners did, so stored actions keep their
@@ -173,10 +174,15 @@ table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.sql` explains each step and how to reverse it. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
-bills hold a row at that exact time. Other rows keep their exact time, so copies
+bills hold a row at that exact time, and a collapsed row takes the earliest date
+among the rows it replaces. Other dated rows keep their exact time, so copies
 that older refreshes stored at different times, such as actions dated with the
-refresh's clock, stay. Which copy's metadata a kept row takes can depend on the
-batch size.
+refresh's clock or Oregon locations dated by a record's modified time, stay.
+Which copy's metadata a kept row takes can depend on the batch size.
+Until the cleanup runs, a sync reads every stored copy of its bills' actions,
+so a refresh of a state with many copies, such as Montana, Utah or Wyoming, may
+hit the statement timeout after earlier groups have written. Run the cleanup
+before refreshing those states.
 
 The event-key migration adds a unique index on bill, instant and action text
 hash. It refuses a table whose estimated row count exceeds 5 million, so a table

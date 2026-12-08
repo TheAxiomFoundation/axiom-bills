@@ -31,6 +31,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -275,12 +276,20 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
     A kept row's id comes from one of its copies, so "ids" lists them. "places"
     gives each copy's heap page and item, and "pages" the copy's batch size. An
     action takes its metadata from the copy in the last batch that holds one,
-    and within that batch from the latest ingest, then the later heap place. A
-    collapsed snapshot takes the metadata of its action at its latest time.
+    and within that batch from the latest ingest, then the later heap place.
+
+    A stored u1 row goes by its text unless another copy shares its exact time
+    and text. Maryland snapshots fold into a stored u1 row of their text and
+    keep its metadata; otherwise they take the metadata of their action at its
+    latest time. Either way the row takes the earliest date.
     """
+    exact = Counter((copy.bill, action_instant(copy.occurred), copy.text) for copy in copies)
     events: dict[tuple, dict] = {}
     for copy, row_id, (page, item) in zip(copies, ids, places, strict=True):
-        key = (copy.bill, action_instant(copy.occurred), copy.text)
+        moment = action_instant(copy.occurred)
+        stored_undated = (copy.fingerprint == action_fingerprint(moment, copy.text, undated=True)
+                          and exact[copy.bill, moment, copy.text] == 1)
+        key = (copy.bill, None if stored_undated else moment, copy.text)
         stored = FIRST_REFRESH + timedelta(hours=copy.hours_in)
         rank = (page // pages, stored, page, item)
         known = events.get(key)
@@ -291,15 +300,22 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
         } if known is None or rank > known["rank"] else {c: known[c] for c in METADATA}
         events[key] = {
             "ids": {*(known["ids"] if known else ()), row_id},
+            "occurred_at": moment,
             "ingested_at": min(stored, known["ingested_at"]) if known else stored,
             "rank": max(rank, known["rank"]) if known else rank,
             **metadata,
         }
 
     snapshot_times = _snapshot_times(copies)
-    kept: dict[tuple, dict] = {}
+    kept: dict[tuple, dict] = {
+        (bill, text): {**event, "bill_id": bill, "action_text": text,
+                       "fingerprint": action_fingerprint(event["occurred_at"], text, undated=True)}
+        for (bill, moment, text), event in events.items() if moment is None
+    }
     # Latest first, as build collapses snapshot times.
-    for (bill, moment, text), event in sorted(events.items(), key=lambda item: item[0][1], reverse=True):
+    dated = sorted((item for item in events.items() if item[0][1] is not None),
+                   key=lambda item: item[0][1], reverse=True)
+    for (bill, moment, text), event in dated:
         undated = bill in MARYLAND_BILLS and moment in snapshot_times
         key = (bill, text) if undated else (bill, moment, text)
         known = kept.get(key)
@@ -312,7 +328,11 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
             **{c: (known or event)[c] for c in METADATA},
             "fingerprint": action_fingerprint(moment, text, undated=undated),
         }
-    return sorted(kept.values(), key=lambda row: (row["bill_id"], row["occurred_at"], row["action_text"]))
+    return sorted(
+        ({k: row[k] for k in ("ids", "bill_id", "action_text", "occurred_at", "ingested_at", *METADATA,
+                              "fingerprint")} for row in kept.values()),
+        key=lambda row: (row["bill_id"], row["occurred_at"], row["action_text"]),
+    )
 
 
 def _parsed(rows: list[dict]) -> list[dict]:
@@ -437,6 +457,27 @@ pool_moments = st.sampled_from(DAYS + HEARING + STAMPS)
 pool_texts = st.sampled_from(["Introduced", "Passed by the General Assembly", "Signed"]) | free_text
 # FEED draws a whole Maryland refresh: every Maryland bill at one time.
 FEED = "feed"
+
+
+def _arriving(rows: list[tuple]) -> list[Copy]:
+    """Copies in the order they arrive, so later copies have later ingest times.
+
+    A copy keeps a current fingerprint only if no earlier copy on its bill
+    holds it, as the old table's unique key requires; otherwise a bare hash.
+    """
+    copies, held = [], set()
+    for place, (bill, moment, text, chamber, status, url, scheme) in enumerate(rows):
+        for each in MARYLAND_BILLS if bill == FEED else (bill,):
+            fingerprint = None if scheme == "bare" else action_fingerprint(moment, text, undated=scheme == "u1")
+            if (each, fingerprint) in held:
+                fingerprint = None
+            if fingerprint is not None:
+                held.add((each, fingerprint))
+            copies.append(Copy(each, moment, text, hours_in=place // 4, chamber=chamber, status=status,
+                               url=url, fingerprint=fingerprint))
+    return copies
+
+
 copies_of_actions = st.lists(
     st.tuples(
         st.sampled_from([*MARYLAND_BILLS, OTHER, FEED, FEED]),
@@ -445,26 +486,38 @@ copies_of_actions = st.lists(
         st.sampled_from([None, "lower", "upper"]),
         st.sampled_from([None, "introduced", "signed"]),
         st.sampled_from([None, "https://example.test/a", "https://example.test/b"]),
+        st.sampled_from(["bare", "bare", "a1", "u1"]),
     ),
     max_size=40,
-).map(lambda rows: [
-    # In the order they arrive, so later copies have later ingest times.
-    Copy(each, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url)
-    for place, (bill, moment, text, chamber, status, url) in enumerate(rows)
-    for each in (MARYLAND_BILLS if bill == FEED else (bill,))
-])
+).map(_arriving)
 
 # Snapshots of one action at three times fold into one undated row. A time
 # only two Maryland bills hold, and a whole minute all three hold, keep their
 # exact identities.
+# The latest snapshot time, STAMPS[2], isn't the latest ingest, so its
+# metadata shows which one the fold follows.
 FOLDS = [
-    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=0, url="https://example.test/a"),
+    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=2, url="https://example.test/a"),
     Copy(MARYLAND, DAYS[0], "Passed by the General Assembly", hours_in=0, chamber="lower"),
     *_feed(STAMPS[0], "Passed by the General Assembly", hours_in=1, status="signed"),
-    *_feed(STAMPS[2], "Passed by the General Assembly", hours_in=2, url="https://example.test/b"),
+    *_feed(STAMPS[2], "Passed by the General Assembly", hours_in=0, url="https://example.test/b"),
     *_feed(STAMPS[3], "Signed", bills=MARYLAND_BILLS[:2], hours_in=2),
     Copy(OTHER, STAMPS[3], "Signed", hours_in=3),
     *_feed(STAMPS[4], "Signed", hours_in=3),
+]
+
+# A stored u1 row absorbs the snapshots of its text and keeps its metadata,
+# while a u1 row that shares its exact time and text with another copy goes
+# by that time.
+_PASSED = "Passed by the General Assembly"
+ABSORBS = [
+    *_feed(STAMPS[0], _PASSED, hours_in=0, url="https://example.test/a"),
+    Copy(MARYLAND, DAYS[1], _PASSED, hours_in=1, chamber="upper",
+         fingerprint=action_fingerprint(DAYS[1], _PASSED, undated=True)),
+    *_feed(STAMPS[2], _PASSED, hours_in=2, url="https://example.test/b"),
+    Copy(OTHER, DAYS[0], "Signed", hours_in=2, status="signed",
+         fingerprint=action_fingerprint(DAYS[0], "Signed", undated=True)),
+    Copy(OTHER, DAYS[0], "Signed", hours_in=3, chamber="lower"),
 ]
 
 
@@ -472,6 +525,8 @@ FOLDS = [
 @given(copies=copies_of_actions, pages=st.sampled_from([1, 2, 3, 1000]))
 @example(copies=FOLDS, pages=1)
 @example(copies=FOLDS, pages=1000)
+@example(copies=ABSORBS, pages=1)
+@example(copies=ABSORBS, pages=1000)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture
@@ -1409,6 +1464,25 @@ def test_the_migration_adds_the_key_to_an_empty_table(old_table) -> None:
     old_table.database.run_file(MIGRATION)
 
     assert "bill_actions_event_key" in _catalog(old_table.database)["indexes"]
+
+
+def test_the_migration_counts_a_table_with_no_estimate(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[1], "Introduced")])
+    old_table.database.run("update pg_class set reltuples = -1 where oid = 'bills.bill_actions'::regclass")
+
+    old_table.database.run_file(MIGRATION)
+
+    assert "bill_actions_event_key" in _catalog(old_table.database)["indexes"]
+
+
+def test_the_migration_fails_on_exact_copies_and_leaves_no_key(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[0], "Introduced")])
+    catalog = _catalog(old_table.database)
+
+    with pytest.raises(PsqlError, match="could not create unique index"):
+        old_table.database.run_file(MIGRATION)
+
+    assert _catalog(old_table.database) == catalog
 
 
 # --- A real sync after the swap -------------------------------------------------

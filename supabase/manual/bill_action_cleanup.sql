@@ -39,7 +39,10 @@
 -- - ingested_at: the earliest copy's, so it still says when we first stored it.
 -- - chamber, normalized_status, source_url: those of the copy on the last page that
 --   holds one, and within a batch the latest ingest. A later sync updates these
---   fields when the source values change.
+--   fields when the source values change, except on a dated row whose action
+--   the scrapers now leave undated, such as a Delaware row dated with the
+--   refresh's clock or an Oregon location dated by its record's ModifiedDate:
+--   an undated action updates only a u1 row.
 -- - fingerprint: the current scheme's, which the sync computes the same way. A u1
 --   row that shares its exact time and text with another row takes the dated one.
 --
@@ -50,8 +53,9 @@
 -- cleanup treats a Maryland row as one of these snapshots when its time has
 -- seconds or fractions of a second and at least 3 Maryland bills hold a row at
 -- that exact time. Copy records those times, build collapses each snapshot by bill
--- and text to its earliest date, and verify checks against the same times. A row
--- that fails the test keeps its exact time and text.
+-- and text to its earliest date, and verify checks against the same times. A
+-- dated row that fails the test keeps its exact time and text. A stored u1 row
+-- absorbs the snapshots of its text and takes the earliest of their dates.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
