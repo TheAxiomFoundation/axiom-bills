@@ -46,15 +46,15 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .citation_scope import (
+    NOTE_EDIT_REVIEW_REASON,
     USC_ABBREVIATION_PATTERN,
     USC_NOTE_MARKER_PATTERN,
     USC_SECTION_PREFIX_PATTERN,
-    is_ancestor,
     is_session_law_note,
     normalize_citation,
 )
 from .citations import SUBDIVISION_LABEL_PATTERN, USC_SECTION_PATTERN
-from .corpus_client import _parent_paths, citation_to_path, corpus_path_aliases
+from .corpus_client import citation_to_path, is_corpus_note_path
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -311,6 +311,20 @@ _USC_TARGET_RE = re.compile(
     r"(?:\s+et\s+seq\.?)?",
     re.IGNORECASE,
 )
+# Codified targets use the established complete-parenthetical citation
+# grammar. The note grammar also recognizes abbreviated and editorial forms.
+_CODE_CITATION_RE = re.compile(
+    r"\(\s*(?P<title>\d{1,2})\s*U\.?\s*S\.?\s*C\.?\s*"
+    r"(?:Sec\.?\s*|§\s*)?"
+    r"(?P<sect>\d+[a-zA-Z]{0,3}(?:-\d+[a-zA-Z]{0,3})?)"
+    r"(?P<sub>(?:\s*\([^)]+\))*)"
+    r"(?:\s+et\s+seq\.?)?\s*\)",
+    re.IGNORECASE,
+)
+_NOTE_AFTER_RAW_SUBDIVISIONS_RE = re.compile(
+    rf"(?:\s*\((?!\s*note\s*\))[^()]*\))*{USC_NOTE_MARKER_PATTERN}",
+    re.IGNORECASE,
+)
 _CITATION_CONNECTOR = r"(?:(?:and/or|and|or|through|to|as\s+well\s+as)(?:\s+also)?\b|&)"
 _ADDITIONAL_CITATION = (
     rf"§|\d+\s*{USC_ABBREVIATION_PATTERN}"
@@ -325,6 +339,25 @@ _COORDINATED_CITATION_RE = re.compile(
 _COORDINATED_OUTER_CITATION_RE = re.compile(
     rf"\s*(?:[,;]\s*(?:{_CITATION_CONNECTOR}\s*)?|{_CITATION_CONNECTOR}\s*)"
     rf"(?:{_USC_SUBSCRIPT}|(?:\(\s*)*(?:{_ADDITIONAL_CITATION}))",
+    re.IGNORECASE,
+)
+_COORDINATED_NOTE_RE = re.compile(
+    rf"(?:[,;]\s*|{_CITATION_CONNECTOR}\s+)"
+    rf"(?:{_CITATION_CONNECTOR}\s*)?"
+    rf"(?:(?P<title>\d{{1,2}})\s*{USC_ABBREVIATION_PATTERN}[\s§]*)?"
+    rf"(?P<sect>{USC_SECTION_PATTERN})"
+    rf"(?P<sub>(?:{_USC_SUBSCRIPT})*)(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)",
+    re.IGNORECASE,
+)
+_CODE_SECTION_NOTE_RE = re.compile(
+    rf"(?P<sect>{USC_SECTION_PATTERN})(?P<sub>(?:{_USC_SUBSCRIPT})*)"
+    r"(?P<unresolved>(?:\s*\((?!\s*note\s*\))[^()]*\))*)"
+    rf"(?P<note>{USC_NOTE_MARKER_PATTERN}(?:{_USC_SUBSCRIPT})*)",
+    re.IGNORECASE,
+)
+_USC_NOTE_CITATION_RE = re.compile(
+    rf"\b\d{{1,2}}\s*{USC_ABBREVIATION_PATTERN}[\s§]*"
+    rf"{USC_SECTION_PREFIX_PATTERN}[\s§]*{_CODE_SECTION_NOTE_RE.pattern}",
     re.IGNORECASE,
 )
 
@@ -367,8 +400,10 @@ def _normalize_subscripts(raw: str) -> str:
 _PAREN_OR_QUOTE_RE = re.compile(rf"{QUOTED}|[()]", re.DOTALL)
 
 
-def _outer_parenthetical_spans(text: str) -> Iterator[tuple[int, int]]:
-    """Yield offsets for each balanced, top-level parenthetical's contents."""
+def _outer_parenthetical_spans(
+    text: str, *, include_unterminated: bool = False,
+) -> Iterator[tuple[int, int]]:
+    """Yield offsets of top-level parenthetical contents."""
     depth = 0
     for token in _PAREN_OR_QUOTE_RE.finditer(text):
         if token[0] == "(":
@@ -379,12 +414,20 @@ def _outer_parenthetical_spans(text: str) -> Iterator[tuple[int, int]]:
             depth -= 1
             if depth == 0:
                 yield start, token.start()
+    if depth and include_unterminated:
+        yield start, len(text)
 
 
 def _usc_header_citations(header: str) -> Iterator[tuple[re.Match[str], int]]:
-    for start, end in _outer_parenthetical_spans(header):
+    for start, end in _outer_parenthetical_spans(header, include_unterminated=True):
         if match := _USC_TARGET_RE.match(header[start:end]):
             yield match, end
+        elif end == len(header):
+            # An unclosed qualifier can enclose the citation in the raw
+            # header. Keep any note it names available for review.
+            for token in _PAREN_OR_QUOTE_RE.finditer(header, start, end):
+                if token[0] == "(" and (match := _USC_TARGET_RE.match(header[token.end():end])):
+                    yield match, end
 
 
 # "of such title" / "of such Code" — chain-reference to the previously-
@@ -442,87 +485,131 @@ _WHOLE_ACT_AMEND_RE = re.compile(
 )
 
 
-def _resolve_target(header_text: str, section_with_subs: str,
-                    context_title: str | None = None,
-                    chain_title: str | None = None,
-                    *, leading_subdivisions: str = "", warnings: list[str]) -> str | None:
-    """Resolve a block header to a normalized USC citation.
+_ROMAN_NUMERAL = r"(?=[mdclxvi])m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
+_LABEL_TOKEN_BASE = (
+    rf"(?:[0-9]+|[a-z]{{1,2}}|{_ROMAN_NUMERAL}|[a-z]+[0-9][a-z0-9]*|[0-9]+[a-z][a-z0-9]*)"
+)
+_LABEL_TOKEN_RE = re.compile(rf"{_LABEL_TOKEN_BASE}(?:-{_LABEL_TOKEN_BASE})*", re.IGNORECASE | re.ASCII)
+_RAW_SUBDIVISION = re.compile(r"\(([^()]*)\)")
 
-    Priority order:
-      1. The outer parenthetical starting with a USC citation closest to
-         "is amended" (rightmost).
-      2. A "title N, United States Code" direct reference — bills
-         amending uncodified titles (10, 40, 49, 54) often use this
-         form instead of a parenthetical.
-      3. An "of the <Act>" fallback mapping the act name to a title —
-         only for acts in CODE_ALIGNED_ACTS. Any other mapped act
-         leaves the target unresolved: its section numbers are not
-         its Code section numbers.
-      4. "of such title" / "of such Code" → use `chain_title`, the
-         title resolved by the most recent previous block in the bill.
-      5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
-         establishes IRC for the whole bill), for headers that name
-         no act.
-    """
-    _, opening, labels = section_with_subs.partition("(")
-    header_subdivisions = opening + labels
-    if not re.fullmatch(rf"(?:\({SUBDIVISION_LABEL_PATTERN}\))*", header_subdivisions):
-        warnings.append("malformed subdivision in amendment header")
-        return f"unresolved:{section_with_subs}"
 
-    # The header regex can leave an unterminated subdivision candidate
-    # in its free-text gap. Never resolve a broader target from that gap.
-    depth = 0
-    for token in _PAREN_OR_QUOTE_RE.finditer(header_text):
-        if token[0] == "(":
-            depth += 1
-        elif token[0] == ")":
-            depth -= 1
-            if depth < 0:
-                break
-    if depth != 0:
-        warnings.append("malformed subdivision in amendment header")
-        return f"unresolved:{section_with_subs}"
+def _is_subdivision_candidate(content: str) -> bool:
+    return all(_LABEL_TOKEN_RE.fullmatch(token) for token in content.split())
 
-    citation = None
-    for m, end in _usc_header_citations(header_text):
-        trailer = m.string[m.end():].strip()
-        if _COORDINATED_OUTER_CITATION_RE.match(header_text, end + 1) or (
-            trailer.startswith((",", ";"))
-            and _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
+
+def _header_subdivisions(raw_section: str, after_section: str) -> tuple[str, str, bool]:
+    """Read the consecutive parentheticals after the written section number."""
+    section = re.match(USC_SECTION_PATTERN, raw_section)
+    tail = raw_section[section.end():] + after_section
+    codified = section[0]
+    raw_labels = []
+    attached_end = 0
+    group_end = 0
+    malformed = False
+    for start, end in _outer_parenthetical_spans(tail, include_unterminated=True):
+        label = tail[start:end]
+        if tail[group_end:start - 1].strip():
+            break
+        group_end = end + 1
+        if end == len(tail):
+            malformed = True
+            break
+        if _USC_TARGET_RE.match(label):
+            continue
+        if not re.match(r"\s*(?:relating\s+to\b|see\s+)", label, re.IGNORECASE):
+            raw_labels.append(f"({label.strip()})")
+        if not _is_subdivision_candidate(label):
+            continue
+        if len(label.split()) != 1:
+            malformed = True
+        elif start - 1 == attached_end:
+            codified += f"({label.strip()})"
+            attached_end = group_end
+    return codified, "".join(raw_labels), malformed
+
+
+def _resolve_note_target(
+    header: str, section_and_tail: str, header_subdivisions: str,
+    leading_subdivisions: str, warnings: list[str],
+    *, context_title: str | None, chain_title: str | None,
+) -> str | None:
+    """Retain a cited note for review even if the provision within it is ambiguous."""
+    citations = list(_usc_header_citations(header))
+    for citation, end in reversed(citations):
+        trailer = citation.string[citation.end():].strip()
+        note = citation["note"]
+        coordinated_note = _COORDINATED_NOTE_RE.match(trailer)
+        if coordinated_note:
+            warnings.append("coordinated citations in note amendment header")
+            return normalize_citation(
+                f"{coordinated_note['title'] or citation['title']} USC {coordinated_note['sect']}"
+                f"{coordinated_note['sub']}{coordinated_note['note']}"
+            )
+        recovered = not note and _NOTE_AFTER_RAW_SUBDIVISIONS_RE.match(trailer)
+        if not (note or recovered):
+            continue
+        anchor = (
+            f"{citation['title']} USC {citation['sect']}"
+            f"{_normalize_subscripts(citation['sub'])}"
+        )
+        target = normalize_citation(anchor + (note or " note"))
+        note_subdivisions = target.partition(" note")[2]
+        after_citation = header[end + 1:]
+        trailing_groups = _RAW_SUBDIVISION.finditer(after_citation)
+        ambiguous = (
+            recovered
+            or end == len(header)
+            or _COORDINATED_OUTER_CITATION_RE.match(header, end + 1)
+            or (
+                trailer.startswith((",", ";"))
+                and _COORDINATED_CITATION_RE.match(trailer[1:].lstrip())
+            )
+            or (trailer not in ("", ".") and not trailer.startswith((",", ";")))
+            or any(
+                not (tokens := group[1].split()) or _LABEL_TOKEN_RE.fullmatch(tokens[0])
+                for group in trailing_groups
+            )
+        )
+        if ambiguous or not re.fullmatch(
+            rf"(?:\({SUBDIVISION_LABEL_PATTERN}\))*", header_subdivisions
         ):
-            warnings.append("coordinated citations in amendment header")
-            return f"unresolved:{section_with_subs}"
-        if trailer not in ("", ".") and not trailer.startswith((",", ";")):
-            warnings.append("unparsed text after USC citation in amendment header")
-            return f"unresolved:{section_with_subs}"
-        citation = m, end
-
-    if citation:
-        m, end = citation
-        target = f"{m['title']} USC {m['sect']}{_normalize_subscripts(m['sub'])}"
-        if not m["note"]:
+            warnings.append("unresolved subdivision or citation in note amendment header")
+        elif not header_subdivisions or note_subdivisions == header_subdivisions:
             return target
+        elif not note_subdivisions and header_subdivisions == leading_subdivisions:
+            return target + leading_subdivisions
+        else:
+            warnings.append("unresolved subdivision in note amendment header")
+        return target
+    direct = _CODE_SECTION_NOTE_RE.match(section_and_tail)
+    if direct:
+        authority = _resolve_target(header, direct["sect"], context_title, chain_title)
+        if authority and (code := re.match(r"(\d+) USC\b", authority)):
+            if direct["unresolved"]:
+                warnings.append("unresolved subdivision in note amendment header")
+            return normalize_citation(
+                f"{code[1]} USC {direct['sect']}{direct['sub']}{direct['note']}"
+            )
+    return None
 
-        if _HEADER_SUBDIVISION_RE.match(header_text, end + 1):
-            warnings.append("unresolved subdivision after USC note citation in amendment header")
-            return f"unresolved:{section_with_subs}"
 
-        note_target = normalize_citation(target + m["note"])
-        note_subdivisions = note_target.partition(" note")[2]
-        if not header_subdivisions or note_subdivisions == header_subdivisions:
-            return note_target
+def _resolve_target(
+    header_text: str, section_with_subs: str,
+    context_title: str | None = None, chain_title: str | None = None,
+) -> str | None:
+    """Apply the existing Code target priorities to a codified header."""
+    # Ignore editorial note cross-references nested inside a codified
+    # citation. The outer citation itself identifies the Code provision.
+    if _USC_NOTE_CITATION_RE.search(header_text):
+        outer = list(_usc_header_citations(header_text))
+        if outer:
+            citation, _ = outer[-1]
+            return f"{citation['title']} USC {citation['sect']}{_normalize_subscripts(citation['sub'])}"
 
-        # The USC subdivisions before `note` address its anchor. Session-law
-        # subdivisions named on the section need an explicit matching path.
-        # A leading qualifier can supply the path when it is the only scope.
-        if (
-            note_subdivisions
-            or header_subdivisions != leading_subdivisions
-            or not re.fullmatch(rf"(?:{_USC_SUBSCRIPT})+", leading_subdivisions)
-        ):
-            return f"unresolved:{section_with_subs}"
-        return note_target + leading_subdivisions
+    matches = list(_CODE_CITATION_RE.finditer(header_text))
+    if matches:
+        citation = matches[-1]
+        return f"{citation['title']} USC {citation['sect']}{_normalize_subscripts(citation['sub'])}"
 
     m = _TITLE_USC_DIRECT_RE.search(header_text)
     if m:
@@ -666,7 +753,6 @@ _SEP_RE = (
 _HEADER_SUBDIVISION = (
     rf"\s*\((?!\s*(?:\d{{1,2}}\s*{USC_ABBREVIATION_PATTERN}|relating\s+to\b|see\s+))[^)]*\)"
 )
-_HEADER_SUBDIVISION_RE = re.compile(_HEADER_SUBDIVISION, re.IGNORECASE)
 _HEADER_SECTION = rf"{USC_SECTION_PATTERN}(?:{_HEADER_SUBDIVISION})*"
 _BLOCK_HEADER_RE = re.compile(
     r"(?P<header>"
@@ -1265,30 +1351,17 @@ def _parse_item(item_text: str, base_target: str,
 #  Block parsing
 # ────────────────────────────────────────────────────────────────────
 
-def _find_block_end(text: str, start: int) -> int:
-    """Return the offset where this amendment block ends.
-
-    Block ends at the next "Section X ... is amended" header, the next
-    "SEC. N." top-level bill-section marker, or end of text.
-    """
-    # Section header for a new amendment block
-    next_hdr = _BLOCK_HEADER_RE.search(text, start)
-    # Top-level bill section header
-    next_sec = re.search(r"\n\s*SEC(?:TION)?\.\s+\d+\.", text[start:])
-    candidates = []
-    if next_hdr:
-        candidates.append(next_hdr.start())
-    if next_sec:
-        candidates.append(start + next_sec.start())
-    if not candidates:
-        return len(text)
-    return min(candidates)
+_BILL_SECTION_RE = re.compile(r"\n\s*SEC(?:TION)?\.\s+\d+\.")
 
 
-def _gather_headers(bill_text: str, search_text: str):
-    """Yield (match, section_with_subs, leading_subdivisions) for every header in
-    bill_text, from both bare ("Section X is amended") and prefixed
-    ("Subsection (Y) of section X is amended") patterns.
+def _find_block_end(text: str, start: int, next_header: int) -> int:
+    """Stop at the next amendment header or top-level bill-section marker."""
+    next_sec = _BILL_SECTION_RE.search(text, start, next_header)
+    return next_sec.start() if next_sec else next_header
+
+
+def _gather_headers(bill_text: str, search_text: str) -> list[tuple[re.Match[str], str, str]]:
+    """Find distinct headers in source order, preferring whole-act and prefixed forms.
 
     Also emits "whole-act amendment" pseudo-blocks for cases like
     "The Public Health Service Act is amended by adding at the end the
@@ -1296,7 +1369,13 @@ def _gather_headers(bill_text: str, search_text: str):
     have a corpus row to diff against (the act, as a whole, isn't a
     corpus citation; only its sections are).
     """
-    seen_starts: set[int] = set()
+    preferred: list[tuple[re.Match[str], str, str]] = []
+
+    def overlaps_preferred(candidate: re.Match[str]) -> bool:
+        return any(
+            candidate.start() < match.end() and match.start() < candidate.end()
+            for match, _, _ in preferred
+        )
 
     for m in _WHOLE_ACT_AMEND_RE.finditer(search_text):
         # Synthesize a section identifier from the act and (optional) title.
@@ -1305,13 +1384,14 @@ def _gather_headers(bill_text: str, search_text: str):
             sect = f"wholeact-title{title}"
         else:
             sect = "wholeact"
-        yield m, sect, ""
-        seen_starts.add(m.start())
+        preferred.append((m, sect, ""))
 
     # Prefixed first — its match starts BEFORE the bare "Section" keyword,
     # so by registering its position we suppress the bare regex's overlap.
     for m in _PREFIXED_BLOCK_HEADER_RE.finditer(search_text):
-        sect = _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")])
+        if overlaps_preferred(m):
+            continue
+        sect = bill_text[m.start("sect"):m.end("sect")]
         # Append subscripts in the order: section + l3 + l2 + l1.
         # English nesting reads deepest-first; in the citation, the
         # deepest level lands LAST.
@@ -1320,26 +1400,14 @@ def _gather_headers(bill_text: str, search_text: str):
             start, end = m.span(level)
             if start >= 0:
                 leading_subdivisions += f"({bill_text[start:end].strip()})"
-        yield m, sect + leading_subdivisions, leading_subdivisions
-        seen_starts.add(m.start())
-        # Also record the inner "Section X" position so the bare regex
-        # doesn't double-emit. Find the actual "section" keyword inside.
-        inner = re.search(r"(?-i:section|Section|SECTION)\s+\d", m.group(0))
-        if inner:
-            seen_starts.add(m.start() + inner.start())
+        preferred.append((m, sect, leading_subdivisions))
 
+    headers = preferred.copy()
     for m in _BLOCK_HEADER_RE.finditer(search_text):
-        if m.start() in seen_starts:
+        if overlaps_preferred(m):
             continue
-        # Check if this bare match is inside a prefixed match we've
-        # already emitted — if the start is within 80 chars after a
-        # seen start, skip it.
-        if any(0 < (m.start() - s) < 80 for s in seen_starts):
-            continue
-        # Skip if inside a whole-act amendment region.
-        if any(0 < (m.start() - s) < 300 for s in seen_starts):
-            continue
-        yield m, _normalize_subscripts(bill_text[m.start("sect"):m.end("sect")]), ""
+        headers.append((m, bill_text[m.start("sect"):m.end("sect")], ""))
+    return sorted(headers, key=lambda entry: entry[0].start())
 
 
 def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
@@ -1350,14 +1418,17 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
     chain_title: str | None = None
     note_header_end: int | None = None
     search_text = _header_search_text(bill_text)
-    for m, sect, leading_subdivisions in _gather_headers(bill_text, search_text):
+    headers = _gather_headers(bill_text, search_text)
+    starts = [m.start() for m, _, _ in headers[1:]] + [len(bill_text)]
+    for (m, sect, leading_subdivisions), next_header in zip(headers, starts):
         header = bill_text[m.start("header"):m.end("header")]
+        end = _find_block_end(search_text, m.end(), next_header)
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
         if sect.startswith("wholeact"):
             blocks.append(AmendmentBlock(
                 target=f"wholeact:{sect.replace('wholeact-', '').replace('wholeact','?')}",
-                raw=bill_text[m.start():_find_block_end(search_text, m.end())],
+                raw=bill_text[m.start():end],
                 parse_warnings=[],
             ))
             continue
@@ -1367,21 +1438,27 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         else:
             context_title = _scan_context_title(bill_text[:m.start()], bill_text)
         warnings: list[str] = []
-        target = _resolve_target(header, sect,
-                                 context_title=context_title,
-                                 chain_title=chain_title,
-                                 leading_subdivisions=leading_subdivisions,
-                                 warnings=warnings)
+        after_section = bill_text[m.end("sect"):m.end("header")]
+        section, raw_labels, malformed = _header_subdivisions(sect, after_section)
+        section += leading_subdivisions
+        target = _resolve_note_target(
+            header, sect + after_section, raw_labels + leading_subdivisions,
+            leading_subdivisions, warnings,
+            context_title=context_title, chain_title=chain_title,
+        )
+        if target is None and malformed:
+            warnings.append("malformed subdivision in amendment header")
+            target = f"unresolved:{_normalize_subscripts(sect) + leading_subdivisions}"
+        if target is None:
+            target = _resolve_target(header, section, context_title, chain_title)
         if target is None:
             if chain_context_start is not None:
                 warnings.append("could not resolve title reference after session-law note amendment")
             else:
-                target = _classify_non_usc(header, sect)
+                target = _classify_non_usc(header, section)
         unresolved = target is None or target.startswith("unresolved:")
         is_note = target is not None and is_session_law_note(target)
-        # An explicit note citation can interrupt the chain even when its
-        # subdivision could not be resolved.
-        if is_note or (unresolved and any(citation["note"] for citation, _ in _usc_header_citations(header))):
+        if is_note:
             chain_title = None
             note_header_end = m.end()
         elif target and (mt := re.match(r"(\d+)\s+USC\b", target)):
@@ -1391,12 +1468,11 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         if unresolved:
             # Couldn't resolve the citation. Record as a fully-unparsed block.
             blocks.append(AmendmentBlock(
-                target=target or f"unresolved:{sect}",
-                raw=bill_text[m.start():_find_block_end(search_text, m.end())],
+                target=target or f"unresolved:{section}",
+                raw=bill_text[m.start():end],
                 parse_warnings=warnings or ["could not resolve citation from header"],
             ))
             continue
-        end = _find_block_end(search_text, m.end())
         body = bill_text[m.end():end]
 
         # If the header itself says "is amended to read as follows: ___",
@@ -1410,6 +1486,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
                     operations=[Op(kind="amend-to-read", target=target,
                                    payload=payload, raw=body[:200])],
                     raw=bill_text[m.start():end],
+                    parse_warnings=warnings,
                 ))
                 continue
             warnings.append("amend-to-read without parseable payload")
@@ -1454,34 +1531,12 @@ def _slice_for(target: str, body: str) -> tuple[str, tuple[int, int]] | None:
     return None
 
 
-_NOTE_LABEL = rf"\([ \t]*{SUBDIVISION_LABEL_PATTERN}[ \t]*\)"
-_NOTE_LABEL_RE = re.compile(_NOTE_LABEL)
-_NEXT_NOTE_BOUNDARY_RE = re.compile(rf"[ \t]*\r?\n(?:[ \t]*\r?\n)*{_NOTE_LABEL}")
+def is_note_edit_target(target: str) -> bool:
+    """Recognize note citations and explicit corpus paths to session laws."""
+    return is_session_law_note(target) or is_corpus_note_path(target)
 
 
-def _note_span_has_boundary(body: str, span: tuple[int, int],
-                            target_path: str | None, enclosing_path: str | None) -> bool:
-    """Corroborate an exact row with a literal label chain on its own line."""
-    if not target_path or not enclosing_path or not target_path.startswith(enclosing_path + "/"):
-        return False
-    labels = target_path[len(enclosing_path) + 1:].split("/")
-    label_patterns = [rf"\([ \t]*{re.escape(label)}[ \t]*\)[ \t]*" for label in labels]
-    prefix = "".join(label_patterns[:-1])
-    boundary = re.compile(rf"{prefix}(?P<label>{label_patterns[-1]})")
-    start, end = span
-    line_start = body.rfind("\n", 0, start) + 1
-    match = boundary.match(body, line_start)
-    if not match or start not in (match.start("label"), match.end()):
-        return False
-    # A marker inside the matched row could close its scope. Establish
-    # the end via an explicit boundary too, without inferring hierarchy.
-    if end <= match.end() or _NOTE_LABEL_RE.search(body, match.end(), end):
-        return False
-    return not body[end:].strip() or _NEXT_NOTE_BOUNDARY_RE.match(body, end) is not None
-
-
-def _corpus_span(target: str, body: str, resolve_scope, *,
-                 enclosing_path: str | None = None) -> tuple[int, int] | None:
+def _corpus_span(target: str, body: str, resolve_scope) -> tuple[int, int] | None:
     """Locate `target`'s scope in `body` using corpus as the authority.
 
     axiom-corpus stores subsections and paragraphs as their own rows
@@ -1491,8 +1546,7 @@ def _corpus_span(target: str, body: str, resolve_scope, *,
     the block text.
 
     The match must be unique: corpus text appearing twice in the parent
-    means we cannot say which copy the amendment means. In a note, the
-    enclosing revision must also place the matched text at its own label.
+    means we cannot say which copy the amendment means.
     """
     if resolve_scope is None:
         return None
@@ -1506,13 +1560,8 @@ def _corpus_span(target: str, body: str, resolve_scope, *,
         return None
     if not scope_text or not scope_text.strip():
         return None
-    note_target = is_session_law_note(target)
-    spans = _norm_spans(body, scope_text, bounded=note_target)
-    if len(spans) != 1:
-        return None
-    if note_target and not _note_span_has_boundary(body, spans[0], citation_to_path(target), enclosing_path):
-        return None
-    return spans[0]
+    spans = _norm_spans(body, scope_text, bounded=False)
+    return spans[0] if len(spans) == 1 else None
 
 
 def _resolve_strike(op: Op, work_text: str, payload: str, *,
@@ -1560,7 +1609,6 @@ def apply_op(op: Op, body: str, block_target: str, *,
              resolve_scope=None, body_is_exact: bool = True,
              block_scope_source: str = "block",
              body_scope_path: str | None = None,
-             note_locations: dict[str, tuple[int, int]] | None = None,
              ) -> tuple[str, bool, str]:
     """Apply a single Op to ``body`` (the text covering ``block_target``).
 
@@ -1568,7 +1616,8 @@ def apply_op(op: Op, body: str, block_target: str, *,
     when applied=False so the UI can show "couldn't apply this op
     because needle not found" rather than dropping silently.
 
-    Scope is established corpus-first. `resolve_scope(citation) -> str |
+    Note operations are recorded for review before any text lookup.
+    Codified scope is established corpus-first. `resolve_scope(citation) -> str |
     None` returns the body of the EXACT corpus row for a citation (never
     an ancestor); corpus stores subsections and paragraphs as addressable
     rows, so for those levels the scope is a lookup rather than a guess.
@@ -1582,56 +1631,29 @@ def apply_op(op: Op, body: str, block_target: str, *,
     applied against the whole ancestor: that is how an edit aimed at
     subsection (b) lands in subsection (a).
     """
+    prior_scope_path = op.scope_path
+    op.scope_source = ""
+    op.scope_path = None
+    if (is_note_edit_target(op.target) or is_note_edit_target(block_target)
+            or is_corpus_note_path(body_scope_path or "")
+            or is_corpus_note_path(prior_scope_path or "")):
+        return body, False, NOTE_EDIT_REVIEW_REASON
+
     sub_offsets: tuple[int, int] | None = None
     work_text = body
     scope_unresolved = False
-    op.scope_source = ""
-    op.scope_path = None
-    target_path = citation_to_path(op.target)
-    block_path = citation_to_path(block_target)
-    note_target = is_session_law_note(op.target)
-    note_block = is_session_law_note(block_target)
-    if note_target or note_block:
-        # A note operation cannot borrow proof from its codified anchor,
-        # another note or a sibling scope.
-        if not (note_target and note_block and target_path and block_path
-                and (target_path == block_path
-                     or is_ancestor(normalize_citation(block_target),
-                                    normalize_citation(op.target)))):
-            return body, False, f"cannot establish note scope for {op.target}"
-        if body_scope_path is not None and not any(
-            body_scope_path in corpus_path_aliases(path)
-            for path in (block_path, *_parent_paths(block_path))
-        ):
-            return body, False, f"incompatible corpus path for {block_target}"
-
-    same_target = op.target == block_target or (
-        note_target and target_path == block_path
-    )
-    if not same_target:
-        if note_target and note_locations is not None:
-            # Established in the original corpus body before any edit.
-            # Never search mutated text for the old corpus row anew.
-            span = note_locations.get(target_path)
-        else:
-            enclosing_path = None
-            if note_target and body_is_exact and block_scope_source in ("block", "corpus") and (
-                body_scope_path is None or body_scope_path in corpus_path_aliases(block_path)
-            ):
-                enclosing_path = block_path
-            span = _corpus_span(op.target, body, resolve_scope, enclosing_path=enclosing_path)
+    if op.target != block_target:
+        span = _corpus_span(op.target, body, resolve_scope)
         if span is not None:
             op.scope_source = "corpus"
-            op.scope_path = target_path
+            op.scope_path = citation_to_path(op.target)
             work_text, sub_offsets = body[span[0]:span[1]], span
         else:
-            # Grammar-proven note slicing is deferred. A unique needle in
-            # unverified enclosing prose is not proof of note scope.
-            sliced = None if note_target else _slice_for(op.target, body)
+            sliced = _slice_for(op.target, body)
             if sliced is not None:
                 op.scope_source = "sliced"
                 work_text, sub_offsets = sliced
-            elif is_session_law_note(op.target) or op.kind not in ("strike-insert", "strike"):
+            elif op.kind not in ("strike-insert", "strike"):
                 return body, False, (
                     f"couldn't locate {op.target} within {block_target}"
                 )
@@ -1641,13 +1663,7 @@ def apply_op(op: Op, body: str, block_target: str, *,
                 scope_unresolved = True
     else:
         op.scope_source = block_scope_source if body_is_exact else "ancestor"
-        if note_target and body_scope_path is not None and (
-            body_scope_path not in corpus_path_aliases(target_path)
-        ):
-            return body, False, f"cannot establish exact corpus path for {op.target}"
-        if not body_is_exact or (
-            note_target and block_scope_source not in ("block", "corpus")
-        ):
+        if not body_is_exact:
             # `body` is a wider section corpus fell back to, and neither
             # corpus nor the slicer could find this block's own text
             # inside it. A unique match is NOT enough here: the one
@@ -1659,7 +1675,7 @@ def apply_op(op: Op, body: str, block_target: str, *,
                 f"apply {op.kind} against a scope we cannot delimit"
             )
         if block_scope_source in ("block", "corpus"):
-            op.scope_path = body_scope_path or block_path
+            op.scope_path = body_scope_path or citation_to_path(block_target)
 
     if op.kind in ("strike-insert", "strike"):
         payload = op.payload if op.kind == "strike-insert" else ""
@@ -1743,48 +1759,22 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
         after_text=None,
     )
 
-    # Narrow to the block's own target. When corpus already handed us
-    # that exact row there is nothing to narrow; otherwise try corpus
-    # for the row, then the marker heuristics.
+    # Show note corpus facts as fetched. For a codified ancestor, try the
+    # exact corpus row, then marker heuristics to narrow the block's text.
     block_path = citation_to_path(block.target)
-    note_block = is_session_law_note(block.target)
-    if note_block and body_scope_path is not None and (
-        not block_path or not any(
-            body_scope_path in corpus_path_aliases(path)
-            for path in (block_path, *_parent_paths(block_path))
-        )
-    ):
-        out.before_text = out.after_text = corpus_body
-        warning = f"incompatible corpus path for {block.target}; refusing note edits"
-        out.notes.append(warning)
-        for op in block.operations:
-            op.scope_source = ""
-            op.scope_path = None
-            out.unapplied.append((op, warning))
-        return out
-    if note_block and body_is_exact and (
-        not block_path or (body_scope_path is not None
-                           and body_scope_path not in corpus_path_aliases(block_path))
-    ):
-        body_is_exact = False
+    note_block = is_note_edit_target(block.target) or is_corpus_note_path(body_scope_path or "")
     block_scope_source = "block" if body_is_exact else "ancestor"
     block_scope_path = (body_scope_path or block_path) if body_is_exact else None
-    if body_is_exact:
+    if body_is_exact or note_block:
         block_slice = corpus_body
     else:
-        enclosing_path = None
-        if note_block and block_path and body_scope_path is not None:
-            enclosing_path = next((
-                path for path in _parent_paths(block_path)
-                if body_scope_path in corpus_path_aliases(path)
-            ), None)
-        span = _corpus_span(block.target, corpus_body, resolve_scope, enclosing_path=enclosing_path)
+        span = _corpus_span(block.target, corpus_body, resolve_scope)
         if span is not None:
             block_slice = corpus_body[span[0]:span[1]]
             block_scope_source = "corpus"
             block_scope_path = block_path
         else:
-            sliced = None if note_block else slice_for_target(corpus_body, block.target)
+            sliced = slice_for_target(corpus_body, block.target)
             if sliced and sliced[0]:
                 block_slice = sliced[0]
                 block_scope_source = "sliced"
@@ -1796,42 +1786,13 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
                 # Show the enclosing text and let apply_op establish
                 # whether it can locate the target scope.
                 block_slice = corpus_body
-                if note_block:
-                    out.notes.append(f"couldn't locate {block.target} at its boundary in the enclosing note")
-                else:
-                    out.notes.append(
-                        f"corpus has no row for {block.target}; showing the "
-                        f"enclosing section"
-                    )
+                out.notes.append(
+                    f"corpus has no row for {block.target}; showing the "
+                    f"enclosing section"
+                )
     out.before_text = block_slice
     out.block_scope_source = block_scope_source
     out.block_scope_path = block_scope_path
-
-    # Locate every note child against the original text, before edits.
-    # A second edit to the same child must use the updated interval even
-    # if its original text no longer appears (or now appears elsewhere).
-    note_locations: dict[str, tuple[int, int]] = {}
-    if note_block and block_scope_path:
-        for op in block.operations:
-            path = citation_to_path(op.target)
-            if (path and path != block_path and path not in note_locations
-                    and is_ancestor(normalize_citation(block.target),
-                                    normalize_citation(op.target))):
-                span = _corpus_span(op.target, block_slice, resolve_scope, enclosing_path=block_path)
-                if span is not None:
-                    note_locations[path] = span
-        # Contradictory sibling rows cannot establish exact locations.
-        conflicting = set()
-        for path, (start, end) in note_locations.items():
-            for other, (other_start, other_end) in note_locations.items():
-                if (path != other and start < other_end and other_start < end
-                        and not (other.startswith(path + "/") and
-                                 start <= other_start <= other_end <= end)
-                        and not (path.startswith(other + "/") and
-                                 other_start <= start <= end <= other_end)):
-                    conflicting.update((path, other))
-        for path in conflicting:
-            note_locations.pop(path)
 
     current = block_slice
     for op in block.operations:
@@ -1839,29 +1800,10 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
             op, current, block.target,
             resolve_scope=resolve_scope, body_is_exact=block_scope_source != "ancestor",
             block_scope_source=block_scope_source,
-            body_scope_path=block_scope_path, note_locations=note_locations,
+            body_scope_path=body_scope_path if note_block else block_scope_path,
         )
         if ok:
             out.applied.append(op)
-            if note_block:
-                path = citation_to_path(op.target)
-                start, end = note_locations.get(path, (0, len(current)))
-                if new_current != current:
-                    delta = len(new_current) - len(current)
-                    for other, (lo, hi) in list(note_locations.items()):
-                        if other == path:
-                            note_locations[other] = (lo, hi + delta)
-                        elif hi <= start:
-                            continue
-                        elif lo >= end:
-                            note_locations[other] = (lo + delta, hi + delta)
-                        elif (path and path.startswith(other + "/")
-                              and lo <= start <= end <= hi):
-                            note_locations[other] = (lo, hi + delta)
-                        else:
-                            # An edit to an enclosing scope may replace a
-                            # child. Do not reuse that child's old location.
-                            del note_locations[other]
             current = new_current
         else:
             out.unapplied.append((op, note))

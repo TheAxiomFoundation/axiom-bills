@@ -26,6 +26,7 @@ from .citations import NUMBERED_SECTION_PATTERN, SUBDIVISION_LABEL_PATTERN, USC_
 
 
 ADDITIVE_OP_KINDS = {"add-end", "insert-after", "insert-before"}
+NOTE_EDIT_REVIEW_REASON = "note edits are review-only until note scope is grammar-proven"
 
 # Consume repeated terminal dots in the same pass as the abbreviation.
 USC_ABBREVIATION_PATTERN = r"U\.?\s*S\.?\s*C\.*"

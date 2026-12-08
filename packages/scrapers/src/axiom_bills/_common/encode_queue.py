@@ -36,7 +36,6 @@ a queue run can produce the post-enactment encoding.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sqlite3
@@ -48,6 +47,7 @@ from collections import deque
 from pathlib import Path
 
 from .db import DEFAULT_DB
+from .section_preservation import read_stored_payload, variant_scope_needs_review
 from .variants import SUPERSEDED_MARKER
 
 
@@ -91,12 +91,6 @@ def _corpus_path_map(conn: sqlite3.Connection) -> dict[str, str]:
     return out
 
 
-def _diffs_payload(raw) -> dict:
-    if not raw:
-        return {}
-    return json.loads(raw) if isinstance(raw, str) else raw
-
-
 def _candidates_needs_new_encoding(
     conn: sqlite3.Connection, jurisdiction: str | None,
 ) -> list[tuple[str, str, str]]:
@@ -112,7 +106,10 @@ def _candidates_needs_new_encoding(
         f"SELECT id, diffs FROM bills WHERE {' AND '.join(where)}", params,
     ).fetchall():
         seen: set[str] = set()
-        for section in _diffs_payload(bill["diffs"]).get("sections", []):
+        payload = read_stored_payload(conn, bill["id"], bill["diffs"])
+        for section in payload.get("sections", []):
+            if section.get("scope_review"):
+                continue
             if not section.get("encoding_backlog"):
                 continue
             citation = section.get("citation")
@@ -139,7 +136,7 @@ def _candidates_stale_variants(
     out: list[tuple[str, str, str]] = []
     for row in conn.execute(
         f"""
-        SELECT DISTINCT v.bill_id, e.citation
+        SELECT DISTINCT v.bill_id, e.citation, v.file_path, b.diffs
           FROM rule_variants v
           JOIN bills b ON b.id = v.bill_id
           JOIN axiom_encodings e ON e.id = v.encoding_id
@@ -147,7 +144,9 @@ def _candidates_stale_variants(
         """,
         params,
     ).fetchall():
-        out.append((row["bill_id"], row["citation"], REASON_STALE_VARIANT))
+        payload = read_stored_payload(conn, row["bill_id"], row["diffs"])
+        if not variant_scope_needs_review(payload, row["citation"], row["file_path"]):
+            out.append((row["bill_id"], row["citation"], REASON_STALE_VARIANT))
     return out
 
 
@@ -171,7 +170,10 @@ def _candidates_enacted_touches(
         f"SELECT id, diffs FROM bills WHERE {' AND '.join(where)}", params,
     ).fetchall():
         seen: set[str] = set()
-        for section in _diffs_payload(bill["diffs"]).get("sections", []):
+        payload = read_stored_payload(conn, bill["id"], bill["diffs"])
+        for section in payload.get("sections", []):
+            if section.get("scope_review"):
+                continue
             encoding = section.get("encoding")
             has_ops = bool(
                 (section.get("applied_ops") or [])

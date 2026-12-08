@@ -119,7 +119,10 @@ def test_title_lookup_keeps_matching_rule(conn):
 
     result = _execute_lookup(conn, None, "lookup_rules", {"citation": "26 U.S.C."})
     (encoding,) = json.loads(result)
-    assert [rule["name"] for rule in encoding["rules"]] == ["eligibility"]
+    assert [rule["name"] for rule in encoding["rules"]] == [
+        "eligibility",
+        "other_title",
+    ]
 
 
 @given(title=st.integers(1, 50), section=st.integers(1, 9999))
@@ -149,9 +152,7 @@ def test_lookup_does_not_use_codified_section_for_session_law_note(conn, tool, m
 
 
 @pytest.mark.parametrize("provenance", ["atom", "module"])
-def test_resolve_rules_filters_session_law_provenance_for_codified_lookup(
-    conn, provenance
-):
+def test_codified_lookup_keeps_all_indexed_rule_provenance(conn, provenance):
     _index_encoding(conn, "statutes/26/32.yaml")
     conn.executemany(
         "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
@@ -175,19 +176,17 @@ def test_resolve_rules_filters_session_law_provenance_for_codified_lookup(
             [(path, rule) for rule, path in paths],
         )
 
-    (encoding,) = json.loads(_resolve_rules(conn, None, "26 USC 32"))
-    assert [rule["name"] for rule in encoding["rules"]] == ["codified_rule"]
-
-    (encoding,) = json.loads(_resolve_rules(conn, None, "statutes/26/32.yaml"))
-    assert {rule["name"] for rule in encoding["rules"]} == {
-        "codified_rule",
-        "session_law_rule",
-        "note_rule",
-    }
+    for query in ("26 USC 32", "statutes/26/32.yaml"):
+        (encoding,) = json.loads(_resolve_rules(conn, None, query))
+        assert {rule["name"] for rule in encoding["rules"]} == {
+            "codified_rule",
+            "session_law_rule",
+            "note_rule",
+        }
 
 
 @pytest.mark.parametrize("provenance", ["atom", "module"])
-def test_resolve_rules_filters_sibling_codified_proof_paths(conn, provenance):
+def test_codified_lookup_returns_all_indexed_sibling_rule_proofs(conn, provenance):
     _index_encoding(conn, "statutes/26/32.yaml")
     paths = {
         "section_rule": "us/statute/26/32",
@@ -216,10 +215,11 @@ def test_resolve_rules_filters_sibling_codified_proof_paths(conn, provenance):
     assert {rule["name"] for rule in encoding["rules"]} == {
         "section_rule",
         "requested_rule",
+        "sibling_rule",
     }
 
 
-def test_resolve_rules_filters_sibling_cfr_part_proof(conn):
+def test_cfr_part_lookup_returns_the_whole_indexed_file(conn):
     _index_encoding(conn, "regulations/7-cfr/273/3.yaml")
     conn.execute(
         "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
@@ -232,7 +232,8 @@ def test_resolve_rules_filters_sibling_cfr_part_proof(conn):
 
     for citation in ("7 CFR 273.3", "7 CFR 273"):
         (encoding,) = json.loads(_resolve_rules(conn, None, citation))
-        assert encoding["rules"] == [], citation
+        (rule,) = encoding["rules"]
+        assert rule["atoms"][0]["corpus_citation_path"] == "us/regulation/7/274/1"
 
 
 @given(title=st.integers(1, 50), part=st.integers(1, 9999), section=st.integers(1, 999))
@@ -252,7 +253,7 @@ def test_cfr_part_rule_scope_requires_compatible_proof(title, part, section):
         assert not rule_scope_matches(citation, source, [path])
 
 
-def test_resolve_rules_filters_sibling_rule_scopes_within_an_encoding(conn):
+def test_codified_lookup_returns_all_indexed_sibling_rule_sources(conn):
     _index_encoding(conn, "statutes/26/32.yaml")
     conn.executemany(
         "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
@@ -268,10 +269,11 @@ def test_resolve_rules_filters_sibling_rule_scopes_within_an_encoding(conn):
     assert {rule["name"] for rule in encoding["rules"]} == {
         "parent_rule",
         "descendant_rule",
+        "sibling_rule",
     }
 
 
-def test_scoped_rule_lookup_omits_full_file_variant_for_mixed_scopes(conn):
+def test_codified_lookup_returns_variant_for_mixed_scopes(conn):
     for migration in ("007_rule_variants.sql", "008_rule_variant_provenance.sql"):
         conn.executescript((MIGRATIONS / migration).read_text())
     file_path = "statutes/26/32.yaml"
@@ -294,16 +296,16 @@ def test_scoped_rule_lookup_omits_full_file_variant_for_mixed_scopes(conn):
         (file_path, patched_yaml),
     )
 
-    (scoped,) = json.loads(_resolve_rules(conn, "b1", "26 USC 32(a)"))
-    assert [rule["name"] for rule in scoped["rules"]] == ["requested_rule"]
-    assert "bill_variant" not in scoped
+    for query in ("26 USC 32(a)", file_path, "26 USC 32"):
+        (encoding,) = json.loads(_resolve_rules(conn, "b1", query))
+        assert [rule["name"] for rule in encoding["rules"]] == [
+            "requested_rule",
+            "sibling_rule",
+        ]
+        assert encoding["bill_variant"]["patched_yaml"] == patched_yaml
 
-    for full_query in (file_path, "26 USC 32"):
-        (full,) = json.loads(_resolve_rules(conn, "b1", full_query))
-        assert full["bill_variant"]["patched_yaml"] == patched_yaml
 
-
-def test_lookup_refuses_sibling_atom_inside_a_rule(conn):
+def test_codified_lookup_returns_sibling_atoms_inside_a_rule(conn):
     for migration in ("007_rule_variants.sql", "008_rule_variant_provenance.sql"):
         conn.executescript((MIGRATIONS / migration).read_text())
     file_path = "statutes/26/32.yaml"
@@ -330,18 +332,14 @@ def test_lookup_refuses_sibling_atom_inside_a_rule(conn):
         (file_path, patched_yaml),
     )
 
-    (encoding,) = json.loads(_resolve_rules(conn, "b1", "26 USC 32(a)"))
-    (rule,) = encoding["rules"]
-    assert [atom["path"] for atom in rule["atoms"]] == ["description"]
-    assert "bill_variant" not in encoding
-
-    for full_query in (file_path, "26 USC 32"):
-        (full,) = json.loads(_resolve_rules(conn, "b1", full_query))
-        assert {atom["path"] for atom in full["rules"][0]["atoms"]} == {
+    for query in ("26 USC 32(a)", file_path, "26 USC 32"):
+        (encoding,) = json.loads(_resolve_rules(conn, "b1", query))
+        (rule,) = encoding["rules"]
+        assert {atom["path"] for atom in rule["atoms"]} == {
             "description",
             "versions[0].formula",
         }
-        assert full["bill_variant"]["patched_yaml"] == patched_yaml
+        assert encoding["bill_variant"]["patched_yaml"] == patched_yaml
 
 
 @pytest.mark.parametrize(
@@ -477,7 +475,7 @@ def test_lookup_rejects_raw_invalid_subdivision_before_normalization(conn, tool,
         assert encoding["citation"] == "7 CFR 273.3"
 
 
-def test_note_citation_rule_lookup_waits_for_matched_atom_proof(conn):
+def test_note_rule_lookup_waits_for_matched_atom_proof(conn):
     """The file can be identified, but note rules and whole-file YAML are gated."""
     for migration in ("007_rule_variants.sql", "008_rule_variant_provenance.sql"):
         conn.executescript((MIGRATIONS / migration).read_text())
@@ -504,12 +502,23 @@ def test_note_citation_rule_lookup_waits_for_matched_atom_proof(conn):
         (file_path,),
     )
 
-    (encoding,) = json.loads(_resolve_rules(conn, "b1", "26 USC 33 note(a)"))
-    assert encoding["rules"] == []
-    assert "bill_variant" not in encoding
-    assert "matched atom" in encoding["warning"]
+    for query in ("26 USC 33 note(a)", file_path):
+        (encoding,) = json.loads(_resolve_rules(conn, "b1", query))
+        assert encoding["rules"] == []
+        assert "bill_variant" not in encoding
+        assert "matched atom" in encoding["warning"]
 
-    # A caller explicitly asking for the file is not requesting scoped proof.
-    (encoding,) = json.loads(_resolve_rules(conn, "b1", file_path))
-    assert encoding["rules"][0]["name"] == "cap"
-    assert encoding["bill_variant"]["patched_yaml"] == "rules: [{name: cap}]"
+
+def test_note_review_context_gates_rule_tools_even_for_codified_file(conn):
+    file_path = "statutes/26/32.yaml"
+    _index_encoding(conn, file_path)
+    tool_input = {"citation": file_path}
+
+    assert json.loads(_execute_lookup(conn, "b1", "lookup_rules", tool_input))
+    assert "review-only" in _execute_lookup(
+        conn,
+        "b1",
+        "lookup_rules",
+        tool_input,
+        review_only=True,
+    )

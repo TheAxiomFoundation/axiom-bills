@@ -28,8 +28,20 @@ export function BillDiffs({ billId }: { billId: string }) {
   const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
-    api.billDiffs(billId).then(setData).catch(() => setErr(true));
-    api.billVariants(billId).then(setVariants).catch(() => { /* variants are optional */ });
+    let current = true;
+    setData(null);
+    setVariants([]);
+    setErr(false);
+    api.billDiffs(billId).then((diffs) => {
+      if (!current) return;
+      setData(diffs);
+      api.billVariants(billId, diffs).then((rows) => {
+        if (current) setVariants(rows);
+      }).catch(() => { /* variants are optional */ });
+    }).catch(() => {
+      if (current) setErr(true);
+    });
+    return () => { current = false; };
   }, [billId]);
 
   if (err) return null;
@@ -51,7 +63,9 @@ export function BillDiffs({ billId }: { billId: string }) {
   }
 
   // Tabs only for sections where we have *something* to show.
-  const candidates = data.sections.filter((s) => s.in_corpus || s.encoding);
+  const candidates = data.sections.filter(
+    (s) => s.in_corpus || s.encoding || s.unapplied_ops.some((op) => op.note),
+  );
   // Heuristic: a "touched" section has amendment language we detected
   // (applied or unapplied ops) OR an encoding match. A pure citation
   // with neither is just a reference — most multi-statute bills hit

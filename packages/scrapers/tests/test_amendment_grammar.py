@@ -193,10 +193,87 @@ def test_unresolved_note_does_not_preserve_chain_title():
     )
     first, note, chained = parse_bill_amendments(text)
     assert first.target == "7 USC 12"
-    assert note.target == "unresolved:101(a)"
+    assert note.target == "26 USC 32 note"
+    assert [op.target for op in note.operations] == [note.target]
+    assert note.parse_warnings
     assert chained.target == "unresolved:33"
     assert chained.operations == []
     assert chained.parse_warnings
+
+
+@pytest.mark.parametrize(("prefix", "spacer"), [
+    ("Section", ""),
+    ("Subsection (a) of Section", ""),
+    ("Subsection (a) of Section", "The demonstration heading establishes the Code context.\n" * 6),
+])
+def test_note_headers_clear_the_chain_in_source_order(prefix, spacer):
+    text = (
+        "Section 12 of title 7, United States Code, is amended by striking ``first''.\n"
+        f"{prefix} 101 of the Example Act (26 U.S.C. 32 note) "
+        "is amended by striking ``second''.\n"
+        "Amendment of title 26, United States Code.\n"
+        + spacer
+        + "Section 33 of such title is amended by striking ``third''."
+    )
+    blocks = parse_bill_amendments(text)
+    assert [block.target for block in blocks] == [
+        "7 USC 12",
+        "26 USC 32 note" + ("(a)" if prefix.startswith("Subsection") else ""),
+        "26 USC 33",
+    ]
+    assert [op.needle for block in blocks for op in block.operations] == [
+        "first", "second", "third"
+    ]
+
+
+def test_overlapping_bare_match_does_not_duplicate_prefixed_header():
+    text = (
+        "Section 12 concerns the revision that follows.\n"
+        "Subsection (a) of section 101 of the Example Act (26 U.S.C. 32 note) "
+        "is amended by striking ``old rate''."
+    )
+    (block,) = parse_bill_amendments(text)
+    assert block.raw.startswith("Subsection (a)")
+    assert [op.target for op in block.operations] == ["26 USC 32 note(a)"]
+
+
+@pytest.mark.parametrize("caption", ["relating to the earned income credit", "earned income credit", "bad label"])
+def test_codified_captions_keep_section_scope(caption):
+    text = (
+        f"Section 32 ({caption}) of the Internal Revenue Code of 1986 "
+        "is amended by striking ``old rate'' and inserting ``new rate''."
+    )
+    block, = parse_bill_amendments(text)
+    op, = block.operations
+    assert (op.target, op.kind, op.needle, op.payload) == (
+        "26 USC 32", "strike-insert", "old rate", "new rate"
+    )
+
+
+@pytest.mark.parametrize("header", [
+    "Subsection () of Section 101 of the Example Act (26 U.S.C. 32 note)",
+    "Section 101 (26 U.S.C. 32 note) (a b)",
+    "Section 101 (26 U.S.C. 32 note) (relating to the special credit) (a b)",
+])
+def test_malformed_note_header_records_a_review_operation(header):
+    block, = parse_bill_amendments(header + " is amended by striking ``old rate''.")
+    op, = block.operations
+    assert (op.target, op.kind, op.needle) == ("26 USC 32 note", "strike", "old rate")
+    assert block.parse_warnings
+
+
+@pytest.mark.parametrize("header", [
+    "Section 101 (unfinished subdivision of the Example Act (26 U.S.C. 32 note)",
+    "Section 101 of the Example Act (26 U.S.C. 32 note",
+    "Section 32 note of title 26, United States Code,",
+    "Section 32 note of the Internal Revenue Code of 1986",
+    "Section 32 (a b) note of title 26, United States Code,",
+    "Section 101 of the Example Act (7 U.S.C. 40, and 26 U.S.C. 32 note)",
+])
+def test_note_citation_survives_unbalanced_or_mixed_header(header):
+    block, = parse_bill_amendments(header + " is amended by striking ``old rate''.")
+    assert block.target == "26 USC 32 note"
+    assert [op.target for op in block.operations] == [block.target]
 
 
 def test_multi_letter_hyphenated_section():
@@ -255,15 +332,15 @@ def test_hyphenated_usc_note_section():
     assert block.operations[0].target == block.target
 
 
-def test_ambiguous_hyphenated_usc_note_section_is_unresolved():
+def test_ambiguous_hyphenated_usc_note_section_is_recorded_for_review():
     text = (
         "Section 2201(e) of the Water Infrastructure Improvements for the "
         "Nation Act (42 U.S.C. 300j-12 note) is amended by striking ``X'' "
         "and inserting ``Y''."
     )
     (block,) = parse_bill_amendments(text)
-    assert block.target == "unresolved:2201(e)"
-    assert not block.operations
+    assert block.target == "42 USC 300j-12 note"
+    assert [op.target for op in block.operations] == [block.target]
     assert block.parse_warnings
 
 
@@ -271,15 +348,24 @@ def test_ambiguous_hyphenated_usc_note_section_is_unresolved():
 @pytest.mark.parametrize("separator", ["", " "], ids=["attached", "spaced"])
 @pytest.mark.parametrize("label", ["a b", "bad label"])
 @pytest.mark.parametrize("citation", ["42 U.S.C. 123 note", "42 U.S.C. 123"])
-def test_malformed_header_subdivision_refuses_broader_citation(prefix, separator, label, citation):
+def test_header_parenthetical_scope(prefix, separator, label, citation):
     text = (
         f"{prefix} 3{separator}({label}) of the Example Act ({citation}) "
         "is amended by striking ``old rate'' and inserting ``new rate''."
     )
     (block,) = parse_bill_amendments(text)
-    assert block.target.startswith("unresolved:3")
-    assert block.operations == []
-    assert "malformed subdivision in amendment header" in block.parse_warnings
+    if citation.endswith(" note"):
+        assert block.target == "42 USC 123 note"
+        assert [op.target for op in block.operations] == [block.target]
+        assert block.parse_warnings
+    elif label == "bad label":
+        assert block.target == "42 USC 123"
+        assert [op.target for op in block.operations] == [block.target]
+        assert not block.parse_warnings
+    else:
+        assert block.target.startswith("unresolved:3")
+        assert block.operations == []
+        assert "malformed subdivision in amendment header" in block.parse_warnings
 
 
 @pytest.mark.parametrize("header", [
@@ -290,11 +376,11 @@ def test_malformed_header_subdivision_refuses_broader_citation(prefix, separator
 @given(label=st.sampled_from(("", " ", "a b", "1 - 2")))
 @example(label="")
 @example(label="a b")
-def test_malformed_header_stays_unapplied(header, label):
+def test_malformed_note_header_keeps_its_operation(header, label):
     text = header.format(label=label) + " is amended by striking ``old rate''."
     (block,) = parse_bill_amendments(text)
-    assert block.target.startswith("unresolved:101")
-    assert block.operations == []
+    assert block.target == "26 USC 32 note"
+    assert [op.target for op in block.operations] == [block.target]
     assert block.parse_warnings
 
 
@@ -370,29 +456,29 @@ def test_explicit_usc_note_uses_dedicated_corpus_path():
 
 
 @pytest.mark.parametrize(("section", "note"), [("101", "note(2)"), ("101(a)", "note")])
-def test_prefixed_note_header_with_ambiguous_subdivisions_is_unresolved(section, note):
+def test_prefixed_note_header_with_ambiguous_subdivisions_is_recorded(section, note):
     text = (
         f"Paragraph (1) of section {section} of the Example Act (26 U.S.C. 32 {note}) "
         "is amended to read as follows: ``(1) Revised amount.''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target.startswith("unresolved:")
-    assert block.operations == []
+    assert block.target == f"26 USC 32 {note}"
+    assert [op.target for op in block.operations] == [block.target]
     assert block.parse_warnings
 
 
 @pytest.mark.parametrize("section", ["101(a)", "101 (a)"])
 @pytest.mark.parametrize("note", ["note", "note(b)", "note(a)(1)"])
-def test_bare_note_header_with_ambiguous_subdivisions_is_unresolved(section, note):
+def test_bare_note_header_with_ambiguous_subdivisions_is_recorded(section, note):
     text = (
         f"Section {section} of the Example Act (26 U.S.C. 32 {note}) "
         "is amended by striking ``old rate''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target == "unresolved:101(a)"
-    assert block.operations == []
+    assert block.target == f"26 USC 32 {note}"
+    assert [op.target for op in block.operations] == [block.target]
     assert block.parse_warnings
 
 
@@ -469,76 +555,80 @@ def test_editorial_punctuation_preserves_leading_citation(separator, section):
 @pytest.mark.parametrize("trailer", [
     ", and (b)", "; or (b)", ", and 26 U.S.C. 33", "; and also (b)",
 ])
-def test_coordinated_usc_citation_is_unresolved(trailer):
+def test_coordinated_usc_citation_keeps_main_unscoped_target(trailer):
     text = (
         f"Section 101 of the Example Act (26 U.S.C. 32(a){trailer}) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target.startswith("unresolved:")
-    assert block.operations == []
-    assert block.parse_warnings
+    assert block.target == "unscoped:101"
+    assert [op.target for op in block.operations] == [block.target]
 
 
-@pytest.mark.parametrize("citation", [
-    "(26 U.S.C. 32(a), and 33 and 34)",
-    "(26 U.S.C. 32(a)), and (26 U.S.C. 32(b))",
-    "(26 U.S.C. 32(a)) or (26 U.S.C. 32(b))",
-    "(26 U.S.C. 32(a)), and 33",
-    "(26 U.S.C. 32(a)), or (b)",
-    "(26 U.S.C. 32(a), and section § 33)",
+@pytest.mark.parametrize("citation,target", [
+    ("(26 U.S.C. 32(a), and 33 and 34)", "unscoped:101"),
+    ("(26 U.S.C. 32(a)), and (26 U.S.C. 32(b))", "26 USC 32(b)"),
+    ("(26 U.S.C. 32(a)) or (26 U.S.C. 32(b))", "26 USC 32(b)"),
+    ("(26 U.S.C. 32(a)), and 33", "26 USC 32(a)"),
+    ("(26 U.S.C. 32(a)), or (b)", "26 USC 32(a)"),
+    ("(26 U.S.C. 32(a), and section § 33)", "unscoped:101"),
 ])
-def test_coordinated_usc_citation_list_is_unresolved(citation):
+def test_coordinated_usc_citation_list_keeps_main_target(citation, target):
     text = (
         f"Section 101 of the Example Act {citation} "
         "is amended by striking ``old rate''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target == "unresolved:101"
-    assert block.operations == []
-    assert block.parse_warnings
+    assert block.target == target
+    assert [op.target for op in block.operations] == [target]
 
 
 @pytest.mark.parametrize("form", ["inside", "outside"])
 @settings(deadline=None)
 @given(section=st.integers(33, 999), connector=st.sampled_from((", and ", ", ", " or ", " and ")))
 @example(section=33, connector=", and ")
-def test_coordinated_usc_note_or_parenthesized_section_is_unresolved(form, section, connector):
+def test_coordinated_usc_note_is_recorded_and_code_retains_main_target(form, section, connector):
     if form == "inside":
         citation = f"(26 U.S.C. 32(a){connector}{section} note)"
+        target = f"26 USC {section} note"
     else:
         citation = f"(26 U.S.C. 32(a)){connector}(section {section})"
+        target = "26 USC 32(a)"
     text = (
         f"Section 101 of the Example Act {citation} "
         "is amended by striking ``old rate''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target == "unresolved:101"
-    assert block.operations == []
-    assert block.parse_warnings
+    assert block.target == target
+    assert [op.target for op in block.operations] == [target]
+    assert bool(block.parse_warnings) == (form == "inside")
 
 
 @pytest.mark.parametrize("separator", [" ", ""], ids=["spaced", "attached"])
 @settings(deadline=None)
 @given(label=st.text(alphabet="bcd123", min_size=1, max_size=4), symbol=st.sampled_from(("§", "–", "/")))
 @example(label="b", symbol="§")
-def test_malformed_leading_note_subdivision_is_unresolved(separator, label, symbol):
+def test_malformed_leading_note_subdivision_is_recorded(separator, label, symbol):
     text = (
         f"Section 101 (a){separator}({label}{symbol}) of the Example Act (26 U.S.C. 32 note(a)) "
         "is amended by striking ``old rate''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target.startswith("unresolved:")
-    assert block.operations == []
+    assert block.target == "26 USC 32 note(a)"
+    assert [op.target for op in block.operations] == [block.target]
     assert block.parse_warnings
 
 
-@pytest.mark.parametrize("citation", ["32 note(b§)", "32(b§) note", "32(b§)"])
-def test_malformed_explicit_usc_subdivision_is_unresolved(citation):
+@pytest.mark.parametrize("citation,target", [
+    ("32 note(b§)", "26 USC 32 note"),
+    ("32(b§) note", "26 USC 32 note"),
+    ("32(b§)", "26 USC 32(b§)"),
+])
+def test_malformed_explicit_usc_subdivision_is_not_given_a_corpus_path(citation, target):
     text = (
         f"Section 101 of the Example Act (26 U.S.C. § {citation}) "
         "is amended by striking ``old rate''."
@@ -546,9 +636,9 @@ def test_malformed_explicit_usc_subdivision_is_unresolved(citation):
     (block,) = parse_bill_amendments(text)
 
     assert citation_to_path(f"26 USC {citation}") is None
-    assert block.target == "unresolved:101"
-    assert block.operations == []
-    assert block.parse_warnings
+    assert block.target == target
+    assert [op.target for op in block.operations] == [target]
+    assert bool(block.parse_warnings) == ("note" in citation)
 
 
 def test_statutes_at_large_reference_remains_editorial():
@@ -564,13 +654,13 @@ def test_statutes_at_large_reference_remains_editorial():
 
 def test_nested_editorial_text_does_not_create_whole_act_amendment():
     text = (
-        "Section 101 of the Example Act (26 U.S.C. 32; editorial text: "
+        "Section 101 of the Example Act (26 U.S.C. 32 note; editorial text: "
         "The Example Act is amended by adding at the end the following new section:) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
     (block,) = parse_bill_amendments(text)
 
-    assert block.target == "26 USC 32"
+    assert block.target == "26 USC 32 note"
     assert [op.kind for op in block.operations] == ["strike-insert"]
 
 
@@ -614,15 +704,16 @@ def test_explicit_hyphenated_subdivision_is_preserved(trailer):
 @settings(deadline=None)
 @given(remainder=st.sampled_from(("(b - 1)", "(b–1)", "(b-1 or b-2)", ", (b-1)")))
 @example(remainder="(b - 1)")
-def test_unparsed_subdivision_never_widens_amendment_target(remainder):
+def test_unparsed_note_subdivision_keeps_operation_reviewable(remainder):
     text = (
         "Section 32 of the Internal Revenue Code of 1986 "
-        f"(26 U.S.C. 32(a){remainder}) "
+        f"(26 U.S.C. 32 note(a){remainder}) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
     block, = parse_bill_amendments(text)
-    assert block.target.startswith("unresolved:")
-    assert block.operations == []
+    assert block.target == "26 USC 32 note(a)"
+    assert [op.target for op in block.operations] == [block.target]
+    assert block.parse_warnings
 
 
 def test_act_name_with_lowercase_connectors():

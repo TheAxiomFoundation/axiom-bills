@@ -37,7 +37,7 @@ from typing import Iterable
 
 import yaml
 
-from .citation_scope import is_session_law_note
+from .amendment_blocks import is_note_edit_target
 from .encodings import is_session_law_rule_source, rule_scope_matches
 
 
@@ -195,7 +195,7 @@ def reencode_rule_file(
         return ReencodeResult(tier=Tier.NO_OP, patched_yaml=yaml_text,
                               patched_rules=[])
 
-    if any(is_session_law_note(op.target) for op in operations):
+    if any(is_note_edit_target(op.target) for op in operations):
         return ReencodeResult(
             tier=Tier.STRUCTURAL,
             patched_yaml=yaml_text,

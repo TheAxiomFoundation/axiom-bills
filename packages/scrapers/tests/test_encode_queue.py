@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from axiom_bills._common.corpus_client import citation_to_path
 from axiom_bills._common import encode_queue
 from axiom_bills._common.encode_queue import enqueue_scan, run_pending
 
@@ -52,7 +53,7 @@ def _backlog_section(citation: str = "7 USC 2020(x)") -> dict:
         "encoding_backlog": True,
         "applied_ops": [],
         "unapplied_ops": [{"kind": "add-end", "target": citation,
-                           "needle": "", "payload": "New program."}],
+                           "needle": "", "payload": "New program.", "scope_path": None}],
     }
 
 
@@ -66,7 +67,8 @@ def _encoded_section(citation: str = "26 USC 32(a)",
         },
         "encoding_backlog": False,
         "applied_ops": [{"kind": "strike-insert", "target": citation,
-                         "needle": "$600", "payload": "$750"}],
+                         "needle": "$600", "payload": "$750", "scope_source": "block",
+                         "scope_path": citation_to_path(citation)}],
         "unapplied_ops": [],
     }
 

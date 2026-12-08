@@ -6,6 +6,7 @@
 
 import { supabase } from "./supabase";
 import type { RulespecGraph } from "./graph/rulespec-graph";
+import { canReadPublishedVariants, readPublishedDiffs } from "./published-diffs";
 import type { BillReconciliationRow, TopicDiff } from "./reconcile/schema";
 import { sanitizeLayerDiff } from "./reconcile/schema";
 
@@ -189,9 +190,10 @@ export type BillDiffSection = {
   corpus_diff_dropped?: boolean;
   // When `current_text` was fetched from the corpus.
   corpus_fetched_at?: string | null;
+  scope_review?: string;
 };
 
-export type BillDiffs = { sections: BillDiffSection[] };
+export type BillDiffs = { sections: BillDiffSection[]; scope_checked?: boolean };
 
 export type VariantTier = "substitution" | "list" | "structural" | "no_op";
 
@@ -457,7 +459,7 @@ async function bill(id: string): Promise<BillDetail> {
   const latest_action_at = actions.length ? actions[actions.length - 1].occurred_at : null;
 
   const { matched_encodings, matched_corpus } = buildMatchedForBill(
-    r.diffs as BillDiffs | null,
+    readPublishedDiffs(r.diffs as BillDiffs | null),
   );
 
   return {
@@ -480,7 +482,8 @@ async function bill(id: string): Promise<BillDetail> {
   };
 }
 
-async function billVariants(id: string): Promise<RuleVariant[]> {
+async function billVariants(id: string, diffs: BillDiffs): Promise<RuleVariant[]> {
+  if (!canReadPublishedVariants(diffs)) return [];
   const { data, error } = await supabase
     .from("rule_variants")
     .select(`
@@ -519,7 +522,7 @@ async function billDiffs(id: string): Promise<BillDiffs> {
     .eq("id", id)
     .maybeSingle();
   if (error) throw error;
-  return (data?.diffs as BillDiffs | null) ?? { sections: [] };
+  return readPublishedDiffs(data?.diffs as BillDiffs | null);
 }
 
 async function encodingGraph(repo: string): Promise<RulespecGraph | null> {

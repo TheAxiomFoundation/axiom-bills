@@ -82,25 +82,6 @@ def test_note_level_strike_does_not_apply_to_paragraphs_under_subsections(bill, 
     assert result.before_text == result.after_text == body
 
 
-@pytest.mark.parametrize("provenance", ["corpus"])
-def test_note_strike_records_the_scope_of_a_located_block(provenance):
-    body = "(1) The old rate applies.\n\n(2) The old rate applies."
-    (block,) = parse_bill_amendments(
-        "Paragraph (1) of section 101 of the Example Act (26 U.S.C. 32 note) "
-        "is amended by striking ``old rate'' and inserting ``new rate''."
-    )
-    rows = {block.target: "(1) The old rate applies."} if provenance == "corpus" else {}
-
-    result = apply_block(
-        block, body, _slice, resolve_scope=_corpus(rows), body_is_exact=False,
-        body_scope_path="us/statute/26/32/note",
-    )
-
-    assert [op.scope_source for op in result.applied] == [provenance]
-    assert [op.scope_path for op in result.applied] == ["us/statute/26/32/note/1"]
-    assert result.after_text.strip() == "(1) The new rate applies."
-
-
 @pytest.mark.parametrize("verb", ["", " and inserting ``$750''"])
 def test_child_note_strike_without_located_scope_leaves_sibling_intact(verb):
     bill = (
@@ -116,7 +97,7 @@ def test_child_note_strike_without_located_scope_leaves_sibling_intact(verb):
 
     assert result.applied == []
     assert len(result.unapplied) == 1
-    assert "couldn't locate" in result.unapplied[0][1]
+    assert "note edits are review-only" in result.unapplied[0][1]
     assert result.after_text == body
 
 
@@ -186,50 +167,14 @@ def test_duplicate_note_child_rows_do_not_prove_a_location(copies, amount):
     )
     result = apply_block(block, body, _slice, resolve_scope=_corpus({child: row}))
 
-    if copies == 1:
-        assert [op.scope_path for op in result.applied] == ["us/statute/26/32/note/1"]
-        assert result.after_text == "(1) Revised eligibility."
-        assert not result.unapplied
-    else:
-        assert result.applied == []
-        assert result.after_text == body
-        assert result.notes
+    assert result.applied == []
+    assert result.before_text == result.after_text == body
+    assert "note edits are review-only" in result.unapplied[0][1]
 
 
-@pytest.mark.parametrize("route", ["nested-operation", "ancestor-block", "direct-operation"])
-@given(labels=st.permutations(("a", "b-1", "aa", "2A")))
-def test_exact_note_row_requires_its_own_label_boundary(route, labels):
-    wanted, sibling, *_ = labels
-    parent = "26 USC 32 note"
-    target = f"{parent}({wanted})"
-    body = f"({wanted}) Another provision.\n\n({sibling}) The old rate applies."
-    op = Op(kind="strike-insert", target=target, needle="old rate", payload="new rate")
-    resolve_scope = _corpus({target: "The old rate applies."})
-
-    if route == "direct-operation":
-        after, applied, reason = apply_op(op, body, parent, resolve_scope=resolve_scope)
-        assert after == body
-        assert not applied
-        assert reason
-    else:
-        exact = route == "nested-operation"
-        block = AmendmentBlock(target=parent if exact else target, operations=[op])
-        result = apply_block(
-            block, body, _slice, resolve_scope=resolve_scope, body_is_exact=exact,
-            body_scope_path="us/statute/26/32/note",
-        )
-        assert result.after_text == result.before_text == body
-        assert not result.applied
-        assert result.unapplied[0][1]
-        assert result.notes
-    assert op.scope_path is None
-
-
-def test_subsequent_note_child_edit_stays_at_original_verified_location():
+def test_multiple_note_operations_are_each_recorded_for_review():
     parent = "26 USC 32 note"
     child, sibling = parent + "(1)", parent + "(2)"
-    # The second edit cannot find the original corpus child row after
-    # the first edit changes its text.
     body = "(1) Eligible amount $600.\n\n(2) Other amount $600."
     block = AmendmentBlock(
         target=parent,
@@ -244,12 +189,31 @@ def test_subsequent_note_child_edit_stays_at_original_verified_location():
         resolve_scope=_corpus({child: "Eligible amount $600.", sibling: "Other amount $600."}),
     )
 
-    assert result.after_text == "(1) Eligible amount $800.\n\n(2) Other amount $900."
-    assert [op.scope_source for op in result.applied] == ["corpus"] * 3
-    assert [op.scope_path for op in result.applied] == [
-        "us/statute/26/32/note/1", "us/statute/26/32/note/1", "us/statute/26/32/note/2",
-    ]
-    assert not result.unapplied
+    assert result.before_text == result.after_text == body
+    assert result.applied == []
+    assert [op for op, _ in result.unapplied] == block.operations
+    assert all("note edits are review-only" in reason for _, reason in result.unapplied)
+
+
+@pytest.mark.parametrize("note_path_in", ["block", "operation", "corpus", "operation-proof"])
+def test_direct_application_gates_raw_note_paths(note_path_in):
+    section = "26 USC 32"
+    note = "us/statute/26/32/NOTE/a"
+    op = Op(
+        kind="amend-to-read", target=note if note_path_in == "operation" else section,
+        payload="New rule.", scope_source="corpus",
+        scope_path=note if note_path_in == "operation-proof" else "us/statute/26/32",
+    )
+    body = "Old rule."
+
+    result = apply_op(
+        op, body, note if note_path_in == "block" else section,
+        body_scope_path=note if note_path_in == "corpus" else None,
+    )
+
+    assert result == (body, False, "note edits are review-only until note scope is grammar-proven")
+    assert op.scope_source == ""
+    assert op.scope_path is None
 
 
 def test_apply_lizard_pattern_scope_narrowed():

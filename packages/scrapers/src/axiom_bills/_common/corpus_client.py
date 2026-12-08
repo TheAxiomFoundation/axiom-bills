@@ -279,6 +279,22 @@ def _parent_paths(path: str) -> list[str]:
     return out
 
 
+def is_exact_provision(citation: str, provision: CorpusProvision) -> bool:
+    """Verify both the returned path and the corpus exactness flag."""
+    path = citation_to_path(citation)
+    return bool(path and provision.is_exact_match
+                and provision.citation_path in corpus_path_aliases(path))
+
+
+def is_compatible_provision(citation: str, provision: CorpusProvision) -> bool:
+    """Verify the returned path is the requested scope or a bounded ancestor."""
+    path = citation_to_path(citation)
+    return bool(path and any(
+        provision.citation_path in corpus_path_aliases(candidate)
+        for candidate in (path, *_parent_paths(path))
+    ))
+
+
 def corpus_path_matches_note(citation: str, path: str) -> bool:
     """Validate the corpus path associated with a stored note citation."""
     if not is_session_law_note(citation):

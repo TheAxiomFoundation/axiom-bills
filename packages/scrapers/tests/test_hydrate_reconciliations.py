@@ -12,9 +12,8 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
-
 from axiom_bills._common import supabase_sync
+from axiom_bills._common.corpus_client import citation_to_path
 from axiom_bills._common.reconcile_llm import section_fingerprint
 
 
@@ -40,7 +39,8 @@ def _encoded_section(citation: str = "26 USC 32(a)") -> dict:
             "citation": citation, "file_path": "statutes/26/32.yaml",
         },
         "applied_ops": [{"kind": "strike-insert", "target": citation,
-                         "needle": "$600", "payload": "$750"}],
+                         "needle": "$600", "payload": "$750", "scope_source": "block",
+                         "scope_path": citation_to_path(citation)}],
         "unapplied_ops": [],
     }
 

@@ -22,6 +22,7 @@ import httpx
 import pytest
 from anthropic import Anthropic
 
+from axiom_bills._common.corpus_client import citation_to_path
 from axiom_bills._common.reconcile_llm import (
     _resolve_provision,
     _resolve_rules,
@@ -77,6 +78,10 @@ def _encoded_section(**kwargs) -> dict:
         "needle": "$600", "payload": "$750",
         "raw": "by striking \"$600\" and inserting \"$750\"",
     }])
+    kwargs["applied_ops"] = [
+        {"scope_source": "block", "scope_path": citation_to_path(op["target"]), **op}
+        for op in kwargs["applied_ops"]
+    ]
     return _section(**kwargs)
 
 

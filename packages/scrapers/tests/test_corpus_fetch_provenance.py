@@ -17,6 +17,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common import corpus_client, diff_precompute
+from axiom_bills._common.amendment_blocks import apply_op, parse_bill_amendments
+from axiom_bills._common.amendments import normalize_legal_text
 from axiom_bills._common.corpus_client import CorpusProvision, _iso_utc, fetch
 from axiom_bills._common.diff_precompute import _op_dict, _section_payload
 from axiom_bills._common.reconcile_llm import _resolve_provision
@@ -269,23 +271,172 @@ _NOTE_STRIKE = (
     "is amended by striking ``old rate'' and inserting ``new rate''."
 )
 
+_NOTE_REVIEW_REASON = "note edits are review-only until note scope is grammar-proven"
+
+
+@pytest.mark.parametrize(
+    "header,amendment,label,body",
+    [
+        (
+            "Section 101 of the Example Act (26 U.S.C. 32 note)",
+            " by adding at the end of subsection (a) the following: ``New sentence.''",
+            "a",
+            "(a) First sentence.\n\n(b) Sibling sentence.",
+        ),
+        (
+            "Section 101 of the Example Act (26 U.S.C. 32 note) "
+            "(relating to the special credit) (a b)",
+            " by striking ``old rate'' and inserting ``new rate''.",
+            "a",
+            "The old rate applies.",
+        ),
+        (
+            "Section 101 of the Example Act (26 U.S.C. 32 note)",
+            "--\n    (1) in subsection (i), by striking ``old rate'' and inserting ``new rate''.",
+            "i",
+            "(h) Other provision.\n\n(1) Other issue.\n\n(A) Special case.\n\n"
+            "(i) The old rate applies.\n\n(i) Another provision.",
+        ),
+        (
+            "Section 101 of the Example Act (26 U.S.C. 32 note)",
+            "--\n    (1) in subsection (a), by striking ``old rate'' and inserting ``new rate''.",
+            "a",
+            "(a) Actual provision.\n\n(b) The notice states ``The example follows.\n\n"
+            "(a) The old rate applies.\n\n(c) The notice continues.''",
+        ),
+    ],
+    ids=["add-end-subsection", "trailing-after-editorial", "repeated-label", "quoted-label"],
+)
+def test_review_note_edits_do_not_change_corpus_text(monkeypatch, header, amendment, label, body):
+    root = _provision(citation="26 USC 32 note", citation_path="us/statute/26/32/note", body=body)
+    child = _provision(
+        citation=f"26 USC 32 note({label})",
+        citation_path=f"us/statute/26/32/note/{label}",
+        body="The old rate applies.",
+    )
+    rows = {root.citation: root, child.citation: child}
+    section = _compute_note(
+        monkeypatch, f"{header} is amended{amendment}", lambda citation, **_: rows.get(citation),
+    )
+
+    assert section["current_text"] == section["applied_text"] == normalize_legal_text(body)
+    assert section["applied_ops"] == section["diff"] == []
+    assert section["unapplied_ops"][0]["note"] == _NOTE_REVIEW_REASON
+
+
+@given(
+    amount=st.integers(min_value=1, max_value=999),
+    marker=st.sampled_from([" note", " NOTE", " (note)", ", note"]),
+    qualifiers=st.lists(
+        st.sampled_from(["(a)", "(1)", "(a b)", "(relating to the rate)", "()"]), max_size=3,
+    ),
+    route=st.sampled_from(["root", "prefixed", "child", "nested"]),
+    layout=st.sampled_from(["own-label", "sibling", "duplicate", "repeated-label", "quoted"]),
+    has_root=st.booleans(),
+    has_child=st.booleans(),
+    verb=st.sampled_from(["strike", "strike-insert", "add-end", "insert-after", "amend-to-read", "repeal", "redesignate"]),
+)
+def test_generated_note_amendments_are_review_only(
+    amount, marker, qualifiers, route, layout, has_root, has_child, verb,
+):
+    needle = f"${amount}"
+    row = f"The old rate is {needle}."
+    corpus = {
+        "own-label": f"(a) {row}\n\n(b) Another provision.",
+        "sibling": f"(a) Another provision.\n\n(b) {row}",
+        "duplicate": f"(a) {row}\n\n(b) {row}",
+        "repeated-label": f"(b) A special case follows.\n\n(a) {row}\n\n(a) Actual provision.",
+        "quoted": f"(a) Actual provision.\n\n(b) The public notice states ``Example.\n\n(a) {row}''",
+    }[layout]
+    citation = f"26 U.S.C. 32{marker}"
+    qualifier_text = " ".join(qualifiers)
+    section = "Section 101 of the Example Act"
+    if route == "prefixed":
+        section = f"Subsection (a) of {section}"
+    if route == "child":
+        citation += "(a)"
+    header = f"{section} ({citation}) {qualifier_text} is amended"
+    action = {
+        "strike": f"by striking ``{needle}''.",
+        "strike-insert": f"by striking ``{needle}'' and inserting ``${amount + 1}''.",
+        "add-end": "by adding at the end of subsection (a) the following: ``New sentence.''",
+        "insert-after": f"by inserting `` revised'' after ``{needle}''.",
+        "amend-to-read": "by amending subsection (a) to read as follows: ``New sentence.''",
+        "repeal": "by striking subsection (a).",
+        "redesignate": "by redesignating subsection (a) as subsection (c).",
+    }[verb]
+    if route == "nested":
+        bill = f"{header}--\n    (1) in subsection (a), {action}"
+    else:
+        bill = f"{header} {action}"
+    (block,) = parse_bill_amendments(bill)
+    assert block.operations
+
+    note_root = "26 USC 32 note"
+    note_path = "us/statute/26/32/note"
+    root = _provision(citation=note_root, citation_path=note_path, body=corpus) if has_root else None
+    child = _provision(citation=note_root + "(a)", citation_path=note_path + "/a", body=row) if has_child else None
+    resolved = []
+
+    def fetch_note(citation, **_):
+        resolved.append(citation)
+        if citation == note_root + "(a)" and child:
+            return child
+        return root
+
+    for op in block.operations:
+        assert apply_op(op, corpus, block.target, resolve_scope=lambda _: row) == (
+            corpus, False, _NOTE_REVIEW_REASON,
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        result = _compute_note(patch, bill, fetch_note)
+
+    expected = row if child and block.target == child.citation else corpus if root else None
+    if expected is not None:
+        expected = normalize_legal_text(expected)
+    assert result["current_text"] == result["applied_text"] == expected
+    assert result["applied_ops"] == result["diff"] == []
+    assert result["sliced_subsection"] is False
+    assert len(result["unapplied_ops"]) == len(block.operations)
+    assert all(op["note"] == _NOTE_REVIEW_REASON for op in result["unapplied_ops"])
+    assert resolved == [block.target]
+
 
 @pytest.mark.parametrize("marker", ["note", "NOTE", "NoTe"])
-def test_exact_note_block_records_verified_path_and_edit(monkeypatch, marker):
+def test_exact_note_block_records_verified_corpus_facts(monkeypatch, marker):
     path = f"us/statute/26/32/{marker}/a"
     provision = _provision(
         citation_path=path, citation="26 USC 32 note(a)", body="The old rate applies.",
     )
     section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
 
-    assert section["applied_text"] == "The new rate applies."
+    assert section["current_text"] == section["applied_text"] == provision.body
     assert section["exact_corpus_match"] is True
     assert section["matched_corpus_path"] == path
     assert section["sliced_subsection"] is False
-    (op,) = section["applied_ops"]
-    assert op["scope_source"] == "block"
-    assert op["scope_path"] == path
-    assert section["unapplied_ops"] == []
+    assert section["corpus_fetched_at"] == provision.fetched_at
+    assert section["applied_ops"] == section["diff"] == []
+    (op,) = section["unapplied_ops"]
+    assert op["scope_source"] == ""
+    assert op["scope_path"] is None
+    assert op["note"] == _NOTE_REVIEW_REASON
+
+
+@pytest.mark.parametrize("body", [None, ""], ids=["absent", "empty"])
+def test_note_review_keeps_corpus_facts_even_if_the_row_has_no_text(monkeypatch, body):
+    provision = _provision(
+        citation_path="us/statute/26/32/note/a", citation="26 USC 32 note(a)", body=body,
+        fetched_at="2026-12-01T00:00:00+00:00",
+    )
+    section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
+
+    assert section["in_corpus"] and section["exact_corpus_match"]
+    assert section["matched_corpus_path"] == provision.citation_path
+    assert section["corpus_fetched_at"] == provision.fetched_at
+    assert section["current_text"] == section["applied_text"] == body
+    assert section["applied_ops"] == section["diff"] == []
+    assert section["unapplied_ops"][0]["note"] == _NOTE_REVIEW_REASON
 
 
 @pytest.mark.parametrize("wrong_path", [
@@ -327,42 +478,6 @@ def test_exact_note_edit_requires_compatible_path_and_exact_flag(monkeypatch, pa
     assert section["sliced_subsection"] is False
 
 
-@pytest.mark.parametrize("child_path,claimed_exact,applies", [
-    ("us/statute/26/32/note/a", True, True),
-    ("us/statute/26/32/NOTE/a", True, True),
-    ("us/statute/26/32/note/A", True, False),
-    ("us/statute/26/32/note", True, False),
-    ("us/statute/26/32/a", True, False),
-    ("us/statute/26/32/note/a", False, False),
-])
-def test_exact_child_row_must_match_actual_note_path(monkeypatch, child_path, claimed_exact, applies):
-    parent = _provision(
-        citation_path="us/statute/26/32/note", citation="26 USC 32 note",
-        body="(a) The old rate applies.\n\n(b) Another provision.",
-    )
-    child = _provision(
-        citation_path=child_path, citation="26 USC 32 note(a)",
-        body="The old rate applies.", is_exact_match=claimed_exact,
-    )
-    bill = (
-        "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
-        "    (1) in subsection (a), by striking ``old rate'' and inserting ``new rate''."
-    )
-    rows = {"26 USC 32 note": parent, "26 USC 32 note(a)": child}
-    section = _compute_note(monkeypatch, bill, lambda target, *, db_path: rows[target])
-
-    if applies:
-        (op,) = section["applied_ops"]
-        assert op["scope_source"] == "corpus"
-        assert op["scope_path"] == "us/statute/26/32/note/a"
-        assert section["applied_text"] == "(a) The new rate applies.\n\n(b) Another provision."
-    else:
-        assert not section["applied_ops"]
-        assert section["applied_text"] == section["current_text"]
-        assert section["unapplied_ops"][0]["note"]
-        assert section["parse_warnings"]
-
-
 def test_child_text_in_wrong_sibling(monkeypatch):
     parent = _provision(
         citation_path="us/statute/26/32/note", citation="26 USC 32 note",
@@ -387,7 +502,7 @@ def test_child_text_in_wrong_sibling(monkeypatch):
     (op,) = section["unapplied_ops"]
     assert op["target"] == child.citation
     assert op["scope_path"] is None
-    assert op["note"]
+    assert op["note"] == _NOTE_REVIEW_REASON
     assert section["parse_warnings"]
 
 

@@ -232,6 +232,21 @@ def test_atoms_without_source_stay_permissive():
     assert result.patched_rules == ["cap_a"]
 
 
+@pytest.mark.parametrize("target", ["us/statute/26/999/NOTE/a", "us/session-law/1-2/3"])
+def test_scalar_substitution_needs_review_for_a_raw_note_path(target):
+    result = reencode_rule_file(
+        BASELINE,
+        [Op(kind="strike-insert", target=target, needle="$10,000", payload="$12,000")],
+        [Atom("cap_a", "versions[0].formula", "amount", "10000")],
+        effective_from=date(2027, 1, 1),
+    )
+
+    assert result.tier == Tier.STRUCTURAL
+    assert result.patched_yaml == BASELINE
+    assert result.patched_rules == []
+    assert "review" in result.note
+
+
 def test_needle_payload_kind_mismatch_escalates():
     """A date payload must never land in a Money formula."""
     result = reencode_rule_file(

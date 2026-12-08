@@ -24,12 +24,14 @@ from typing import Any, Callable, Iterable
 
 import httpx
 
-from .citation_scope import is_session_law_note
 from .section_preservation import (
-    discard_unproved_note_deltas,
+    bill_text_at_sha,
     has_corpus_miss,
     preserve_stored_sections,
+    read_stored_payload,
     touch_flags,
+    variant_scope_needs_review,
+    verify_stored_section_scope,
 )
 
 
@@ -359,7 +361,10 @@ def _stored_diffs_by_bill(
     return stored
 
 
-def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
+def _preserve_into_rows(
+    client: httpx.Client, bills_rows: list[dict], *,
+    bill_text_for_row: Callable[[dict, str], str | None] | None = None,
+) -> int:
     """Write-boundary backstop for ``hydrate-diffs``.
 
     ``bills_rows`` already carry remote ids. Any row about to overwrite a
@@ -367,9 +372,15 @@ def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
     the stored section back (see section_preservation). Validate local
     note deltas even for matches that bypass remote preservation.
     """
+    def source_text(row: dict, sha: str) -> str | None:
+        return bill_text_for_row(row, sha) if bill_text_for_row else None
+
     for row in bills_rows:
         if row.get("diffs"):
-            row["diffs"] = discard_unproved_note_deltas(row["diffs"])
+            row["diffs"] = verify_stored_section_scope(
+                row["diffs"], bill_text_for_sha=lambda sha: source_text(row, sha),
+                mark_checked=True,
+            )
     candidates = [r for r in bills_rows if has_corpus_miss(r.get("diffs"))]
     if not candidates:
         return 0
@@ -382,19 +393,49 @@ def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
         merged, kept = preserve_stored_sections(
             row["diffs"], remote["diffs"],
             stored_as_of=remote.get("last_scraped_at"),
+            bill_text_for_sha=lambda sha: source_text(row, sha),
         )
         if not kept:
             continue
         row["diffs"] = merged
-        touches_corpus, touches_rulespec, needs_new = touch_flags(
-            merged["sections"])
-        if "touches_corpus" in row:
-            row["touches_corpus"] = touches_corpus
-            row["touches_rulespec"] = touches_rulespec
-        if "needs_new_encoding" in row:
-            row["needs_new_encoding"] = needs_new
+        _refresh_row_touch_flags(row)
         preserved += kept
     return preserved
+
+
+def _refresh_row_touch_flags(row: dict) -> None:
+    flags = touch_flags(row["diffs"].get("sections") or [])
+    for field, value in zip(
+        ("touches_corpus", "touches_rulespec", "needs_new_encoding"), flags, strict=True,
+    ):
+        if field in row:
+            row[field] = value
+
+
+def _publish_checked_diffs(row: dict) -> None:
+    """Remove review-only RuleSpec associations from the published diff."""
+    payload = row.get("diffs")
+    if not payload:
+        return
+    sections = [
+        {**section, "encoding": None, "has_rulespec": False, "encoding_backlog": False}
+        if section.get("scope_review") else section
+        for section in payload.get("sections") or []
+    ]
+    if sections != payload.get("sections"):
+        row["diffs"] = {**payload, "sections": sections}
+    _refresh_row_touch_flags(row)
+
+
+def _gate_variant_publication(row: dict, payload: dict | None, citation: str | None) -> None:
+    """Apply the verified scope even when sync ran without variant recompute."""
+    if not variant_scope_needs_review(payload, citation, row["file_path"]):
+        return
+    row.update(
+        tier="structural", patched_rule_names=[], patched_yaml=None, diff_summary=None,
+        proposed_by=None, proposed_model=None,
+        note="RuleSpec amendments are review-only until amendment scope can be verified.",
+    )
 
 
 def sync(db_path: str) -> dict[str, int]:
@@ -484,15 +525,24 @@ def sync(db_path: str) -> dict[str, int]:
                 } if include_backlog else {}),
             })
         bill_id_map = _remote_bill_ids(client, bills_rows, known_remote_sessions)
+        local_ids = {id(row): row["id"] for row in bills_rows}
         for row in bills_rows:
             row["id"] = bill_id_map[row["id"]]
+        checked_by_bill = {}
         if include_diffs:
             # A corpus miss must never overwrite a section an earlier run
             # matched to real text. hydrate-diffs does this before the
             # variants are computed; this is the fail-safe for a run that
             # skipped it.
             counts["sections_preserved"] = _preserve_into_rows(
-                client, bills_rows)
+                client, bills_rows,
+                bill_text_for_row=lambda row, sha: bill_text_at_sha(
+                    local, local_ids[id(row)], sha,
+                ),
+            )
+            checked_by_bill = {local_ids[id(row)]: row.get("diffs") for row in bills_rows}
+            for row in bills_rows:
+                _publish_checked_diffs(row)
         # Small chunk: each bill row carries the diffs JSONB, so big batches
         # produce multi-MB request bodies that time out server-side.
         counts["bills"] = _upsert(
@@ -704,6 +754,11 @@ def sync(db_path: str) -> dict[str, int]:
                     if has_fingerprint else ""
                 )
                 rows = []
+                citation_by_encoding = {
+                    row["id"]: row["citation"] for row in local.execute(
+                        "SELECT id, citation FROM axiom_encodings"
+                    )
+                }
                 for r in local.execute(f"""
                     SELECT id, bill_id, encoding_id, file_path, tier,
                            patched_rule_names, baseline_yaml, patched_yaml,
@@ -711,7 +766,7 @@ def sync(db_path: str) -> dict[str, int]:
                            proposed_by, proposed_model{extra_cols}
                       FROM rule_variants
                 """):
-                    rows.append({
+                    row = {
                         "id": r["id"],
                         "bill_id": bill_id_map.get(r["bill_id"], r["bill_id"]),
                         "encoding_id": enc_id_map.get(r["encoding_id"], r["encoding_id"]),
@@ -730,7 +785,12 @@ def sync(db_path: str) -> dict[str, int]:
                             "source_ops_fingerprint": r["source_ops_fingerprint"],
                             "source_text_sha256": r["source_text_sha256"],
                         } if has_fingerprint else {}),
-                    })
+                    }
+                    _gate_variant_publication(
+                        row, checked_by_bill.get(r["bill_id"]),
+                        citation_by_encoding.get(r["encoding_id"]),
+                    )
+                    rows.append(row)
                 # When this run recomputed diffs, the local variant set is
                 # authoritative for every synced bill — including bills
                 # whose diffs no longer touch any encoding. Fetch remote
@@ -928,7 +988,12 @@ def _hydrate_stored_sections(
             return counts
         raise
     for row in pending:
-        row["diffs"] = json.loads(row["diffs"])
+        original = json.loads(row["diffs"])
+        checked = read_stored_payload(local, row["id"], original)
+        row["diffs"] = checked
+        if checked is not original:
+            local.execute("UPDATE bills SET diffs=? WHERE id=?", (json.dumps(checked), row["id"]))
+    local.commit()
     pending = [r for r in pending if has_corpus_miss(r["diffs"])]
     counts["candidates"] = len(pending)
     if not pending:
@@ -956,6 +1021,7 @@ def _hydrate_stored_sections(
         merged, kept = preserve_stored_sections(
             row["diffs"], remote["diffs"],
             stored_as_of=remote.get("last_scraped_at"),
+            bill_text_for_sha=lambda sha: bill_text_at_sha(local, row["id"], sha),
         )
         if not kept:
             continue
@@ -1011,8 +1077,8 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                       if _has_column(local, "rule_variants",
                                      "legacy_ops_fingerprint") else "")
         pending = [dict(r) for r in local.execute(f"""
-            SELECT v.id, v.bill_id, v.file_path, v.source_ops_fingerprint,
-                   e.citation, b.jurisdiction, b.session_id, b.chamber, b.number{legacy_col}
+            SELECT v.id, v.bill_id, v.file_path, v.source_ops_fingerprint, v.note,
+                   e.citation, b.jurisdiction, b.session_id, b.chamber, b.number, b.diffs{legacy_col}
               FROM rule_variants v
               JOIN bills b ON b.id = v.bill_id
               LEFT JOIN axiom_encodings e ON e.id = v.encoding_id
@@ -1067,19 +1133,29 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
             inputs_changed,
         )
 
+        checked_by_bill = {}
         for row in pending:
             remote = remote_by_key.get(
                 (bill_id_map[row["bill_id"]], row["file_path"])
             )
             if remote is None:
                 continue
+            bill_id = row["bill_id"]
+            if bill_id not in checked_by_bill:
+                checked_by_bill[bill_id] = read_stored_payload(local, bill_id, row["diffs"])
+            if variant_scope_needs_review(
+                checked_by_bill[bill_id], row["citation"], row["file_path"],
+            ):
+                if SUPERSEDED_MARKER in (row["note"] or ""):
+                    local.execute("UPDATE rule_variants SET note=NULL WHERE id=?", (row["id"],))
+                counts["older_scheme"] += 1
+                continue
             remote_fp = remote["source_ops_fingerprint"]
             local_fp = row["source_ops_fingerprint"]
             if remote_fp != local_fp and not (
                 fingerprint_is_current_scheme(local_fp)
                 and inputs_changed(remote_fp, local_fp,
-                                   row.get("legacy_ops_fingerprint"),
-                                   note_target=not row["citation"] or is_session_law_note(row["citation"]))
+                                   row.get("legacy_ops_fingerprint"))
             ):
                 # Only the fingerprint's definition moved (or this local
                 # database predates the current scheme, so the two cannot
@@ -1167,8 +1243,7 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
 
     pending: list[tuple[dict, str, str]] = []  # (bill row, citation, fp)
     for row in bill_rows:
-        diffs = (json.loads(row["diffs"])
-                 if isinstance(row["diffs"], str) else row["diffs"])
+        diffs = read_stored_payload(local, row["id"], row["diffs"])
         for section in candidate_sections(diffs):
             fingerprint = section_fingerprint(section)
             existing = local.execute(

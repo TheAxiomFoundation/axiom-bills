@@ -18,9 +18,9 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from .citation_scope import is_ancestor, is_session_law_note, normalize_citation, op_affects_encoding
-from .corpus_client import _parent_paths, citation_to_path, corpus_path_aliases
+from .citation_scope import NOTE_EDIT_REVIEW_REASON, is_ancestor, normalize_citation, op_affects_encoding
 from .corpus_client import fetch as fetch_corpus
+from .corpus_client import is_compatible_provision, is_exact_provision
 from .effective_date import extract_effective_date
 from .encodings import find_related_encodings
 from .section_preservation import touch_flags
@@ -30,27 +30,13 @@ from .amendments import (
     slice_subsection,
     unified_diff,
 )
-from .amendment_blocks import apply_block, parse_bill_amendments
+from .amendment_blocks import apply_block, is_note_edit_target, parse_bill_amendments
 from .db import DEFAULT_DB
 
 
 AXIOM_APP_URL = os.environ.get(
     "AXIOM_APP_URL", "https://app.axiom-foundation.org"
 )
-
-
-def _is_exact_provision(citation: str, prov) -> bool:
-    path = citation_to_path(citation)
-    return bool(path and prov.is_exact_match
-                and prov.citation_path in corpus_path_aliases(path))
-
-
-def _is_compatible_provision(citation: str, prov) -> bool:
-    path = citation_to_path(citation)
-    return bool(path and any(
-        prov.citation_path in corpus_path_aliases(candidate)
-        for candidate in (path, *_parent_paths(path))
-    ))
 
 
 def _exact_corpus_body(db_path: str):
@@ -62,7 +48,7 @@ def _exact_corpus_body(db_path: str):
     """
     def resolve(citation: str) -> str | None:
         prov = fetch_corpus(citation, db_path=db_path)
-        if prov is None or not _is_exact_provision(citation, prov):
+        if prov is None or not is_exact_provision(citation, prov):
             return None
         return prov.body
     return resolve
@@ -168,19 +154,21 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
             and _related_encodings_exist(conn, target)
         )
         prov = fetch_corpus(target, db_path=db_path)
-        if prov is None or not prov.body or not _is_compatible_provision(target, prov):
+        note_block = is_note_edit_target(target)
+        if (prov is None or not is_compatible_provision(target, prov)
+                or (not note_block and not prov.body)):
             warnings = list(block.parse_warnings)
-            if is_session_law_note(target):
-                warnings.append(f"no compatible corpus row for {target}; refusing note edits")
+            if note_block:
+                warnings.append(f"no compatible corpus text for {target}")
             sections.append(_unmatched(target, encoding,
                                        encoding_backlog=encoding_backlog,
                                        parse_warnings=warnings,
                                        operations=block.operations))
             continue
 
-        exact_match = _is_exact_provision(target, prov)
+        exact_match = is_exact_provision(target, prov)
         applied_result = apply_block(
-            block, prov.body, slice_subsection,
+            block, prov.body or "", slice_subsection,
             resolve_scope=_exact_corpus_body(db_path),
             body_is_exact=exact_match,
             body_scope_path=prov.citation_path,
@@ -193,6 +181,8 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
         # disagree with the text the ops were actually applied to.
         before = prov.body if applied_result.before_text is None else applied_result.before_text
         after = before if applied_result.after_text is None else applied_result.after_text
+        if prov.body is None:
+            before = after = None
         sections.append(_section_payload(
             target, encoding, prov,
             encoding_backlog=encoding_backlog,
@@ -226,13 +216,13 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
 
 
 def _section_payload(target: str, encoding: dict | None, prov, *,
-                     before: str, after: str,
+                     before: str | None, after: str | None,
                      applied: list, unapplied: list,
                      block_warnings: list, block_raw: str,
                      sliced: bool, exact_match: bool = False,
                      encoding_backlog: bool = False) -> dict:
-    before_norm = normalize_legal_text(before)
-    after_norm = normalize_legal_text(after)
+    before_norm = normalize_legal_text(before) if before is not None else None
+    after_norm = normalize_legal_text(after) if after is not None else None
     diff = unified_diff(before_norm, after_norm) if applied else []
     return {
         "citation": target,
@@ -266,6 +256,7 @@ def _unmatched(citation: str, encoding: dict | None, *,
                parse_warnings: list | None = None,
                operations: list | None = None,
                encoding_backlog: bool = False) -> dict:
+    note_block = is_note_edit_target(citation)
     return {
         "citation": citation,
         "in_corpus": False,
@@ -279,8 +270,9 @@ def _unmatched(citation: str, encoding: dict | None, *,
         "diff": [],
         "applied_ops": [],
         "unapplied_ops": [
-            {**_op_dict(o), "note": parse_warnings[-1]} if is_session_law_note(citation)
-            and parse_warnings else _op_dict(o) for o in (operations or [])
+            {**_op_dict(o), "note": NOTE_EDIT_REVIEW_REASON}
+            if note_block or is_note_edit_target(o.target) else _op_dict(o)
+            for o in (operations or [])
         ],
         "parse_warnings": parse_warnings or [],
         "block_raw": None,

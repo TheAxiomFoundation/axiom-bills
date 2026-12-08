@@ -21,17 +21,14 @@ import json
 import os
 import sqlite3
 import uuid
-from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-from .amendment_blocks import parse_bill_amendments
-from .citation_scope import is_session_law_note, normalize_citation, op_affects_encoding
-from .corpus_client import citation_to_path, corpus_path_aliases
+from .citation_scope import is_session_law_note, op_affects_encoding
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
-from .section_preservation import stored_note_scope_proven
+from .section_preservation import read_stored_payload
 
 
 # Marker prefixing every "this proposal was superseded" note. Written
@@ -53,7 +50,7 @@ def fingerprint_is_current_scheme(fingerprint: str | None) -> bool:
 
 
 def inputs_changed(stored: str | None, current: str,
-                   legacy: str | None, *, note_target: bool = False) -> bool:
+                   legacy: str | None, *, scope_review: bool = False) -> bool:
     """Did the inputs behind a stored fingerprint change?
 
     `current` is the fingerprint of today's inputs; `legacy` is the same
@@ -66,11 +63,9 @@ def inputs_changed(stored: str | None, current: str,
     """
     if stored == current:
         return False
-    # v2 hashes the literal op target. A changed hash for a note may
-    # reflect only its spelling or a previously unverified applied flag,
-    # not a change in the bill. Until historical inputs can be verified,
-    # redraft such proposals without emitting a supersession signal.
-    if note_target:
+    # A reclassified target or applied flag can change the fingerprint
+    # while the bill remains identical. Redraft without a stale signal.
+    if scope_review:
         return False
     if fingerprint_is_current_scheme(stored):
         return True
@@ -140,42 +135,6 @@ def _fallback_effective_date(row: sqlite3.Row) -> date:
         return datetime.fromisoformat(raw.split(" ")[0]).date() if raw else date.today()
     except ValueError:
         return date.today()
-
-
-def _instruction_key(op: dict) -> tuple:
-    return (
-        op["kind"], op.get("needle") or "", op.get("payload") or "",
-        op.get("anchor") or "", op.get("redesignate_to") or "", bool(op.get("at_end")),
-    )
-
-
-def _has_current_codified_scope(op: dict, target: str) -> bool:
-    source = op.get("scope_source")
-    if source in ("sliced", "unscoped"):
-        # Current codified fallbacks deliberately carry a null exact path.
-        return "scope_path" in op and op["scope_path"] is None
-    path = citation_to_path(target)
-    return bool(path and source in ("block", "corpus")
-                and op.get("scope_path") in corpus_path_aliases(path))
-
-
-def _legacy_instruction_scopes(conn: sqlite3.Connection, bill_id: str,
-                               text_sha: str | None) -> dict:
-    """Classify instructions from the bill text version that produced the diff."""
-    if not text_sha:
-        return {}
-    row = conn.execute(
-        "SELECT text FROM bill_texts WHERE bill_id=? AND text_sha256=? LIMIT 1",
-        (bill_id, text_sha),
-    ).fetchone()
-    if row is None:
-        return {}
-    scopes = defaultdict(Counter)
-    for block in parse_bill_amendments(row["text"]):
-        for op in block.operations:
-            scope = (normalize_citation(block.target), normalize_citation(op.target))
-            scopes[_instruction_key(vars(op))][scope] += 1
-    return scopes
 
 
 def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
@@ -262,12 +221,10 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     diffs = bill_row["diffs"]
     if not diffs:
         return counts
-    payload = json.loads(diffs) if isinstance(diffs, str) else diffs
+    payload = read_stored_payload(conn, bill_id, diffs)
     text_sha = payload.get("source_text_sha256")
     statutory_date = _iso_date(payload.get("statutory_effective_from"))
     fallback_date = _fallback_effective_date(bill_row)
-    legacy_scopes = None
-    stored_instructions = None
 
     # Group all bill ops by their target encoded file. A single rule
     # YAML may encode multiple sections; we want every op against any of
@@ -281,7 +238,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     unapplied_by_enc: dict[str, list[tuple[Op, str]]] = {}
     block_raw_by_enc: dict[str, set[str]] = {}
     encoding_by_id: dict[str, sqlite3.Row] = {}
-    unverified_legacy_encodings: set[str] = set()
+    scope_review_by_enc: dict[str, str] = {}
     for section in payload.get("sections", []):
         section_ops = (
             [(raw, True) for raw in section.get("applied_ops") or []]
@@ -300,37 +257,8 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 # statutes/7/2015/d/2/B.yaml encodes).
                 if not op_affects_encoding(enc["citation"], op_target, op_kind):
                     continue
-                # A persisted "applied" flag does not establish note
-                # scope. Recompute can consume historical diffs directly,
-                # without a corpus refresh or preservation step.
-                if was_applied and (
-                    is_session_law_note(target_citation) or is_session_law_note(op_target)
-                ):
-                    was_applied = stored_note_scope_proven(section, raw_op)
-                elif was_applied and not _has_current_codified_scope(raw_op, op_target):
-                    # The old serializer retained the operation prose but could
-                    # omit the header that distinguished a note from the Code.
-                    if legacy_scopes is None:
-                        legacy_scopes = _legacy_instruction_scopes(conn, bill_id, text_sha)
-                        stored_instructions = Counter(
-                            (_instruction_key(op), normalize_citation(stored["citation"]),
-                             normalize_citation(op.get("target") or stored["citation"]))
-                            for stored in payload.get("sections", [])
-                            for op in (stored.get("applied_ops") or [])
-                            + (stored.get("unapplied_ops") or [])
-                        )
-                    instruction = _instruction_key(raw_op)
-                    scope = (normalize_citation(target_citation), normalize_citation(op_target))
-                    scopes = legacy_scopes.get(instruction, {})
-                    # One parsed codified occurrence cannot prove duplicate
-                    # historical rows when a different header is now refused.
-                    was_applied = (
-                        scopes.get(scope) == stored_instructions[(instruction, *scope)]
-                        and not any(is_session_law_note(citation) for candidate in scopes
-                                    for citation in candidate)
-                    )
-                    if not was_applied:
-                        unverified_legacy_encodings.add(enc["id"])
+                if review_reason := section.get("scope_review"):
+                    scope_review_by_enc[enc["id"]] = review_reason
                 encoding_by_id[enc["id"]] = enc
                 bucket = applied_by_enc if was_applied else unapplied_by_enc
                 bucket.setdefault(enc["id"], []).append((Op(
@@ -373,10 +301,8 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             if previous:
                 eff_from = _iso_date(previous["effective_from"]) or eff_from
 
-        scope_note = (
-            "Stored amendment scope could not be verified from the bill text."
-            if encoding_id in unverified_legacy_encodings else ""
-        )
+        scope_note = scope_review_by_enc.get(encoding_id, "")
+        scope_review = bool(scope_note) or is_session_law_note(enc["citation"])
         if baseline_yaml is None:
             # Repo not checked out; record a no-op variant so the bill
             # page can show "no baseline available" rather than silently
@@ -393,7 +319,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                     fingerprint_ops, None),
                 text_sha256=text_sha,
                 proposed_by=None,
-                note_target=is_session_law_note(enc["citation"]),
+                scope_review=scope_review,
             )
             counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
             continue
@@ -459,7 +385,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 fingerprint_ops, baseline_yaml),
             text_sha256=text_sha,
             proposed_by="auto" if patched_yaml else None,
-            note_target=is_session_law_note(enc["citation"]),
+            scope_review=scope_review,
         )
         if outcome == "unchanged":
             counts["unchanged"] += 1
@@ -510,7 +436,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     text_sha256: str | None,
                     proposed_by: str | None,
                     legacy_fingerprint: str | None = None,
-                    note_target: bool = False) -> str:
+                    scope_review: bool = False) -> str:
     """Insert/update one variant row. Returns 'inserted' | 'updated' |
     'unchanged'.
 
@@ -522,7 +448,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     row = conn.execute(
         """
         SELECT id, source_ops_fingerprint, proposed_by, proposed_model, tier,
-               patched_rule_names, patched_yaml, diff_summary
+               patched_rule_names, patched_yaml, diff_summary, note
           FROM rule_variants WHERE bill_id=? AND file_path=?
         """,
         (bill_id, file_path),
@@ -536,8 +462,11 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             and row["patched_rule_names"] == rule_names
             and row["patched_yaml"] == patched_yaml
             and row["diff_summary"] == diff_summary
+            and (not scope_review or SUPERSEDED_MARKER not in (row["note"] or ""))
         )
-        if row["source_ops_fingerprint"] == ops_fingerprint and (was_llm or same_result):
+        if row["source_ops_fingerprint"] == ops_fingerprint and (
+            (was_llm and not scope_review) or same_result
+        ):
             _store_legacy_fingerprint(conn, bill_id, file_path,
                                       legacy_fingerprint)
             return "unchanged"
@@ -548,7 +477,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                           and inputs_changed(row["source_ops_fingerprint"],
                                              ops_fingerprint,
                                              legacy_fingerprint,
-                                             note_target=note_target))
+                                             scope_review=scope_review))
         if superseded_llm:
             stale = (f"{SUPERSEDED_MARKER} {row['proposed_model'] or 'LLM'} "
                      "proposal: bill amendments or baseline changed since "

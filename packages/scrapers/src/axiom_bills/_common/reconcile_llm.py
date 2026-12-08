@@ -50,8 +50,9 @@ from .corpus_client import (
     is_corpus_note_path,
 )
 from .db import DEFAULT_DB
-from .encodings import find_related_encodings, rule_scope_matches
+from .encodings import find_related_encodings, parse_citation_from_path
 from .reencoder_llm import DEFAULT_MODEL
+from .section_preservation import read_stored_payload, variant_scope_needs_review
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -197,8 +198,8 @@ LOOKUP_RULES_TOOL = {
     "description": "Look up encoded RuleSpec rules by legal citation "
                    "(e.g. '26 USC 32(a)') or rule file path (e.g. "
                    "'statutes/26/32.yaml'). Returns rule names, kinds, "
-                   "sources, and proof atoms. Includes the bill's pending "
-                   "'if enacted' variant for a lookup covering the whole file.",
+                   "sources, proof atoms, and any pending 'if enacted' "
+                   "variant drafted for this bill.",
     "input_schema": {
         "type": "object",
         "required": ["citation"],
@@ -355,18 +356,32 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     )
 
 
+_NOTE_RULE_EVIDENCE_REVIEW = (
+    "RuleSpec evidence for this scope is review-only until the matched atom "
+    "can be verified."
+)
+
+
 def _encoding_payload(
     conn: sqlite3.Connection,
     enc: sqlite3.Row,
     bill_id: str | None,
     *,
-    citation: str | None,
+    review_only: bool = False,
 ) -> dict:
     rules = []
-    excluded_evidence = False
+    payload = {
+        "repo": enc["repo"], "citation": enc["citation"],
+        "file_path": enc["file_path"], "rules": rules,
+    }
+    identity = parse_citation_from_path(Path(enc["file_path"]))
+    if (review_only or is_session_law_note(enc["citation"])
+            or (identity and is_session_law_note(identity[1]))):
+        payload["warning"] = _NOTE_RULE_EVIDENCE_REVIEW
+        return payload
     for r in conn.execute(
         """
-        SELECT id, rule_name, rule_kind, rule_source, rule_dtype, module_corpus_citation_path
+        SELECT id, rule_name, rule_kind, rule_source, rule_dtype
           FROM encoded_rules WHERE encoding_id = ?
         """, (enc["id"],),
     ):
@@ -381,37 +396,12 @@ def _encoding_payload(
                 """, (r["id"],),
             )
         ]
-        if citation is not None:
-            source = r["rule_source"]
-            module_path = r["module_corpus_citation_path"]
-            proof_paths = [a["corpus_citation_path"] for a in atoms if a["corpus_citation_path"]]
-            if not rule_scope_matches(citation, source, proof_paths or [module_path]):
-                excluded_evidence = True
-                continue
-            matching_atoms = [
-                atom for atom in atoms
-                if rule_scope_matches(
-                    citation, source, [atom["corpus_citation_path"] or module_path],
-                )
-            ]
-            excluded_evidence = excluded_evidence or len(matching_atoms) != len(atoms)
-            atoms = matching_atoms
         rules.append({
             "name": r["rule_name"], "kind": r["rule_kind"],
             "source": r["rule_source"], "dtype": r["rule_dtype"],
             "atoms": atoms,
         })
-    payload = {
-        "repo": enc["repo"], "citation": enc["citation"],
-        "file_path": enc["file_path"], "rules": rules,
-    }
-    if citation is not None and is_session_law_note(citation):
-        payload["warning"] = (
-            "Citation-scoped RuleSpec evidence for notes requires proof for "
-            "the matched atom; not available pending review."
-        )
-    # Whole-file YAML carries every rule and atom, including any excluded above.
-    if bill_id and (citation is None or (rules and not excluded_evidence)):
+    if bill_id:
         try:
             v = conn.execute(
                 """
@@ -424,7 +414,7 @@ def _encoding_payload(
                     and "no such column" not in str(exc)):
                 raise
             v = None
-        if v is not None:
+        if v is not None and not _variant_evidence_needs_review(conn, bill_id, enc):
             payload["bill_variant"] = {
                 "tier": v["tier"], "note": v["note"],
                 "proposed_by": v["proposed_by"],
@@ -432,6 +422,19 @@ def _encoding_payload(
                 if v["patched_yaml"] else None,
             }
     return payload
+
+
+def _variant_evidence_needs_review(
+    conn: sqlite3.Connection, bill_id: str, enc: sqlite3.Row,
+) -> bool:
+    try:
+        row = conn.execute("SELECT diffs FROM bills WHERE id=?", (bill_id,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc) and "no such column" not in str(exc):
+            raise
+        return False
+    checked = read_stored_payload(conn, bill_id, row["diffs"]) if row else None
+    return variant_scope_needs_review(checked, enc["citation"], enc["file_path"])
 
 
 def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
@@ -448,29 +451,37 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
         return (f'No encoded RuleSpec file matching "{raw}" is indexed. '
                 "Invalid subdivision; treat as not encoded rather than guessing.")
     c = raw if explicit_path else normalize_citation(raw)
-    enc_rows = find_related_encodings(conn, raw, match_file_path=True)
+    review_only = is_session_law_note(c)
+    # Recognize note file identities (including legacy aliases) for review.
+    # Code and CFR lookups keep the original whole-file query and payload.
+    enc_rows = find_related_encodings(conn, c) if review_only else conn.execute(
+        """
+        SELECT id, repo, citation, file_path
+          FROM axiom_encodings
+         WHERE citation = ? OR file_path = ?
+            OR ? LIKE citation || '(%'
+            OR ? LIKE citation || '.%'
+            OR citation LIKE ? || '(%'
+            OR citation LIKE ? || '.%'
+        """, (c, c, c, c, c, c),
+    ).fetchall()
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '
                 "Treat as not encoded rather than guessing.")
-    payloads = [
-        _encoding_payload(
-            conn,
-            enc,
-            bill_id,
-            citation=None if enc["file_path"] == c else c,
-        )
-        for enc in enc_rows[:3]
-    ]
+    payloads = [_encoding_payload(conn, enc, bill_id, review_only=review_only)
+                for enc in enc_rows[:3]]
     return _truncate(json.dumps(payloads, indent=2), 8000)
 
 
 def _execute_lookup(conn: sqlite3.Connection, bill_id: str | None,
-                    name: str, tool_input: Any) -> str:
+                    name: str, tool_input: Any, *, review_only: bool = False) -> str:
     citation = (tool_input or {}).get("citation", "")
     print(f"    [lookup] {name}({citation})", file=sys.stderr, flush=True)
     if name == LOOKUP_PROVISION_TOOL["name"]:
         return _resolve_provision(conn, citation)
     if name == LOOKUP_RULES_TOOL["name"]:
+        if review_only:
+            return _NOTE_RULE_EVIDENCE_REVIEW
         return _resolve_rules(conn, bill_id, citation)
     return f"Unknown tool: {name}"
 
@@ -521,7 +532,7 @@ def make_client():
 def _run_analyst(client, conn: sqlite3.Connection, bill_id: str, *,
                  system: str, user: str, model: str,
                  max_tokens: int = 16000, max_turns: int = 5,
-                 attempts: int = 2) -> dict | None:
+                 attempts: int = 2, review_only: bool = False) -> dict | None:
     """Agent loop: may call research tools, then must call
     record_verdict. Retries once (a fresh attempt) on a missing or invalid
     verdict or truncation; logs and returns None on persistent failure
@@ -582,7 +593,9 @@ def _run_analyst(client, conn: sqlite3.Connection, bill_id: str, *,
                         "Call record_verdict again with every required "
                         "field set to an allowed value."
                         if t.name == RECORD_VERDICT_TOOL["name"]
-                        else _execute_lookup(conn, bill_id, t.name, t.input)
+                        else _execute_lookup(
+                            conn, bill_id, t.name, t.input, review_only=review_only,
+                        )
                     ),
                 }
                 for t in tool_uses
@@ -747,6 +760,8 @@ def candidate_sections(diffs: dict | None) -> list[dict]:
             merged[citation] = base
             order.append(citation)
             continue
+        if reason := section.get("scope_review"):
+            base["scope_review"] = reason
         for op in applied:
             moved = dict(op)
             moved.setdefault(
@@ -859,13 +874,13 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
     ).fetchone()
     if not bill_row or not bill_row["diffs"]:
         return counts
-    diffs = (json.loads(bill_row["diffs"])
-             if isinstance(bill_row["diffs"], str) else bill_row["diffs"])
+    diffs = read_stored_payload(conn, bill_id, bill_row["diffs"])
     bill_number = bill_row["number"] or "unknown"
 
     for section in candidate_sections(diffs):
         counts["sections"] += 1
         citation = section["citation"]
+        review_only = bool(section.get("scope_review") or is_session_law_note(citation))
         fingerprint = section_fingerprint(section)
         existing = conn.execute(
             """
@@ -896,7 +911,7 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             encoded_model_json = (
                 _truncate(json.dumps(
                     _encoding_payload(
-                        conn, enc, bill_id, citation=citation,
+                        conn, enc, bill_id, review_only=review_only,
                     ), indent=2), 8000)
                 if enc is not None else
                 f"(rules for {file_path} are not indexed locally — use "
@@ -907,14 +922,14 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
                 client, conn, bill_id,
                 system=_bill_analyst_system(),
                 user=_bill_analyst_user(bill_number, section),
-                model=used_model,
+                model=used_model, review_only=review_only,
             )
             model_verdict = _run_analyst(
                 client, conn, bill_id,
                 system=_model_analyst_system(),
                 user=_model_analyst_user(bill_number, section,
                                          encoded_model_json),
-                model=used_model,
+                model=used_model, review_only=review_only,
             ) if bill_verdict is not None else None
 
             if bill_verdict is None or model_verdict is None:

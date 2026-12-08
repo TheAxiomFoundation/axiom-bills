@@ -636,6 +636,7 @@ def bill_diffs(bill_id: str) -> dict:
     bill_text = text_row[0]["text"] if text_row else ""
 
     from axiom_bills._common.corpus_client import fetch as fetch_corpus
+    from axiom_bills._common.corpus_client import is_compatible_provision, is_exact_provision
     from axiom_bills._common.amendments import (
         normalize_legal_text,
         slice_subsection,
@@ -643,6 +644,7 @@ def bill_diffs(bill_id: str) -> dict:
     )
     from axiom_bills._common.amendment_blocks import (
         apply_block,
+        is_note_edit_target,
         parse_bill_amendments,
     )
 
@@ -692,7 +694,9 @@ def bill_diffs(bill_id: str) -> dict:
         target = block.target
         encoding = _encoding_for(target)
         prov = fetch_corpus(target, db_path=DB_PATH)
-        if prov is None or not prov.body:
+        note_block = is_note_edit_target(target)
+        if (prov is None or not is_compatible_provision(target, prov)
+                or (not note_block and not prov.body)):
             sections.append(_unmatched_section(
                 target, encoding,
                 parse_warnings=block.parse_warnings,
@@ -705,26 +709,28 @@ def bill_diffs(bill_id: str) -> dict:
             # Exact rows only: fetch_corpus falls back to ancestors, and
             # an ancestor body is a wider span than the citation names.
             row = fetch_corpus(citation, db_path=DB_PATH)
-            return row.body if row is not None and row.is_exact_match else None
+            return row.body if row is not None and is_exact_provision(citation, row) else None
 
+        exact_match = is_exact_provision(target, prov)
         applied_result = apply_block(
-            block, prov.body, slice_subsection,
+            block, prov.body or "", slice_subsection,
             resolve_scope=_exact_corpus_body,
-            body_is_exact=prov.is_exact_match,
+            body_is_exact=exact_match,
+            body_scope_path=prov.citation_path,
         )
         # Diff is computed against the block's *scope* (the slice), not
         # the full corpus body — keeps the visible change tight.
         before = applied_result.before_text or prov.body
         after = applied_result.after_text or before
-        before_norm = normalize_legal_text(before)
-        after_norm = normalize_legal_text(after)
+        before_norm = normalize_legal_text(before) if prov.body is not None else None
+        after_norm = normalize_legal_text(after) if prov.body is not None else None
         diff = unified_diff(before_norm, after_norm) if applied_result.applied else []
 
         sections.append({
             "citation": target,
             "in_corpus": True,
-            "exact_corpus_match": prov.is_exact_match,
-            "sliced_subsection": not prov.is_exact_match,
+            "exact_corpus_match": exact_match,
+            "sliced_subsection": not exact_match and not note_block,
             "matched_corpus_path": prov.citation_path,
             "heading": prov.heading,
             "citation_path": prov.citation_path,
@@ -735,7 +741,7 @@ def bill_diffs(bill_id: str) -> dict:
             "unapplied_ops": [{**_op_dict(o), "note": note}
                               for o, note in applied_result.unapplied],
             "parse_warnings": block.parse_warnings + applied_result.notes,
-            "block_raw": block.raw[:1200] if block.parse_warnings else None,
+            "block_raw": block.raw[:1200] if block.parse_warnings or note_block else None,
             "has_rulespec":  bool(encoding),
             "encoding":      encoding,
             "axiom_url":     f"{AXIOM_APP_URL}/{prov.citation_path}",
@@ -782,6 +788,10 @@ def _unmatched_section(citation: str, encoding: dict | None, *,
                        operations: list | None = None,
                        block_raw: str | None = None) -> dict:
     """Section payload when corpus has no row for this target."""
+    from axiom_bills._common.amendment_blocks import is_note_edit_target
+    from axiom_bills._common.citation_scope import NOTE_EDIT_REVIEW_REASON
+
+    note_block = is_note_edit_target(citation)
     return {
         "citation": citation,
         "in_corpus": False,
@@ -794,7 +804,11 @@ def _unmatched_section(citation: str, encoding: dict | None, *,
         "applied_text": None,
         "diff": [],
         "applied_ops": [],
-        "unapplied_ops": [_op_dict(o) for o in (operations or [])],
+        "unapplied_ops": [
+            {**_op_dict(o), "note": NOTE_EDIT_REVIEW_REASON}
+            if note_block or is_note_edit_target(o.target) else _op_dict(o)
+            for o in (operations or [])
+        ],
         "parse_warnings": parse_warnings or [],
         "block_raw": block_raw[:1200] if block_raw else None,
         "has_rulespec": bool(encoding),

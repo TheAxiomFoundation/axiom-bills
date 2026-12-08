@@ -122,16 +122,8 @@ def parse_citation_from_path(repo_relative: Path) -> tuple[str, str] | None:
     return None
 
 
-def find_related_encodings(
-    conn: sqlite3.Connection, citation: str, *, match_file_path: bool = False,
-) -> list[sqlite3.Row]:
+def find_related_encodings(conn: sqlite3.Connection, citation: str) -> list[sqlite3.Row]:
     """Find files with the same citation or a containing or nested scope."""
-    if match_file_path and citation.endswith(".yaml"):
-        # Explicit file paths are opaque keys, not legal citations. Do not
-        # normalize their punctuation or broaden them to a citation search.
-        return conn.execute(
-            "SELECT * FROM axiom_encodings WHERE file_path = ?", (citation,),
-        ).fetchall()
     query = normalize_citation(citation)
     # The codified stem collects path-derived note labels like 32(a)(note).
     # Include aliases with bare or comma-separated markers, then compare scope.

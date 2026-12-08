@@ -38,9 +38,11 @@ SCHEMA_MIGRATIONS = [
     "058_needs_new_encoding.sql",
 ]
 
+NOTE_EDIT_REVIEW_REASON = "note edits are review-only until note scope is grammar-proven"
 OSHA = "29 USC 655(b)"
 OP = {"kind": "strike-insert", "target": OSHA, "needle": "30 days",
-      "payload": "60 days", "raw": "by striking “30 days” and "
+      "payload": "60 days", "scope_source": "sliced", "scope_path": None,
+      "raw": "by striking “30 days” and "
                                    "inserting “60 days”"}
 
 
@@ -129,7 +131,7 @@ def test_keeps_stored_section_when_bill_text_is_unchanged():
        stored_marker=st.sampled_from(("(note)", " note", ", NOTE")))
 @example(section=32, fresh_marker=" note", stored_marker="(note)")
 @example(section=32, fresh_marker="(note)", stored_marker=" note")
-def test_equivalent_note_citations_keep_the_stored_diff(section, fresh_marker, stored_marker):
+def test_equivalent_note_citations_keep_corpus_context(section, fresh_marker, stored_marker):
     fresh_citation = f"26 USC {section}{fresh_marker}"
     stored_citation = f"26 USC {section}{stored_marker}"
     path = f"us/statute/26/{section}/note"
@@ -144,7 +146,9 @@ def test_equivalent_note_citations_keep_the_stored_diff(section, fresh_marker, s
     assert kept == 1
     (preserved,) = merged["sections"]
     assert preserved["current_text"] == stored["current_text"]
-    assert preserved["diff"] == stored["diff"]
+    assert preserved["applied_text"] == stored["current_text"]
+    assert preserved["applied_ops"] == preserved["diff"] == []
+    assert preserved["unapplied_ops"][0]["note"] == NOTE_EDIT_REVIEW_REASON
     assert preserved["corpus_stale"] is True
 
 
@@ -165,7 +169,8 @@ def test_legacy_note_diff_with_unverified_corpus_path_stays_a_miss(matched_path,
     merged, kept = preserve_stored_sections(fresh, stored)
 
     assert kept == 0
-    assert merged is fresh
+    assert not merged["sections"][0]["in_corpus"]
+    assert merged["sections"][0]["unapplied_ops"][0]["note"] == NOTE_EDIT_REVIEW_REASON
 
 
 def test_stored_unscoped_note_edit_preserves_only_corpus_text():
@@ -185,7 +190,9 @@ def test_stored_unscoped_note_edit_preserves_only_corpus_text():
     assert section["applied_text"] == section["current_text"]
     assert section["diff"] == []
     assert section["applied_ops"] == []
-    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["unapplied_ops"] == [
+        {**op, "scope_source": "", "note": NOTE_EDIT_REVIEW_REASON}
+    ]
     assert section["corpus_diff_dropped"] is True
 
 
@@ -212,7 +219,7 @@ def test_stored_note_strike_with_unverified_slice_drops_diff(citation, scope, cu
     assert section["applied_text"] == stored["current_text"]
     assert section["diff"] == []
     assert section["applied_ops"] == []
-    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["unapplied_ops"] == [{**op, "note": NOTE_EDIT_REVIEW_REASON}]
     assert section["corpus_diff_dropped"] is True
 
 
@@ -288,7 +295,7 @@ def test_exact_parent_path_cannot_vouch_for_nested_op(scope):
 
 
 @pytest.mark.parametrize("ancestor", [False, True], ids=["exact-parent", "ancestor"])
-def test_exact_child_proof_preserves_nested_strike(ancestor):
+def test_exact_child_proof_keeps_context_and_gates_nested_strike(ancestor):
     fresh, stored = _historical_note_strike(ancestor=ancestor, canonical=True)
     stored["current_text"] = "(1) $600." if ancestor else "(1) $600. (2) $750."
     stored["applied_text"] = "(1) ." if ancestor else "(1) . (2) $750."
@@ -302,9 +309,10 @@ def test_exact_child_proof_preserves_nested_strike(ancestor):
     merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
     assert kept == 1
     section = merged["sections"][0]
-    assert not section.get("corpus_diff_dropped")
-    assert section["applied_text"] == stored["applied_text"]
-    assert section["diff"] == stored["diff"]
+    assert section["corpus_diff_dropped"]
+    assert section["applied_text"] == stored["current_text"]
+    assert section["applied_ops"] == section["diff"] == []
+    assert section["unapplied_ops"][0]["note"] == NOTE_EDIT_REVIEW_REASON
 
 
 @pytest.mark.parametrize(("applied_text", "diff", "dropped"), [
@@ -440,7 +448,7 @@ def test_same_raw_text_parsed_differently_is_a_changed_parse():
 def test_application_by_products_do_not_count_as_a_changed_parse():
     """`note` and `scope_source` come from applying an op, not parsing it."""
     stored_section = _matched(
-        applied_ops=[],
+        applied_ops=[], diff=[], applied_text=_matched()["current_text"],
         unapplied_ops=[{**OP, "note": "needle not found",
                         "scope_source": "heuristic"}])
     fresh = _payload(_missed(), sha="sha-1")
@@ -955,14 +963,11 @@ def test_sync_local_historical_note_delta(scope):
 
     section = rows[0]["diffs"]["sections"][0]
     assert section["current_text"] == stored["current_text"]
-    if scope == "exact":
-        assert section == stored
-    else:
-        assert section["corpus_diff_dropped"]
-        assert section["applied_text"] == section["current_text"]
-        assert section["applied_ops"] == section["diff"] == []
-        assert "scope" in section["unapplied_ops"][0]["note"]
-        assert "scope" in section["parse_warnings"][-1]
+    assert section["corpus_diff_dropped"]
+    assert section["applied_text"] == section["current_text"]
+    assert section["applied_ops"] == section["diff"] == []
+    assert section["unapplied_ops"][0]["note"] == NOTE_EDIT_REVIEW_REASON
+    assert section["parse_warnings"][-1] == NOTE_EDIT_REVIEW_REASON
 
 
 def test_sync_backstop_fails_when_the_stored_rows_cannot_be_read(monkeypatch):
@@ -1026,7 +1031,7 @@ def test_stored_diffs_fetch_is_chunked_and_skips_null_diffs(monkeypatch):
 # ------------------------------------------- reconciliation of kept sections
 
 
-REDESIGNATE = {"kind": "redesignate", "target": OSHA, "needle": "",
+REDESIGNATE = {"kind": "redesignate", "target": OSHA, "needle": "", "scope_path": None,
                "payload": "", "anchor": "", "redesignate_to": "(b)",
                "raw": "by redesignating paragraph (1) as subsection (b)"}
 

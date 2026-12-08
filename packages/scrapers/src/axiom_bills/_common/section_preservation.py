@@ -26,10 +26,21 @@ depends on whether the stored diff still answers the instruction:
 from __future__ import annotations
 
 import copy
+import json
+import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Callable
 
-from .citation_scope import is_ancestor, is_session_law_note, normalize_citation
-from .corpus_client import citation_to_path, corpus_path_aliases, corpus_path_matches_note
+from .amendment_blocks import is_note_edit_target, parse_bill_amendments
+from .citation_scope import (
+    NOTE_EDIT_REVIEW_REASON,
+    is_session_law_note,
+    normalize_citation,
+    op_affects_encoding,
+)
+from .corpus_client import (
+    citation_to_path, corpus_path_aliases, corpus_path_matches_note, is_corpus_note_path,
+)
 
 # Derived from the rulespec index, not from corpus text, so the fresh
 # run's values are the current ones even when its corpus lookup missed.
@@ -58,7 +69,7 @@ _OP_PARSE_FIELDS = (
 # a lead-in, so it carries none of its own: the reconciliation prompt
 # renders an unapplied op as "[could not be auto-applied: <note>] <raw>".
 NOT_REAPPLIED_NOTE = "the corpus did not serve this section at this refresh"
-UNPROVED_NOTE_SCOPE = "Stored note edit lacked verified exact operation scope."
+UNVERIFIED_SCOPE = "Stored amendment scope could not be verified from the bill text."
 
 
 def touch_flags(sections: list[dict]) -> tuple[bool, bool, bool]:
@@ -121,60 +132,154 @@ def _same_instruction(fresh: dict, stored: dict, *, same_bill_text: bool) -> boo
     return same_bill_text or has_raw
 
 
-def stored_note_scope_proven(section: dict, op: dict) -> bool:
-    """Positive op-level scope proof, including for consumers of old payloads.
+def _instruction_scope(section: str, op: dict) -> tuple[str, str]:
+    return normalize_citation(section), normalize_citation(op.get("target") or section)
 
-    A path belonging to the note is sufficient to keep corpus context, not
-    to certify an edit to one of its children. Legacy rows may have neither
-    scope field, or may label a marker slice as block scope. Accept only a
-    verified exact block or an exact child row uniquely located by the
-    applier. No heuristic slice qualifies, even with an exact enclosing row.
-    """
-    citation = section.get("citation") or ""
-    target = op.get("target") or ""
-    section_path = citation_to_path(citation)
-    op_path = citation_to_path(target)
-    if not (
-        section.get("in_corpus")
-        and is_session_law_note(citation)
-        and is_session_law_note(target)
-        and section_path
-        and op_path
-        and op.get("scope_path") in corpus_path_aliases(op_path)
+
+def _instruction_key(op: dict) -> tuple:
+    return (
+        op.get("kind"), op.get("needle") or "", op.get("payload") or "",
+        op.get("anchor") or "", op.get("redesignate_to") or "", bool(op.get("at_end")),
+    )
+
+
+def _current_codified_scope(op: dict, target: str, *, applied: bool) -> bool:
+    source = op.get("scope_source")
+    if not applied or source in ("sliced", "unscoped"):
+        # Current serializers include a null exact path for unresolved and
+        # fallback operations. Main's older serializer omitted the field.
+        return "scope_path" in op and op["scope_path"] is None
+    path = citation_to_path(target)
+    return bool(path and source in ("block", "corpus")
+                and op.get("scope_path") in corpus_path_aliases(path))
+
+
+def _note_scope(section: dict) -> bool:
+    if is_note_edit_target(section.get("citation") or ""):
+        return True
+    if any(
+        is_note_edit_target(op.get("target") or "")
+        or is_corpus_note_path(op.get("scope_path") or "")
+        for op in _all_ops(section)
     ):
-        return False
-    block = normalize_citation(citation)
-    edit = normalize_citation(target)
-    if not (edit == block or is_ancestor(block, edit)):
-        return False
-    paths = {section.get("matched_corpus_path"), section.get("citation_path")} - {None, ""}
-    if not paths or not all(
-        path.startswith("us/statute/") and corpus_path_matches_note(citation, path)
-        for path in paths
-    ):
-        return False
-    if op.get("scope_source") == "block":
-        return (
-            block == edit
-            and bool(section.get("exact_corpus_match"))
-            and not section.get("sliced_subsection")
-            and all(path in corpus_path_aliases(section_path) for path in paths)
-        )
-    return op.get("scope_source") == "corpus"
-
-
-def _unproved_note_delta(section: dict) -> bool:
-    note_section = is_session_law_note(section.get("citation") or "")
-    applied_ops = section.get("applied_ops") or ()
-    if not applied_ops:
-        return note_section and (
-            bool(section.get("diff"))
-            or section.get("applied_text") != section.get("current_text")
-        )
+        return True
     return any(
-        (note_section or is_session_law_note(op.get("target") or ""))
-        and not stored_note_scope_proven(section, op)
-        for op in applied_ops
+        is_corpus_note_path(path)
+        for path in (section.get("matched_corpus_path"), section.get("citation_path"))
+        if path
+    )
+
+
+def bill_text_at_sha(conn: sqlite3.Connection, bill_id: str, sha: str | None) -> str | None:
+    if not sha:
+        return None
+    row = conn.execute(
+        "SELECT text FROM bill_texts WHERE bill_id=? AND text_sha256=? LIMIT 1",
+        (bill_id, sha),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def verify_stored_section_scope(
+    payload: dict | None, *, bill_text_for_sha: Callable[[str], str | None] | None = None,
+    mark_checked: bool = False,
+) -> dict | None:
+    """Classify stored instructions before using edits or assigning their scope.
+
+    Main's serializer could omit the header and flatten a note to its Code
+    section. Reparse the source version and compare both parsed targets and
+    occurrence counts. Current application provenance can serve when the
+    source version is unavailable. Neither kind of proof enables note edits.
+    """
+    if not payload:
+        return payload
+    sections = payload.get("sections") or []
+    sha = payload.get("source_text_sha256")
+    text = bill_text_for_sha(sha) if sha and bill_text_for_sha else None
+    parsed: dict[tuple, dict[tuple[str, str], list[str]]] = defaultdict(lambda: defaultdict(list))
+    stored_counts = Counter()
+    if text is not None:
+        for block in parse_bill_amendments(text):
+            for op in block.operations:
+                instruction = vars(op)
+                key = _instruction_key(instruction)
+                scope = _instruction_scope(block.target, instruction)
+                parsed[key][scope].append(block.raw)
+        stored_counts.update(
+            (_instruction_key(op), _instruction_scope(section.get("citation") or "", op))
+            for section in sections
+            for op in _all_ops(section)
+        )
+
+    checked = []
+    for section in sections:
+        reason = section.get("scope_review")
+        raw = section.get("block_raw")
+        applied_ops = section.get("applied_ops") or []
+        if _note_scope(section):
+            reason = NOTE_EDIT_REVIEW_REASON
+        elif _has_delta(section) and not applied_ops:
+            reason = reason or UNVERIFIED_SCOPE
+        operations = [(op, True) for op in applied_ops] + [
+            (op, False) for op in section.get("unapplied_ops") or []
+        ]
+        for op, was_applied in operations:
+            if reason == NOTE_EDIT_REVIEW_REASON:
+                break
+            scope = _instruction_scope(section.get("citation") or "", op)
+            instruction = _instruction_key(op)
+            current = _current_codified_scope(op, scope[1], applied=was_applied)
+            scopes = parsed.get(instruction, {})
+            note_headers = {
+                block_raw for candidate, block_raws in scopes.items()
+                if any(is_note_edit_target(citation) for citation in candidate)
+                for block_raw in block_raws
+            }
+            if text is None:
+                verified = current
+            else:
+                verified = (
+                    len(scopes.get(scope, ())) == stored_counts[instruction, scope]
+                    and (current or not note_headers)
+                )
+            if not verified and note_headers:
+                reason = NOTE_EDIT_REVIEW_REASON
+                if len(note_headers) == 1:
+                    raw = next(iter(note_headers))[:1200]
+            elif not verified:
+                reason = reason or UNVERIFIED_SCOPE
+        if reason:
+            section = _review_only(section, section, reason, raw=raw)
+        checked.append(section)
+    if mark_checked:
+        return {**payload, "sections": checked, "scope_checked": True}
+    return {**payload, "sections": checked} if checked != sections else payload
+
+
+def read_stored_payload(conn: sqlite3.Connection, bill_id: str, raw) -> dict | None:
+    payload = json.loads(raw) if isinstance(raw, str) else raw
+    return verify_stored_section_scope(
+        payload, bill_text_for_sha=lambda sha: bill_text_at_sha(conn, bill_id, sha),
+    )
+
+
+def variant_scope_needs_review(
+    payload: dict | None, citation: str | None, file_path: str,
+) -> bool:
+    """Does any review-only section of a checked payload drive this variant?"""
+    if not citation or is_note_edit_target(citation):
+        return True
+    return any(
+        section.get("scope_review")
+        and (
+            (section.get("encoding") or {}).get("file_path") == file_path
+            or any(
+                op_affects_encoding(citation, op.get("target") or section.get("citation") or "",
+                                    op.get("kind") or "")
+                for op in _all_ops(section)
+            )
+        )
+        for section in (payload or {}).get("sections") or []
     )
 
 
@@ -198,21 +303,34 @@ def _text_only(fresh: dict, stored: dict, *, operation_note: str = NOT_REAPPLIED
     return kept
 
 
-def discard_unproved_note_deltas(payload: dict | None) -> dict | None:
-    """Keep corpus facts when an outgoing note delta lacks operation proof."""
-    if not payload:
-        return payload
-    checked = []
-    changed = False
-    for section in payload.get("sections") or []:
-        if _unproved_note_delta(section):
-            changed = True
-            section = _text_only(section, section, operation_note=UNPROVED_NOTE_SCOPE)
-            section["parse_warnings"] = [
-                *(section.get("parse_warnings") or ()), UNPROVED_NOTE_SCOPE,
-            ]
-        checked.append(section)
-    return {**payload, "sections": checked} if changed else payload
+def _has_delta(section: dict) -> bool:
+    return bool(
+        section.get("applied_ops")
+        or section.get("diff")
+        or (
+            section.get("applied_text") is not None
+            and section.get("applied_text") != section.get("current_text")
+        )
+    )
+
+
+def _review_only(fresh: dict, stored: dict, reason: str, *, raw: str | None) -> dict:
+    kept = _text_only(fresh, stored, operation_note=reason)
+    if not (stored.get("corpus_diff_dropped") or _has_delta(stored)):
+        kept.pop("corpus_diff_dropped")
+    kept["scope_review"] = reason
+    for op in kept["unapplied_ops"]:
+        if "scope_source" in op:
+            op["scope_source"] = ""
+        if "scope_path" in op:
+            op["scope_path"] = None
+    if raw:
+        kept["block_raw"] = raw
+    warnings = list(kept.get("parse_warnings") or [])
+    if reason not in warnings:
+        warnings.append(reason)
+    kept["parse_warnings"] = warnings
+    return kept
 
 
 def preserve_stored_sections(
@@ -220,6 +338,7 @@ def preserve_stored_sections(
     stored: dict | None,
     *,
     stored_as_of: str | None = None,
+    bill_text_for_sha: Callable[[str], str | None] | None = None,
 ) -> tuple[dict | None, int]:
     """Merge ``stored`` sections into ``fresh`` where fresh missed corpus.
 
@@ -237,7 +356,7 @@ def preserve_stored_sections(
     * a session-law note's stored corpus paths identify that note.
 
     When the parsed operations also match (see ``_same_instruction``)
-    and no applied note edit had an unverified scope, the whole stored
+    and the scope is verified as codified, the whole stored
     section comes back. Otherwise only its corpus facts do, under the
     fresh operations, marked ``corpus_diff_dropped``.
 
@@ -254,6 +373,8 @@ def preserve_stored_sections(
     """
     if not fresh or not stored:
         return fresh, 0
+    fresh = verify_stored_section_scope(fresh, bill_text_for_sha=bill_text_for_sha)
+    stored = verify_stored_section_scope(stored, bill_text_for_sha=bill_text_for_sha)
     fresh_sections = fresh.get("sections") or []
     stored_sections = stored.get("sections") or []
     if not fresh_sections or not stored_sections:
@@ -291,21 +412,17 @@ def preserve_stored_sections(
             if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
                 merged.append(section)
                 continue
-        unverified_note_edit = _unproved_note_delta(source)
-        if not unverified_note_edit and _same_instruction(
-            section, source, same_bill_text=same_bill_text
-        ):
+        scope_review = section.get("scope_review") or source.get("scope_review")
+        if scope_review:
+            kept = _review_only(section, source, scope_review,
+                                raw=section.get("block_raw") or source.get("block_raw"))
+        elif _same_instruction(section, source, same_bill_text=same_bill_text):
             kept = copy.deepcopy(source)
             for field in _ENCODING_FIELDS:
                 if field in section:
                     kept[field] = section[field]
         else:
             kept = _text_only(section, source)
-            if unverified_note_edit:
-                kept["parse_warnings"] = [
-                    *(kept.get("parse_warnings") or ()),
-                    UNPROVED_NOTE_SCOPE,
-                ]
         kept["corpus_stale"] = True
         if source.get("corpus_text_as_of"):
             kept["corpus_text_as_of"] = source["corpus_text_as_of"]
