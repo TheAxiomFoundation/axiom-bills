@@ -356,27 +356,25 @@ def _upsert_versions(conn: sqlite3.Connection, bill_id: str, versions) -> None:
 
 
 def _refresh_current_status(conn: sqlite3.Connection, bill_id: str) -> None:
-    """Roll up bill_actions → bills.current_status using STATUS_ORDER."""
+    """Use the highest-ranked action, keeping the first inserted on ties."""
     rows = conn.execute(
         """
         SELECT normalized_status, occurred_at
           FROM bill_actions
          WHERE bill_id = ? AND normalized_status IS NOT NULL
+         ORDER BY rowid
         """,
         (bill_id,),
     ).fetchall()
-    if not rows:
-        return
-    best_rank = -1
-    best: tuple[str, str] | None = None
+    best_rank = STATUS_ORDER[NormalizedStatus.UNKNOWN]
+    best: tuple[str, str | None] = (NormalizedStatus.UNKNOWN.value, None)
     for row in rows:
         status = NormalizedStatus(row["normalized_status"])
         rank = STATUS_ORDER[status]
         if rank > best_rank:
             best_rank = rank
             best = (status.value, row["occurred_at"])
-    if best is not None:
-        conn.execute(
-            "UPDATE bills SET current_status = ?, current_status_at = ? WHERE id = ?",
-            (best[0], best[1], bill_id),
-        )
+    conn.execute(
+        "UPDATE bills SET current_status = ?, current_status_at = ? WHERE id = ?",
+        (*best, bill_id),
+    )
