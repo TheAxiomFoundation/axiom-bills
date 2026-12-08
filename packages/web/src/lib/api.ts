@@ -26,7 +26,7 @@ export type Jurisdiction = {
 
 export type CoverageSummary = {
   totals: { full: number; stub: number; planned: number };
-  states: { code: string; name: string; coverage: Coverage; source_url: string }[];
+  states: Jurisdiction[];
 };
 
 export type BillKind =
@@ -289,18 +289,11 @@ async function jurisdictions(): Promise<Jurisdiction[]> {
 }
 
 async function coverage(): Promise<CoverageSummary> {
-  const { data: js, error } = await supabase
-    .from("jurisdictions")
-    .select("code, name, coverage, source_url, level")
-    .eq("level", "state")
-    .order("name");
-  if (error) throw error;
+  const states = (await jurisdictions())
+    .filter((j) => j.level === "state")
+    .sort((a, b) => a.name.localeCompare(b.name));
   const totals = { full: 0, stub: 0, planned: 0 };
-  const states = (js ?? []).map((j) => {
-    const c = j.coverage as Coverage;
-    totals[c] += 1;
-    return { code: j.code, name: j.name, coverage: c, source_url: j.source_url };
-  });
+  for (const state of states) totals[state.coverage] += 1;
   return { totals, states };
 }
 

@@ -275,6 +275,25 @@ ACT_TO_TITLE: dict[str, str] = {
     "farm security and rural investment act": "7",
 }
 
+# Acts whose section numbers are the Code section numbers of the mapped
+# title, so "section 24 of the Internal Revenue Code" is 26 U.S.C. 24.
+# Every other act in ACT_TO_TITLE is classified into its title section by
+# section under different numbers: Social Security Act §223 is
+# 42 U.S.C. 423 and §1837 is 42 U.S.C. 1395p; Food and Nutrition Act §5
+# is 7 U.S.C. 2014. Reusing such an act's own section number cites a
+# section that doesn't exist or an unrelated one (#117), so only these
+# acts may turn an act section into a Code citation.
+CODE_ALIGNED_ACTS: frozenset[str] = frozenset({"internal revenue code"})
+
+
+def _act_key(act_text: str) -> str | None:
+    """The ACT_TO_TITLE key an act name matches, or None."""
+    act = re.sub(r"\s+", " ", act_text).lower().strip()
+    for key in ACT_TO_TITLE:
+        if key in act:
+            return key
+    return None
+
 # "Section 1533(a) of the Endangered Species Act of 1973 (16 U.S.C. 1533(a)) is amended"
 #
 # Match the citation at the start of an outer parenthetical. Subdivision
@@ -425,11 +444,15 @@ def _resolve_target(header_text: str, section_with_subs: str,
       2. A "title N, United States Code" direct reference — bills
          amending uncodified titles (10, 40, 49, 54) often use this
          form instead of a parenthetical.
-      3. An "of the <Act>" fallback mapping the act name to a title.
+      3. An "of the <Act>" fallback mapping the act name to a title —
+         only for acts in CODE_ALIGNED_ACTS. Any other mapped act
+         leaves the target unresolved: its section numbers are not
+         its Code section numbers.
       4. "of such title" / "of such Code" → use `chain_title`, the
          title resolved by the most recent previous block in the bill.
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
-         establishes IRC for the whole bill).
+         establishes IRC for the whole bill), for headers that name
+         no act.
     """
     _, opening, labels = section_with_subs.partition("(")
     header_subdivisions = opening + labels
@@ -479,24 +502,28 @@ def _resolve_target(header_text: str, section_with_subs: str,
 
     m = _ACT_RE.search(header_text)
     if m:
-        # Normalize whitespace — GPO line wraps inject newlines into
-        # the captured act name, so direct `key in act` lookups miss.
-        act = re.sub(r"\s+", " ", m.group("act")).lower().strip()
-        for key, title in ACT_TO_TITLE.items():
-            if key in act:
-                return f"{title} USC {section_with_subs}"
+        # _act_key normalizes whitespace — GPO line wraps inject
+        # newlines into the captured act name.
+        key = _act_key(m.group("act"))
+        if key is not None:
+            if key in CODE_ALIGNED_ACTS:
+                return f"{ACT_TO_TITLE[key]} USC {section_with_subs}"
+            # A known act whose numbering differs from the Code's. With
+            # no section-level classification table, any Code section we
+            # built from its section number would be a guess (#117).
+            return None
 
     if chain_title and _CHAIN_REF_RE.search(header_text):
         return f"{chain_title} USC {section_with_subs}"
 
-    # The header names an Act we couldn't map (e.g. "Section 1 of the
-    # Act of July 31, 1947" with an et-seq parenthetical we also missed).
-    # Falling through to the bill-level context title fabricated a
-    # confident wrong citation ("26 USC 1") — worse than admitting the
-    # target is unresolved. "such Act" chain references are exempt: they
-    # refer to whatever the context established.
-    if re.search(r"\bAct\b", header_text) and \
-            not re.search(r"\bsuch\s+Act\b", header_text):
+    # The header names an Act we couldn't place (e.g. "Section 1 of the
+    # Act of July 31, 1947" with an et-seq parenthetical we also missed,
+    # or "Section 1837 of such Act"). Falling through to the bill-level
+    # context title fabricated confident wrong citations ("26 USC 1",
+    # "42 USC 1837") — worse than admitting the target is unresolved. A
+    # context title only ever comes from a Code-aligned act, and the
+    # only one is a Code, so no "such Act" reference can resolve by it.
+    if re.search(r"\bAct\b", header_text):
         return None
 
     if context_title:
@@ -531,16 +558,22 @@ def _scan_context_title(text_before_block: str,
     "of such Code" in their first amendment block without having
     introduced the code first, but mention it later (or in the bill's
     long title at the very top).
+
+    An act context whose numbering differs from the Code's (Social
+    Security Act, Food and Nutrition Act, ...) establishes no title:
+    "Section 1837" in a Social Security Act bill is not 42 U.S.C. 1837
+    (#117).
     """
+    def _aligned_title(act_text: str) -> str | None:
+        key = _act_key(act_text)
+        return ACT_TO_TITLE[key] if key in CODE_ALIGNED_ACTS else None
+
     # First try the pre-block prose (most specific).
     if _IRC_CONTEXT_RE.search(text_before_block):
         return "26"
     matches = list(_ACT_CONTEXT_RE.finditer(text_before_block))
     if matches:
-        act = re.sub(r"\s+", " ", matches[-1].group("act")).lower().strip()
-        for key, title in ACT_TO_TITLE.items():
-            if key in act:
-                return title
+        return _aligned_title(matches[-1].group("act"))
 
     # Fall back to scanning the full bill for any code/act mention.
     if full_text is not None:
@@ -548,10 +581,7 @@ def _scan_context_title(text_before_block: str,
             return "26"
         matches = list(_ACT_CONTEXT_RE.finditer(full_text))
         if matches:
-            act = re.sub(r"\s+", " ", matches[0].group("act")).lower().strip()
-            for key, title in ACT_TO_TITLE.items():
-                if key in act:
-                    return title
+            return _aligned_title(matches[0].group("act"))
     return None
 
 
