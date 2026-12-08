@@ -244,7 +244,7 @@ def test_a_metadata_fix_keeps_the_id_and_first_stored_time(tmp_path, live_rest) 
 
 def test_a_concurrent_insert_on_the_same_undated_key_keeps_the_first_row(tmp_path, live_rest) -> None:
     _ci_run(tmp_path, [_bill([])], "parent-bill")
-    live_rest.database.run_file(MIGRATIONS / "20261106120000_bill_action_event_key.sql")
+    live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
     bill_id = live_rest.database.run("select id from bills.bills")
     first, later = [supabase_sync._action_changes([_scraped(
         f"2026-06-0{day}T00:00:00+00:00", undated=True, bill_id=bill_id,
@@ -265,7 +265,7 @@ def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
     tmp_path, live_rest, monkeypatch, first_is_undated,
 ) -> None:
     _ci_run(tmp_path, [_bill([])], "parent-bill")
-    live_rest.database.run_file(MIGRATIONS / "20261106120000_bill_action_event_key.sql")
+    live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
     first = BillAction(
         occurred_at=datetime(2026, 6, 1), action_text="Amended", undated=first_is_undated,
     )
