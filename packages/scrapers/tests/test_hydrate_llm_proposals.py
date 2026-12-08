@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from axiom_bills._common import supabase_sync
 from axiom_bills._common.variants import FINGERPRINT_SCHEME
 
@@ -34,12 +36,13 @@ CURRENT = f"{FINGERPRINT_SCHEME}:" + "a" * 64
 
 
 def _add_variant(db_path: str, fingerprint: str,
-                 legacy: str | None = None) -> None:
+                 legacy: str | None = None, *, citation="26 USC 32(a)") -> None:
     conn = sqlite3.connect(db_path)
     conn.execute(
         "INSERT INTO axiom_encodings (id, jurisdiction, repo, kind, citation,"
         " file_path) VALUES ('e1', 'us', 'rulespec-us', 'statute',"
-        " '26 USC 32(a)', 'statutes/26/32.yaml')"
+        " ?, 'statutes/26/32.yaml')",
+        (citation,),
     )
     conn.execute(
         """
@@ -145,3 +148,21 @@ def test_local_row_on_an_older_scheme_is_not_compared(tmp_path, monkeypatch):
 
     assert counts["older_scheme"] == 1
     assert not _variant(db_path)["note"]
+
+
+@pytest.mark.parametrize("remote_fp", [f"{FINGERPRINT_SCHEME}:" + "b" * 64, "c" * 64],
+                         ids=["v2", "pre-scheme"])
+def test_unverified_note_fingerprint_transition_is_not_stamped(
+    tmp_path, monkeypatch, remote_fp
+):
+    db_path = _make_db(tmp_path)
+    _add_variant(db_path, CURRENT, legacy="d" * 64, citation="26 USC 32 note(1)")
+    _patch_remote(monkeypatch, _remote(remote_fp))
+
+    counts = supabase_sync.hydrate_llm_proposals(db_path)
+
+    assert counts["older_scheme"] == 1
+    assert counts["stale_remote"] == counts["hydrated"] == 0
+    v = _variant(db_path)
+    assert v["patched_yaml"] is None
+    assert not v["note"]

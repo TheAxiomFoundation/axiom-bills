@@ -37,9 +37,20 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .citation_scope import normalize_citation
-from .corpus_client import _parent_paths, citation_to_path
+from .citation_scope import (
+    has_invalid_subdivisions,
+    is_session_law_note,
+    normalize_citation,
+)
+from .corpus_client import (
+    _parent_paths,
+    citation_to_path,
+    corpus_path_aliases,
+    corpus_path_matches_note,
+    is_corpus_note_path,
+)
 from .db import DEFAULT_DB
+from .encodings import find_related_encodings, rule_scope_matches
 from .reencoder_llm import DEFAULT_MODEL
 
 
@@ -186,8 +197,8 @@ LOOKUP_RULES_TOOL = {
     "description": "Look up encoded RuleSpec rules by legal citation "
                    "(e.g. '26 USC 32(a)') or rule file path (e.g. "
                    "'statutes/26/32.yaml'). Returns rule names, kinds, "
-                   "sources, proof atoms, and any pending 'if enacted' "
-                   "variant drafted for this bill.",
+                   "sources, and proof atoms. Includes the bill's pending "
+                   "'if enacted' variant for a lookup covering the whole file.",
     "input_schema": {
         "type": "object",
         "required": ["citation"],
@@ -249,57 +260,113 @@ def _truncate(s: str, n: int = 6000) -> str:
     return s if len(s) <= n else f"{s[:n]}\n…[truncated; {len(s)} chars total]"
 
 
+def _cached_provision_citation(row: sqlite3.Row) -> str:
+    """Recover the codified citation when the old loader fetched an ancestor."""
+    citation = row["citation"]
+    # Older loaders treated (note) as a subsection and put the requested
+    # label on ancestor hits. The path, jurisdiction, and document type
+    # still came from the corpus provision they actually fetched.
+    if (
+        not is_session_law_note(citation)
+        or row["jurisdiction"] != "us"
+        or row["doc_type"] != "statute"
+    ):
+        return citation
+    path = row["citation_path"]
+    base_path = citation_to_path(normalize_citation(citation).partition(" note")[0])
+    if not base_path or path not in [base_path, *_parent_paths(base_path)]:
+        return citation
+    _, _, title, section, *subsections = path.split("/")
+    return f"{title} USC {section}" + "".join(f"({label})" for label in subsections)
+
+
 def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     # Stored citations are normalized at ingestion; the LLM's aren't
     # ('26 U.S.C. 32', 'IRC section 32') — un-normalized comparisons
     # silently miss and misreport the provision as unavailable.
-    c = normalize_citation((citation or "").strip())
-    if not c:
+    raw = (citation or "").strip()
+    if not raw:
         return "No citation given."
-    row = conn.execute(
-        """
-        SELECT citation, citation_path, heading, body
+    # A path is an opaque corpus key. For legal citations, validate the
+    # raw labels before normalization can erase e.g. the section sign in
+    # note(b§), turning an invalid target into a different, valid one.
+    explicit_path = raw.startswith("us/")
+    if not explicit_path and has_invalid_subdivisions(raw):
+        return (f'No provision matching "{raw}" is in the local corpus cache. '
+                "Invalid subdivision; do not guess its content.")
+    c = raw if explicit_path else normalize_citation(raw)
+    note_query = is_session_law_note(c)
+    note_base, _, note_tail = c.partition(" note")
+    path = citation_to_path(c)
+    paths = [
+        alias
+        for scope in (path, *_parent_paths(path))
+        for alias in corpus_path_aliases(scope)
+    ] if path else [c]
+    path_params = {f"path_{rank}": value for rank, value in enumerate(paths)}
+    path_list = ", ".join(f":{key}" for key in path_params)
+    path_ranks = " ".join(
+        f"WHEN :{key} THEN {rank}" for rank, key in enumerate(path_params)
+    )
+    # The old parenthesized marker could have any case. Recheck aliases
+    # against the canonical citation to keep subdivision labels case-sensitive.
+    alias_filter = (
+        "citation COLLATE NOCASE IN (:citation, :legacy_note)"
+        if note_query else "citation = :citation"
+    )
+    # The cache can label an ancestor row with the requested descendant's
+    # display citation. Rank the canonical path and its parents first.
+    rows = conn.execute(
+        f"""
+        SELECT citation, citation_path, jurisdiction, doc_type, heading, body
           FROM corpus_provisions
-         WHERE citation = ? OR citation_path = ?
-        """, (c, c),
-    ).fetchone()
-    if row is None:
-        row = conn.execute(
-            """
-            SELECT citation, citation_path, heading, body
-              FROM corpus_provisions
-             WHERE ? LIKE citation || '%' OR citation LIKE ? || '%'
-             ORDER BY length(citation) DESC LIMIT 1
-            """, (c, c),
-        ).fetchone()
-    if row is None:
-        # corpus_client-style parent fallback on citation_path: the
-        # corpus often stores body text at section granularity, and the
-        # path form sidesteps any residual citation-string drift.
-        path = citation_to_path(c)
-        for try_path in ([path, *_parent_paths(path)] if path else []):
-            row = conn.execute(
-                """
-                SELECT citation, citation_path, heading, body
-                  FROM corpus_provisions
-                 WHERE citation_path = ?
-                """, (try_path,),
-            ).fetchone()
-            if row is not None:
-                break
-    if row is None:
-        return (f'No provision matching "{c}" is in the local corpus cache. '
-                "Treat as a limitation; do not guess its content.")
-    heading = row["heading"] or ""
-    return f"{row['citation']} — {heading}:\n{_truncate(row['body'] or '')}"
+         WHERE citation_path IN ({path_list}) OR {alias_filter}
+         ORDER BY CASE citation_path {path_ranks} ELSE {len(paths)} END ASC,
+                  citation_path
+        """,
+        {**path_params, "citation": c, "legacy_note": f"{note_base}(note){note_tail}"},
+    )
+    for row in rows:
+        cached_citation = row["citation"]
+        cached_path = row["citation_path"]
+        if explicit_path and cached_path != c:
+            continue
+        if note_query:
+            if not corpus_path_matches_note(c, cached_path):
+                continue
+            if cached_path not in paths and normalize_citation(cached_citation) != c:
+                continue
+        elif is_corpus_note_path(cached_path):
+            if cached_path != c:
+                continue
+        else:
+            # A display label cannot make a different corpus namespace or
+            # a sibling path into proof of a known, mappable legal citation.
+            if path and cached_path not in paths:
+                continue
+            cached_citation = _cached_provision_citation(row)
+            if is_session_law_note(cached_citation):
+                continue
+        heading = row["heading"] or ""
+        return f"{cached_citation} — {heading}:\n{_truncate(row['body'] or '')}"
+    return (
+        f'No provision matching "{c}" is in the local corpus cache. '
+        "Treat as a limitation; do not guess its content."
+    )
 
 
-def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
-                      bill_id: str | None) -> dict:
+def _encoding_payload(
+    conn: sqlite3.Connection,
+    enc: sqlite3.Row,
+    bill_id: str | None,
+    *,
+    citation: str | None,
+) -> dict:
     rules = []
+    excluded_rules = False
     for r in conn.execute(
         """
-        SELECT id, rule_name, rule_kind, rule_source, rule_dtype
+        SELECT id, rule_name, rule_kind, rule_source, rule_dtype, module_corpus_citation_path
           FROM encoded_rules WHERE encoding_id = ?
         """, (enc["id"],),
     ):
@@ -314,6 +381,12 @@ def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
                 """, (r["id"],),
             )
         ]
+        proof_paths = [a["corpus_citation_path"] for a in atoms if a["corpus_citation_path"]]
+        if citation is not None and not rule_scope_matches(
+            citation, r["rule_source"], proof_paths or [r["module_corpus_citation_path"]],
+        ):
+            excluded_rules = True
+            continue
         rules.append({
             "name": r["rule_name"], "kind": r["rule_kind"],
             "source": r["rule_source"], "dtype": r["rule_dtype"],
@@ -323,7 +396,14 @@ def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
         "repo": enc["repo"], "citation": enc["citation"],
         "file_path": enc["file_path"], "rules": rules,
     }
-    if bill_id:
+    if citation is not None and is_session_law_note(citation):
+        payload["warning"] = (
+            "Citation-scoped RuleSpec evidence for notes requires proof for "
+            "the matched atom; not available pending review."
+        )
+    # The variant stores whole-file YAML. Return it only when the rule query
+    # covers the file, or when the caller explicitly requests that file.
+    if bill_id and (citation is None or (rules and not excluded_rules)):
         try:
             v = conn.execute(
                 """
@@ -352,24 +432,27 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     # LLM's form too or 'IRC section 32(a)' finds nothing and the
     # analyst wrongly reports "not encoded". File paths pass through
     # normalize_citation unchanged.
-    c = normalize_citation((citation or "").strip())
-    if not c:
+    raw = (citation or "").strip()
+    if not raw:
         return "No citation given."
-    enc_rows = conn.execute(
-        """
-        SELECT id, repo, citation, file_path
-          FROM axiom_encodings
-         WHERE citation = ? OR file_path = ?
-            OR ? LIKE citation || '(%'
-            OR ? LIKE citation || '.%'
-            OR citation LIKE ? || '(%'
-            OR citation LIKE ? || '.%'
-        """, (c, c, c, c, c, c),
-    ).fetchall()
+    explicit_path = raw.endswith(".yaml")
+    if not explicit_path and has_invalid_subdivisions(raw):
+        return (f'No encoded RuleSpec file matching "{raw}" is indexed. '
+                "Invalid subdivision; treat as not encoded rather than guessing.")
+    c = raw if explicit_path else normalize_citation(raw)
+    enc_rows = find_related_encodings(conn, raw, match_file_path=True)
     if not enc_rows:
         return (f'No encoded RuleSpec file matching "{c}" is indexed. '
                 "Treat as not encoded rather than guessing.")
-    payloads = [_encoding_payload(conn, enc, bill_id) for enc in enc_rows[:3]]
+    payloads = [
+        _encoding_payload(
+            conn,
+            enc,
+            bill_id,
+            citation=None if enc["file_path"] == c else c,
+        )
+        for enc in enc_rows[:3]
+    ]
     return _truncate(json.dumps(payloads, indent=2), 8000)
 
 
@@ -804,7 +887,9 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             ).fetchone()
             encoded_model_json = (
                 _truncate(json.dumps(
-                    _encoding_payload(conn, enc, bill_id), indent=2), 8000)
+                    _encoding_payload(
+                        conn, enc, bill_id, citation=citation,
+                    ), indent=2), 8000)
                 if enc is not None else
                 f"(rules for {file_path} are not indexed locally — use "
                 "lookup_rules for related files)"

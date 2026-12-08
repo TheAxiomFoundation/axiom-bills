@@ -30,14 +30,15 @@ Storage and CLI sit in separate modules so we can unit-test the logic.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from typing import Iterable
 
 import yaml
 
-from .citation_scope import is_ancestor, normalize_citation
+from .citation_scope import is_session_law_note
+from .encodings import is_session_law_rule_source, rule_scope_matches
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -65,12 +66,15 @@ class Atom:
     level, e.g. '26 USC 32(b)(2)'). When present, it scopes matching:
     an op striking "$10,000" in 32(b) must not patch a rule grounded in
     32(a) that happens to use the same number.
+
+    `corpus_citation_path` records the indexed source document for this atom.
     """
     rule_name: str
     path: str
     kind: str
     text: str
     rule_source: str = ""
+    corpus_citation_path: str | None = None
 
 
 @dataclass
@@ -112,35 +116,15 @@ def _classify_op(op: Op) -> Tier:
     return _TIER_BY_OP_KIND.get(op.kind, Tier.STRUCTURAL)
 
 
-def _section_root(citation: str) -> str:
-    """'26 USC 32(b)(2)' → '26 USC 32'."""
-    i = citation.find("(")
-    return (citation[:i] if i != -1 else citation).strip()
-
-
-def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
-    """Scope check: can an op targeting `op_target` change a rule
-    grounded in `rule_source`?
-
-    Only enforced when both citations are within the same section and
-    comparable — a rule sourced at 32(a) is out of reach of an op
-    striking text in 32(b). Sources in another format (or empty) stay
-    permissive: value-matching alone decides, as before.
-    """
-    if not op_target or not rule_source:
-        return True
-    # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
-    # normalize both sides or the scope check silently degrades to
-    # permissive for every dotted-format file.
-    op_target = normalize_citation(op_target)
-    rule_source = normalize_citation(rule_source)
-    if _section_root(op_target) != _section_root(rule_source):
-        return True
-    return (
-        op_target == rule_source
-        or is_ancestor(op_target, rule_source)
-        or is_ancestor(rule_source, op_target)
-    )
+def _proof_corpus_paths(rule: dict) -> dict[str, set[str]]:
+    proof = (rule.get("metadata") or {}).get("proof") or {}
+    paths: dict[str, set[str]] = {}
+    for atom in proof.get("atoms") or []:
+        source = atom.get("source") if isinstance(atom, dict) else None
+        path = source.get("corpus_citation_path") if isinstance(source, dict) else None
+        if isinstance(path, str) and path:
+            paths.setdefault(atom.get("path") or "", set()).add(path)
+    return paths
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -211,6 +195,15 @@ def reencode_rule_file(
         return ReencodeResult(tier=Tier.NO_OP, patched_yaml=yaml_text,
                               patched_rules=[])
 
+    if any(is_session_law_note(op.target) for op in operations):
+        return ReencodeResult(
+            tier=Tier.STRUCTURAL,
+            patched_yaml=yaml_text,
+            patched_rules=[],
+            note="Automatic RuleSpec substitution for note amendments requires "
+                 "proof for the matched atom. Needs review.",
+        )
+
     # If ANY op is structural, escalate the whole file's tier to
     # structural — we won't auto-patch even sibling substitution ops in
     # the same block, because mixing risks producing a YAML that looks
@@ -241,9 +234,16 @@ def reencode_rule_file(
     rules = data.get("rules", [])
     rules_by_name = {r["name"]: r for r in rules}
 
-    atoms_by_rule: dict[str, list[Atom]] = {}
-    for a in atoms:
-        atoms_by_rule.setdefault(a.rule_name, []).append(a)
+    module = data.get("module") or {}
+    module_path = (module.get("source_verification") or {}).get("corpus_citation_path")
+    proof_by_rule = {name: _proof_corpus_paths(rule) for name, rule in rules_by_name.items()}
+    paths_by_rule = {
+        name: {path for paths in proof.values() for path in paths}
+        for name, proof in proof_by_rule.items()
+    }
+    for atom in atoms:
+        if atom.rule_name in paths_by_rule and atom.corpus_citation_path:
+            paths_by_rule[atom.rule_name].add(atom.corpus_citation_path)
 
     rules_were_patched: set[str] = set()
 
@@ -279,10 +279,21 @@ def reencode_rule_file(
         for atom in atoms:
             if atom.text.strip() != n_norm:
                 continue
-            if not _op_reaches_rule(op.target, atom.rule_source):
-                continue
             rule = rules_by_name.get(atom.rule_name)
             if rule is None:
+                continue
+            source = atom.rule_source
+            yaml_source = rule.get("source") or ""
+            if not source and is_session_law_rule_source(yaml_source):
+                source = yaml_source
+            rule_paths = paths_by_rule[atom.rule_name] or [module_path]
+            if not rule_scope_matches(op.target, source, rule_paths):
+                continue
+            atom_paths = (
+                [atom.corpus_citation_path] if atom.corpus_citation_path
+                else proof_by_rule[atom.rule_name].get(atom.path)
+            )
+            if atom_paths and not rule_scope_matches(op.target, source, atom_paths):
                 continue
             _append_patched_version(rule, atom.path, p_norm,
                                     effective_from=effective_from)

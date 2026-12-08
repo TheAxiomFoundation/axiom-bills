@@ -20,12 +20,11 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import httpx
 
+from .citation_scope import is_session_law_note
 from .section_preservation import (
     has_corpus_miss,
     preserve_stored_sections,
@@ -998,7 +997,9 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
     row is stamped superseded so the encode queue sees it. A remote
     fingerprint from an older scheme is compared under its own
     definition (variants.inputs_changed): if only the definition moved,
-    the row is left for redrafting with no stamp.
+    the row is left for redrafting with no stamp. For note variants a
+    mismatch may be due to historical citation spelling or unverified
+    applied flags; until those inputs can be compared, do not stamp it.
     """
     counts = {"candidates": 0, "hydrated": 0, "stale_remote": 0,
               "older_scheme": 0}
@@ -1009,9 +1010,10 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
                                      "legacy_ops_fingerprint") else "")
         pending = [dict(r) for r in local.execute(f"""
             SELECT v.id, v.bill_id, v.file_path, v.source_ops_fingerprint,
-                   b.jurisdiction, b.session_id, b.chamber, b.number{legacy_col}
+                   e.citation, b.jurisdiction, b.session_id, b.chamber, b.number{legacy_col}
               FROM rule_variants v
               JOIN bills b ON b.id = v.bill_id
+              LEFT JOIN axiom_encodings e ON e.id = v.encoding_id
              WHERE v.patched_yaml IS NULL
                AND v.tier IN ('list', 'structural')
                AND v.source_ops_fingerprint IS NOT NULL
@@ -1074,7 +1076,8 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
             if remote_fp != local_fp and not (
                 fingerprint_is_current_scheme(local_fp)
                 and inputs_changed(remote_fp, local_fp,
-                                   row.get("legacy_ops_fingerprint"))
+                                   row.get("legacy_ops_fingerprint"),
+                                   note_target=not row["citation"] or is_session_law_note(row["citation"]))
             ):
                 # Only the fingerprint's definition moved (or this local
                 # database predates the current scheme, so the two cannot

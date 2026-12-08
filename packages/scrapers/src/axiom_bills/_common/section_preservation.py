@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import copy
 from collections import Counter, defaultdict
-from typing import Any
+
+from .citation_scope import is_ancestor, is_session_law_note, normalize_citation
+from .corpus_client import citation_to_path, corpus_path_aliases, corpus_path_matches_note
 
 # Derived from the rulespec index, not from corpus text, so the fresh
 # run's values are the current ones even when its corpus lookup missed.
@@ -48,7 +50,7 @@ _CORPUS_FIELDS = (
 # which is how those ops were applied, so a stored diff whose op now
 # parses as "at the end" does not come back.
 _OP_PARSE_FIELDS = (
-    "kind", "target", "needle", "payload", "anchor", "redesignate_to",
+    "kind", "needle", "payload", "anchor", "redesignate_to",
     "at_end", "raw",
 )
 
@@ -95,7 +97,8 @@ def _all_ops(section: dict) -> list[dict]:
 
 def _op_keys(section: dict) -> list[tuple[str, ...]]:
     return sorted(
-        tuple(str(op.get(field) or "").strip() for field in _OP_PARSE_FIELDS)
+        (normalize_citation(op.get("target") or ""),
+         *(str(op.get(field) or "").strip() for field in _OP_PARSE_FIELDS))
         for op in _all_ops(section)
     )
 
@@ -115,6 +118,48 @@ def _same_instruction(fresh: dict, stored: dict, *, same_bill_text: bool) -> boo
         return False
     has_raw = any((op.get("raw") or "").strip() for op in _all_ops(fresh))
     return same_bill_text or has_raw
+
+
+def stored_note_scope_proven(section: dict, op: dict) -> bool:
+    """Positive op-level scope proof, including for consumers of old payloads.
+
+    A path belonging to the note is sufficient to keep corpus context, not
+    to certify an edit to one of its children. Legacy rows may have neither
+    scope field, or may label a marker slice as block scope. Accept only a
+    verified exact block or an exact child row uniquely located by the
+    applier. No heuristic slice qualifies, even with an exact enclosing row.
+    """
+    citation = section.get("citation") or ""
+    target = op.get("target") or ""
+    section_path = citation_to_path(citation)
+    op_path = citation_to_path(target)
+    if not (
+        section.get("in_corpus")
+        and is_session_law_note(citation)
+        and is_session_law_note(target)
+        and section_path
+        and op_path
+        and op.get("scope_path") in corpus_path_aliases(op_path)
+    ):
+        return False
+    block = normalize_citation(citation)
+    edit = normalize_citation(target)
+    if not (edit == block or is_ancestor(block, edit)):
+        return False
+    paths = {section.get("matched_corpus_path"), section.get("citation_path")} - {None, ""}
+    if not paths or not all(
+        path.startswith("us/statute/") and corpus_path_matches_note(citation, path)
+        for path in paths
+    ):
+        return False
+    if op.get("scope_source") == "block":
+        return (
+            block == edit
+            and bool(section.get("exact_corpus_match"))
+            and not section.get("sliced_subsection")
+            and all(path in corpus_path_aliases(section_path) for path in paths)
+        )
+    return op.get("scope_source") == "corpus"
 
 
 def _text_only(fresh: dict, stored: dict) -> dict:
@@ -151,15 +196,17 @@ def preserve_stored_sections(
     A stored section is used only when all of these hold:
 
     * the fresh section has a citation and ``in_corpus`` false;
-    * the stored section at the same citation and the same position
+    * the stored section at the same canonical citation and the same position
       among sections with that citation has ``in_corpus`` true and
       carries ``current_text``;
     * both payloads hold the same number of sections for that citation,
-      so position is unambiguous.
+      so position is unambiguous;
+    * a session-law note's stored corpus paths identify that note.
 
     When the parsed operations also match (see ``_same_instruction``)
-    the whole stored section comes back. Otherwise only its corpus facts
-    do, under the fresh operations, marked ``corpus_diff_dropped``.
+    and no applied note edit had an unverified scope, the whole stored
+    section comes back. Otherwise only its corpus facts do, under the
+    fresh operations, marked ``corpus_diff_dropped``.
 
     ``corpus_text_as_of`` is the stored section's ``corpus_fetched_at``
     when it has one, and ``corpus_text_as_of_exact`` is then true. That
@@ -182,16 +229,16 @@ def preserve_stored_sections(
     sha = fresh.get("source_text_sha256")
     same_bill_text = bool(sha) and sha == stored.get("source_text_sha256")
 
-    stored_by_citation: dict[Any, list[dict]] = defaultdict(list)
+    stored_by_citation: dict[str, list[dict]] = defaultdict(list)
     for section in stored_sections:
-        stored_by_citation[section.get("citation")].append(section)
-    fresh_counts = Counter(s.get("citation") for s in fresh_sections)
+        stored_by_citation[normalize_citation(section.get("citation") or "")].append(section)
+    fresh_citations = [normalize_citation(s.get("citation") or "") for s in fresh_sections]
+    fresh_counts = Counter(fresh_citations)
 
     merged: list[dict] = []
-    seen: Counter = Counter()
+    seen: Counter[str] = Counter()
     preserved = 0
-    for section in fresh_sections:
-        citation = section.get("citation")
+    for section, citation in zip(fresh_sections, fresh_citations, strict=True):
         position = seen[citation]
         seen[citation] += 1
         candidates = stored_by_citation.get(citation) or []
@@ -206,13 +253,38 @@ def preserve_stored_sections(
             merged.append(section)
             continue
         source = candidates[position]
-        if _same_instruction(section, source, same_bill_text=same_bill_text):
+        if is_session_law_note(citation):
+            paths = {source.get("matched_corpus_path"), source.get("citation_path")} - {None, ""}
+            if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
+                merged.append(section)
+                continue
+        applied_ops = source.get("applied_ops") or ()
+        # A historical payload can claim a changed body or a diff without
+        # recording any applied operation. Even when the fresh parse has
+        # no operations either, that delta has no positive scope evidence.
+        unproved_delta = is_session_law_note(citation) and not applied_ops and (
+            bool(source.get("diff"))
+            or source.get("applied_text") != source.get("current_text")
+        )
+        unverified_note_edit = unproved_delta or any(
+            (is_session_law_note(citation) or is_session_law_note(op.get("target") or ""))
+            and not stored_note_scope_proven(source, op)
+            for op in applied_ops
+        )
+        if not unverified_note_edit and _same_instruction(
+            section, source, same_bill_text=same_bill_text
+        ):
             kept = copy.deepcopy(source)
             for field in _ENCODING_FIELDS:
                 if field in section:
                     kept[field] = section[field]
         else:
             kept = _text_only(section, source)
+            if unverified_note_edit:
+                kept["parse_warnings"] = [
+                    *(kept.get("parse_warnings") or ()),
+                    "Stored note edit lacked verified exact operation scope.",
+                ]
         kept["corpus_stale"] = True
         if source.get("corpus_text_as_of"):
             kept["corpus_text_as_of"] = source["corpus_text_as_of"]

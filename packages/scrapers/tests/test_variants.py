@@ -61,14 +61,14 @@ BASELINE_YAML = dedent("""\
 
 
 def _diffs_payload(needle: str = "$600", payload: str = "$750",
-                   text_sha: str = "sha-v1") -> str:
+                   text_sha: str = "sha-v1", *, citation: str = "26 USC 32(a)") -> str:
     return json.dumps({
         "source_text_sha256": text_sha,
         "sections": [{
-            "citation": "26 USC 32(a)",
+            "citation": citation,
             "applied_ops": [{
                 "kind": "strike-insert",
-                "target": "26 USC 32(a)",
+                "target": citation,
                 "needle": needle,
                 "payload": payload,
             }],
@@ -151,6 +151,135 @@ def test_recompute_with_same_inputs_is_a_no_op(conn):
     assert counts["unchanged"] == 1
     assert counts["variants"] == 0
     assert dict(_variant(conn)) == before
+
+
+def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    before = _variant(conn)
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/session-law/117-2/9621'"
+    )
+
+    assert compute_for_bill(conn, "b1")["no_op"] == 1
+
+    variant = _variant(conn)
+    assert variant["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert variant["patched_yaml"] is None
+    assert variant["proposed_by"] is None
+
+
+def test_auto_patch_refreshes_yaml_and_summary_when_codified_atom_leaves_scope(conn, tmp_path):
+    baseline_yaml = BASELINE_YAML.replace(
+        "The credit is $600.", "The credit is $600 and the maximum is $700."
+    )
+    baseline_yaml += "      - effective_from: 2021-01-01\n        formula: 700\n"
+    (tmp_path / "rulespec-us/statutes/26/32.yaml").write_text(baseline_yaml)
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/a' WHERE id='a1'"
+    )
+    conn.execute(
+        """INSERT INTO encoded_rule_atoms
+           (id, rule_id, atom_path, atom_kind, text, corpus_citation_path)
+           VALUES ('a2', 'r1', 'versions[1].formula', 'amount', '700', 'us/statute/26/32/a')"""
+    )
+    diffs = json.loads(_diffs_payload())
+    ops = diffs["sections"][0]["applied_ops"]
+    ops.append(dict(ops[0], needle="$700", payload="$850"))
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    before = _variant(conn)
+    assert before["diff_summary"] == "$600 → $750; $700 → $850"
+    assert "850" in before["patched_yaml"]
+
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/b' WHERE id='a2'"
+    )
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    updated = _variant(conn)
+    assert updated["id"] == before["id"]
+    assert updated["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert updated["patched_rule_names"] == before["patched_rule_names"]
+    assert updated["diff_summary"] == "$600 → $750"
+    assert "850" not in updated["patched_yaml"]
+    assert compute_for_bill(conn, "b1")["unchanged"] == 1
+
+    conn.execute("DELETE FROM rule_variants")
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    assert updated["patched_yaml"] == _variant(conn)["patched_yaml"]
+
+
+def _set_note_encoding(conn, tmp_path):
+    baseline_yaml = BASELINE_YAML.replace("26 USC 32(a)", "26 USC 32 note")
+    baseline_yaml = baseline_yaml.replace(
+        'text: "600"',
+        'text: "600"\n              corpus_citation_path: us/statute/26/32/a\n'
+        '          - path: description\n            kind: description\n'
+        '            source:\n              text: "Note description"\n'
+        '              corpus_citation_path: us/statute/26/32/note/1',
+    )
+    (tmp_path / "rulespec-us/statutes/26/32.yaml").write_text(baseline_yaml)
+    conn.execute("UPDATE axiom_encodings SET citation='26 USC 32 note' WHERE id='e1'")
+    conn.execute("UPDATE encoded_rules SET rule_source='26 USC 32 note' WHERE id='r1'")
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/a' WHERE id='a1'"
+    )
+
+
+def _persist_note_scalar(conn):
+    diffs = json.loads(_diffs_payload(citation="26 USC 32 note(1)"))
+    section = diffs["sections"][0]
+    path = "us/statute/26/32/note/1"
+    section.update(in_corpus=True, exact_corpus_match=True, sliced_subsection=False,
+                   matched_corpus_path=path, citation_path=path)
+    section["applied_ops"][0].update(scope_source="block", scope_path=path)
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+
+
+def test_note_scalar_persisted_ops_need_review(conn, tmp_path):
+    """Exact corpus edit, but the matching amount atom cites the codified sibling."""
+    _set_note_encoding(conn, tmp_path)
+    _persist_note_scalar(conn)
+    counts = compute_for_bill(conn, "b1")
+    v = _variant(conn)
+    assert counts["structural"] == 1
+    assert v["patched_yaml"] is None
+    assert v["proposed_by"] is None
+    assert "needs review" in v["note"].lower()
+
+
+def test_verified_note_op_does_not_call_auto_patcher(conn, tmp_path, monkeypatch):
+    from axiom_bills._common import variants
+
+    _set_note_encoding(conn, tmp_path)
+    _persist_note_scalar(conn)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("persisted note ops must not reach the automatic RuleSpec patcher")
+
+    monkeypatch.setattr(variants, "reencode_rule_file", forbidden)
+    assert compute_for_bill(conn, "b1")["structural"] == 1
+    assert _variant(conn)["patched_yaml"] is None
+
+
+def test_direct_historical_note_strike_is_not_verified_applied_input(conn, tmp_path):
+    from .test_section_preservation import _historical_note_strike
+
+    _set_note_encoding(conn, tmp_path)
+    _, section = _historical_note_strike()
+    diffs = {"sections": [section]}
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+    compute_for_bill(conn, "b1")
+    v = _variant(conn)
+    assert v["tier"] == "structural"
+    assert v["patched_yaml"] is None
+    assert "no verified applied corpus edit" in v["note"]
+
+    # The legacy applied flag did not confer proof: the proposal sees the
+    # same inputs as an explicitly unapplied instruction.
+    section["unapplied_ops"] = section.pop("applied_ops")
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+    compute_for_bill(conn, "b1")
+    assert _variant(conn)["source_ops_fingerprint"] == v["source_ops_fingerprint"]
 
 
 def test_recompute_preserves_llm_proposal_when_inputs_unchanged(conn):
@@ -420,6 +549,37 @@ def test_current_scheme_change_still_marks_superseded(conn):
     _store_llm_draft(conn, f"{FINGERPRINT_SCHEME}:" + "0" * 64)
     compute_for_bill(conn, "b1")
     assert "Superseded" in (_variant(conn)["note"] or "")
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["v2", "pre-scheme"])
+def test_unverified_note_fingerprint_transition_redrafts_without_supersession(
+    conn, tmp_path, legacy
+):
+    from axiom_bills._common.reencoder import Op
+    from axiom_bills._common.variants import _legacy_ops_fingerprint, _ops_fingerprint
+
+    _set_note_encoding(conn, tmp_path)
+    _persist_note_scalar(conn)
+    compute_for_bill(conn, "b1")
+    before = _variant(conn)
+    padded_target = Op("strike-insert", "26 USC 32 note ( 1 )", "$600", "$750")
+    # v2 hashes the literal target text. The old spelling therefore has
+    # a different hash although the operation represents the same edit.
+    old_ops = [(padded_target, "", True)]
+    old_fp = (
+        _legacy_ops_fingerprint(old_ops, before["baseline_yaml"])
+        if legacy else _ops_fingerprint(old_ops, before["baseline_yaml"])
+    )
+    assert before["source_ops_fingerprint"] != old_fp
+    _store_llm_draft(conn, old_fp)
+
+    compute_for_bill(conn, "b1")
+
+    v = _variant(conn)
+    assert v["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert v["patched_yaml"] is None
+    assert v["proposed_by"] is None
+    assert "Superseded" not in (v["note"] or "")
 
 
 def test_inputs_changed_rule():

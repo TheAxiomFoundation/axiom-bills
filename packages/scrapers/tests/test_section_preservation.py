@@ -17,6 +17,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, strategies as st
 
 from axiom_bills._common import supabase_sync
 from axiom_bills._common.section_preservation import (
@@ -121,6 +122,213 @@ def test_keeps_stored_section_when_bill_text_is_unchanged():
     # The official source still stands; the Axiom page no longer exists.
     assert section["source_url"].startswith("https://uscode.house.gov/")
     assert section["axiom_url"] is None
+
+
+@given(section=st.integers(min_value=1),
+       fresh_marker=st.sampled_from(("(note)", " note", ", NOTE")),
+       stored_marker=st.sampled_from(("(note)", " note", ", NOTE")))
+@example(section=32, fresh_marker=" note", stored_marker="(note)")
+@example(section=32, fresh_marker="(note)", stored_marker=" note")
+def test_equivalent_note_citations_keep_the_stored_diff(section, fresh_marker, stored_marker):
+    fresh_citation = f"26 USC {section}{fresh_marker}"
+    stored_citation = f"26 USC {section}{stored_marker}"
+    path = f"us/statute/26/{section}/note"
+    fresh = _missed(fresh_citation, unapplied_ops=[{**OP, "target": fresh_citation}])
+    stored = _matched(stored_citation, citation_path=path, matched_corpus_path=path,
+                      exact_corpus_match=True, sliced_subsection=False,
+                      applied_ops=[{**OP, "target": stored_citation,
+                                    "scope_source": "block", "scope_path": path}])
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert kept == 1
+    (preserved,) = merged["sections"]
+    assert preserved["current_text"] == stored["current_text"]
+    assert preserved["diff"] == stored["diff"]
+    assert preserved["corpus_stale"] is True
+
+
+@pytest.mark.parametrize(("matched_path", "citation_path"), [
+    ("us/statute/26/32", "us/statute/26/32"),
+    ("us/statute/26/32/a/note", "us/statute/26/32/a/note"),
+    ("us/statute/26/321/note", "us/statute/26/321/note"),
+    ("us/statute/26/32", "us/statute/26/32/note"),
+    (None, None),
+])
+def test_legacy_note_diff_with_unverified_corpus_path_stays_a_miss(matched_path, citation_path):
+    citation = "26 USC 32(note)"
+    op = {**OP, "target": citation}
+    fresh = _payload(_missed(citation, unapplied_ops=[op]))
+    stored = _payload(_matched(citation, matched_corpus_path=matched_path,
+                               citation_path=citation_path, applied_ops=[op]))
+
+    merged, kept = preserve_stored_sections(fresh, stored)
+
+    assert kept == 0
+    assert merged is fresh
+
+
+def test_stored_unscoped_note_edit_preserves_only_corpus_text():
+    citation = "26 USC 32 note"
+    path = "us/statute/26/32/note"
+    op = {**OP, "target": f"{citation}(a)(1)"}
+    fresh = _payload(_missed(citation, unapplied_ops=[op]))
+    stored = _payload(_matched(citation, matched_corpus_path=path,
+                               citation_path=path,
+                               applied_ops=[{**op, "scope_source": "unscoped"}]))
+
+    merged, kept = preserve_stored_sections(fresh, stored)
+
+    assert kept == 1
+    (section,) = merged["sections"]
+    assert section["current_text"] == stored["sections"][0]["current_text"]
+    assert section["applied_text"] == section["current_text"]
+    assert section["diff"] == []
+    assert section["applied_ops"] == []
+    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["corpus_diff_dropped"] is True
+
+
+@pytest.mark.parametrize(("citation", "scope", "current_text"), [
+    ("26 USC 32 note(1)", "block", "(1) Use the old rate."),
+    ("26 USC 32 note", "sliced", "(a) First. (1) Use the old rate."),
+], ids=("ancestor-block-scope", "nested-slice"))
+def test_stored_note_strike_with_unverified_slice_drops_diff(citation, scope, current_text):
+    path = "us/statute/26/32/note"
+    op = {"kind": "strike-insert", "target": "26 USC 32 note(1)", "needle": "old rate",
+          "payload": "new rate", "raw": 'by striking "old rate" and inserting "new rate"'}
+    fresh = _missed(citation, unapplied_ops=[op])
+    stored = _matched(citation, matched_corpus_path=path, citation_path=path,
+                      exact_corpus_match=scope == "sliced", sliced_subsection=scope == "block",
+                      current_text=current_text,
+                      applied_text=current_text.replace("old rate", "new rate"),
+                      applied_ops=[{**op, "scope_source": scope}])
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert kept == 1
+    (section,) = merged["sections"]
+    assert section["current_text"] == stored["current_text"]
+    assert section["applied_text"] == stored["current_text"]
+    assert section["diff"] == []
+    assert section["applied_ops"] == []
+    assert section["unapplied_ops"] == [{**op, "note": NOT_REAPPLIED_NOTE}]
+    assert section["corpus_diff_dropped"] is True
+
+
+def _historical_note_strike(*, ancestor=False, canonical=False):
+    """Freeze the 859b4b6 serializer's shape, before either scope field.
+
+    The exact-parent case is from parsing:
+    Section 101 of the Example Act (26 U.S.C. 32(note)) is amended by
+    striking "$600" in paragraph (1).
+    Its old applier struck the unique $600 in paragraph (2) instead.
+    """
+    old_citation = "26 USC 32(note)"
+    new_citation = "26 USC 32 note" if canonical else old_citation
+    op = {
+        "kind": "strike",
+        "target": old_citation + "(1)",
+        "needle": "$600",
+        "payload": "",
+        "anchor": "",
+        "redesignate_to": "",
+        "raw": 'by striking "$600" in paragraph (1)',
+    }
+    path = "us/statute/26/32/note"
+    stored = _matched(
+        old_citation + ("(1)" if ancestor else ""),
+        exact_corpus_match=not ancestor,
+        sliced_subsection=ancestor,
+        matched_corpus_path=path,
+        citation_path=path,
+        current_text="(2) $600.",
+        applied_text="(2) .",
+        diff=[{"kind": "remove", "text": "(2) $600."},
+              {"kind": "add", "text": "(2) ."}],
+        applied_ops=[op],
+    )
+    fresh = _missed(
+        new_citation + ("(1)" if ancestor else ""),
+        unapplied_ops=[{**op, "target": new_citation + "(1)"}],
+    )
+    return fresh, stored
+
+
+@pytest.mark.parametrize("ancestor", [False, True], ids=["exact-parent", "ancestor"])
+@pytest.mark.parametrize("canonical", [False, True], ids=["same-spelling", "normalized"])
+def test_historical_note_strike_without_op_scope_drops_diff(ancestor, canonical):
+    fresh, stored = _historical_note_strike(ancestor=ancestor, canonical=canonical)
+
+    merged, count = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert count == 1
+    section = merged["sections"][0]
+    assert section["current_text"] == "(2) $600."
+    assert section["applied_text"] == "(2) $600."
+    assert section["diff"] == []
+    assert section["applied_ops"] == []
+    assert section["unapplied_ops"][0]["note"]
+    assert section["corpus_diff_dropped"] is True
+
+
+@pytest.mark.parametrize("scope", [
+    {"scope_source": "unknown"},
+    {"scope_source": "block", "scope_path": "us/statute/26/32/note/1"},
+    {"scope_source": "corpus"},
+    {"scope_source": "corpus", "scope_path": "us/statute/26/32/note/2"},
+    {"scope_source": "sliced", "scope_path": "us/statute/26/32/note/1"},
+], ids=["unknown", "nested-block", "missing-path", "wrong-path", "slice"])
+def test_exact_parent_path_cannot_vouch_for_nested_op(scope):
+    fresh, stored = _historical_note_strike()
+    stored["applied_ops"][0].update(scope)
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+    assert kept == 1
+    assert merged["sections"][0]["corpus_diff_dropped"] is True
+
+
+@pytest.mark.parametrize("ancestor", [False, True], ids=["exact-parent", "ancestor"])
+def test_exact_child_proof_preserves_nested_strike(ancestor):
+    fresh, stored = _historical_note_strike(ancestor=ancestor, canonical=True)
+    stored["current_text"] = "(1) $600." if ancestor else "(1) $600. (2) $750."
+    stored["applied_text"] = "(1) ." if ancestor else "(1) . (2) $750."
+    stored["applied_ops"][0].update(
+        scope_source="corpus", scope_path="us/statute/26/32/NoTe/1")
+    stored["diff"] = [
+        {"kind": "remove", "text": stored["current_text"]},
+        {"kind": "add", "text": stored["applied_text"]},
+    ]
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+    assert kept == 1
+    section = merged["sections"][0]
+    assert not section.get("corpus_diff_dropped")
+    assert section["applied_text"] == stored["applied_text"]
+    assert section["diff"] == stored["diff"]
+
+
+@pytest.mark.parametrize(("applied_text", "diff", "dropped"), [
+    ("$600.", [{"kind": "remove", "text": "$600."}], True),
+    ("$750.", [], True),
+    ("$600.", [], False),
+], ids=["orphan-diff", "orphan-edit", "unchanged"])
+def test_note_delta_without_any_applied_op_is_not_proven(applied_text, diff, dropped):
+    citation = "26 USC 32 note"
+    path = "us/statute/26/32/note"
+    fresh = _missed(citation, unapplied_ops=[])
+    stored = _matched(
+        citation, current_text="$600.", applied_text=applied_text, diff=diff,
+        citation_path=path, matched_corpus_path=path, exact_corpus_match=True,
+        sliced_subsection=False, applied_ops=[], unapplied_ops=[],
+    )
+
+    merged, kept = preserve_stored_sections(_payload(fresh), _payload(stored))
+
+    assert kept == 1
+    section = merged["sections"][0]
+    assert section["current_text"] == section["applied_text"] == "$600."
+    assert section["diff"] == []
+    assert bool(section.get("corpus_diff_dropped")) is dropped
 
 
 def test_never_mutates_its_inputs():
@@ -606,6 +814,24 @@ def test_hydrate_counts_text_only_keeps_and_clears_the_diff(tmp_path, monkeypatc
     assert bill["touches_corpus"] == 1
 
 
+def test_hydrate_historical_note_strike_is_text_only(tmp_path, monkeypatch):
+    fresh, stored = _historical_note_strike(canonical=True)
+    db_path = _make_db(tmp_path, _payload(fresh))
+    _patch_remote(monkeypatch, {"remote-b1": {
+        "id": "remote-b1", "diffs": _payload(stored),
+        "last_scraped_at": "2026-07-02T13:58:48+00:00",
+    }})
+
+    counts = supabase_sync.hydrate_stored_sections(db_path)
+
+    assert counts["sections_text_only"] == 1
+    bill = _local_bill(db_path)
+    section = json.loads(bill["diffs"])["sections"][0]
+    assert section["applied_text"] == section["current_text"] == "(2) $600."
+    assert section["applied_ops"] == []
+    assert section["diff"] == []
+
+
 def test_hydrate_closes_the_database_when_credentials_are_missing(
         tmp_path, monkeypatch):
     db_path = _make_db(tmp_path, _payload(_missed()))
@@ -686,6 +912,26 @@ def test_sync_backstop_restores_section_and_flags(monkeypatch):
     assert rows[0]["diffs"]["sections"][0]["corpus_stale"] is True
     assert rows[0]["touches_corpus"] is True
     assert rows[0]["needs_new_encoding"] is True
+
+
+def test_sync_backstop_historical_note_strike_is_text_only(monkeypatch):
+    fresh, stored = _historical_note_strike()
+    monkeypatch.setattr(
+        supabase_sync, "_stored_diffs_by_bill",
+        lambda client, ids: {"remote-b1": {
+            "id": "remote-b1", "diffs": _payload(stored),
+            "last_scraped_at": "2026-07-02T13:58:48+00:00"}},
+    )
+    rows = [{"id": "remote-b1", "diffs": _payload(fresh)}]
+
+    kept = supabase_sync._preserve_into_rows(object(), rows)
+
+    assert kept == 1
+    section = rows[0]["diffs"]["sections"][0]
+    assert section["corpus_diff_dropped"]
+    assert section["applied_text"] == section["current_text"] == "(2) $600."
+    assert section["applied_ops"] == []
+    assert section["diff"] == []
 
 
 def test_sync_backstop_fails_when_the_stored_rows_cannot_be_read(monkeypatch):

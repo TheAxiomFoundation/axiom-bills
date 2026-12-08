@@ -8,8 +8,8 @@ the resulting variant row.
 Storage is SQLite; the `sync-supabase` step pushes the new rows up. The
 function is idempotent — and *incremental*: each variant row records a
 fingerprint of the inputs it was computed from (the ops plus the
-baseline YAML). Re-running with unchanged inputs leaves the row alone,
-which is what keeps LLM-proposed patches alive across recomputes. When
+baseline YAML). Re-running with unchanged inputs preserves LLM-proposed
+patches and still reevaluates automatic patches against the index. When
 a newer bill text changes the ops (or the baseline moves), the row is
 recomputed and any prior LLM proposal is cleared so
 `propose-llm-variants` re-proposes against the new inputs.
@@ -24,9 +24,11 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from .citation_scope import op_affects_encoding
+from .citation_scope import is_session_law_note, op_affects_encoding
 from .db import DEFAULT_DB
+from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
+from .section_preservation import stored_note_scope_proven
 
 
 # Marker prefixing every "this proposal was superseded" note. Written
@@ -48,7 +50,7 @@ def fingerprint_is_current_scheme(fingerprint: str | None) -> bool:
 
 
 def inputs_changed(stored: str | None, current: str,
-                   legacy: str | None) -> bool:
+                   legacy: str | None, *, note_target: bool = False) -> bool:
     """Did the inputs behind a stored fingerprint change?
 
     `current` is the fingerprint of today's inputs; `legacy` is the same
@@ -60,6 +62,12 @@ def inputs_changed(stored: str | None, current: str,
     redrafted either way.
     """
     if stored == current:
+        return False
+    # v2 hashes the literal op target. A changed hash for a note may
+    # reflect only its spelling or a previously unverified applied flag,
+    # not a change in the bill. Until historical inputs can be verified,
+    # redraft such proposals without emitting a supersession signal.
+    if note_target:
         return False
     if fingerprint_is_current_scheme(stored):
         return True
@@ -91,7 +99,8 @@ RULESPEC_ROOT = Path(
 def _load_atoms(conn: sqlite3.Connection, encoding_id: str) -> list[Atom]:
     rows = conn.execute(
         """
-        SELECT r.rule_name, r.rule_source, a.atom_path, a.atom_kind, a.text
+        SELECT r.rule_name, r.rule_source, a.atom_path, a.atom_kind, a.text,
+               COALESCE(a.corpus_citation_path, r.module_corpus_citation_path) AS corpus_path
           FROM encoded_rules r
           JOIN encoded_rule_atoms a ON a.rule_id = r.id
          WHERE r.encoding_id = ?
@@ -106,23 +115,13 @@ def _load_atoms(conn: sqlite3.Connection, encoding_id: str) -> list[Atom]:
             kind=row["atom_kind"] or "",
             text=row["text"] or "",
             rule_source=row["rule_source"] or "",
+            corpus_citation_path=row["corpus_path"],
         ))
     return out
 
 
 def _encodings_for_section(conn: sqlite3.Connection, citation: str) -> list[sqlite3.Row]:
-    return conn.execute(
-        """
-        SELECT id, repo, file_path, citation
-          FROM axiom_encodings
-         WHERE citation = ?
-            OR ? LIKE citation || '(%'
-            OR ? LIKE citation || '.%'
-            OR citation LIKE ? || '(%'
-            OR citation LIKE ? || '.%'
-        """,
-        (citation, citation, citation, citation, citation),
-    ).fetchall()
+    return find_related_encodings(conn, citation)
 
 
 def _effective_from_for_bill(row: sqlite3.Row,
@@ -269,6 +268,13 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 # statutes/7/2015/d/2/B.yaml encodes).
                 if not op_affects_encoding(enc["citation"], op_target, op_kind):
                     continue
+                # A persisted "applied" flag does not establish note
+                # scope. Recompute can consume historical diffs directly,
+                # without a corpus refresh or preservation step.
+                if was_applied and (
+                    is_session_law_note(target_citation) or is_session_law_note(op_target)
+                ):
+                    was_applied = stored_note_scope_proven(section, raw_op)
                 encoding_by_id[enc["id"]] = enc
                 bucket = applied_by_enc if was_applied else unapplied_by_enc
                 bucket.setdefault(enc["id"], []).append((Op(
@@ -316,6 +322,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                     fingerprint_ops, None),
                 text_sha256=text_sha,
                 proposed_by=None,
+                note_target=is_session_law_note(enc["citation"]),
             )
             counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
             continue
@@ -323,7 +330,20 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
         fingerprint = _ops_fingerprint(
             fingerprint_ops, baseline_yaml, block_raws)
 
-        if applied_ops:
+        if any(is_session_law_note(op.target) for op in applied_ops + unapplied_ops):
+            # Even corpus-proven note edits need separate matched-atom
+            # proof before an automatic RuleSpec substitution is safe.
+            # Do not feed persisted note instructions into the auto-patcher.
+            tier = _needs_review_tier(applied_ops + unapplied_ops)
+            patched_rules = []
+            patched_yaml = None
+            diff_summary = None
+            note = ("Automatic RuleSpec substitution for note amendments requires "
+                    "proof for the matched atom — needs review.")
+            if unapplied_ops:
+                note += (f" {len(unapplied_ops)} instruction(s) have no verified "
+                         "applied corpus edit.")
+        elif applied_ops:
             atoms = _load_atoms(conn, encoding_id)
             result = reencode_rule_file(
                 baseline_yaml, applied_ops, atoms, effective_from=eff_from,
@@ -369,6 +389,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 fingerprint_ops, baseline_yaml),
             text_sha256=text_sha,
             proposed_by="auto" if patched_yaml else None,
+            note_target=is_session_law_note(enc["citation"]),
         )
         if outcome == "unchanged":
             counts["unchanged"] += 1
@@ -418,36 +439,46 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     ops_fingerprint: str,
                     text_sha256: str | None,
                     proposed_by: str | None,
-                    legacy_fingerprint: str | None = None) -> str:
+                    legacy_fingerprint: str | None = None,
+                    note_target: bool = False) -> str:
     """Insert/update one variant row. Returns 'inserted' | 'updated' |
     'unchanged'.
 
-    Unchanged inputs (same ops fingerprint) leave the row untouched:
-    this is what preserves an LLM-proposed patched_yaml — and stops
-    effective_from drifting with every status action — across
-    recomputes. Changed inputs replace the row wholesale; a stale LLM
-    proposal is cleared so propose-llm-variants re-proposes against the
-    new bill text.
+    Preserve LLM proposals and their effective dates when the inputs
+    match. Recompute automatic results when indexed rule scope changes.
+    Changed inputs replace the row so propose-llm-variants can regenerate
+    a stale proposal.
     """
     row = conn.execute(
         """
-        SELECT id, source_ops_fingerprint, proposed_by, proposed_model
+        SELECT id, source_ops_fingerprint, proposed_by, proposed_model, tier,
+               patched_rule_names, patched_yaml, diff_summary
           FROM rule_variants WHERE bill_id=? AND file_path=?
         """,
         (bill_id, file_path),
     ).fetchone()
+    rule_names = json.dumps(patched_rule_names)
     if row:
-        if row["source_ops_fingerprint"] == ops_fingerprint:
+        was_llm = row["proposed_by"] == "llm"
+        same_result = (
+            row["tier"] == tier.value
+            and row["proposed_by"] == proposed_by
+            and row["patched_rule_names"] == rule_names
+            and row["patched_yaml"] == patched_yaml
+            and row["diff_summary"] == diff_summary
+        )
+        if row["source_ops_fingerprint"] == ops_fingerprint and (was_llm or same_result):
             _store_legacy_fingerprint(conn, bill_id, file_path,
                                       legacy_fingerprint)
             return "unchanged"
         # A fingerprint from an older scheme is compared under its own
         # definition, so a definition change alone does not claim the
         # bill changed.
-        superseded_llm = (row["proposed_by"] == "llm"
+        superseded_llm = (was_llm
                           and inputs_changed(row["source_ops_fingerprint"],
                                              ops_fingerprint,
-                                             legacy_fingerprint))
+                                             legacy_fingerprint,
+                                             note_target=note_target))
         if superseded_llm:
             stale = (f"{SUPERSEDED_MARKER} {row['proposed_model'] or 'LLM'} "
                      "proposal: bill amendments or baseline changed since "
@@ -463,7 +494,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                    computed_at=datetime('now')
              WHERE id=?
             """,
-            (encoding_id, tier.value, json.dumps(patched_rule_names),
+            (encoding_id, tier.value, rule_names,
              baseline_yaml, patched_yaml, diff_summary, note,
              effective_from.isoformat(), ops_fingerprint, text_sha256,
              proposed_by, row["id"]),
@@ -490,7 +521,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             computed_at=datetime('now')
         """,
         (uuid.uuid4().hex, bill_id, encoding_id, file_path,
-         tier.value, json.dumps(patched_rule_names),
+         tier.value, rule_names,
          baseline_yaml, patched_yaml, diff_summary, note,
          effective_from.isoformat(), ops_fingerprint, text_sha256,
          proposed_by),

@@ -89,3 +89,45 @@ def test_empty_result_is_a_cached_miss(monkeypatch, db_path):
     n = len(calls)
     assert fetch("26 USC 32", db_path=db_path) is None
     assert len(calls) == n  # second lookup served from the miss cache
+
+
+def test_remote_note_lookup_preserves_path_and_subdivision_case(monkeypatch, db_path):
+    path = "us/statute/26/33/NoTe/A"
+    row = {
+        "citation_path": path, "jurisdiction": "us", "doc_type": "statute",
+        "heading": None, "body": "uppercase subdivision", "effective_date": None,
+        "source_url": None, "has_rulespec": False,
+    }
+    calls = []
+
+    def get(url, *, params, **kwargs):
+        path_filter = params["citation_path"]
+        calls.append(path_filter)
+        operator, value = path_filter.split(".", 1)
+        paths = value[1:-1].split(",") if operator == "in" else [value]
+        return httpx.Response(200, json=[row] if path in paths else [])
+
+    monkeypatch.setattr(corpus_client.httpx, "get", get)
+
+    found = fetch("26 USC 33 note(A)", db_path=db_path)
+
+    assert found.citation_path == path and found.is_exact_match
+    assert fetch("26 USC 33 note(A)", db_path=db_path).citation_path == path
+    assert len(calls) == 1
+    assert fetch("26 USC 33 note(a)", db_path=db_path) is None
+
+
+def test_remote_unrelated_note_path_never_becomes_exact_or_cached(monkeypatch, db_path):
+    row = {
+        "citation_path": "us/statute/26/33/A",
+        "jurisdiction": "us",
+        "doc_type": "statute",
+        "body": "codified sibling, not note text",
+    }
+    monkeypatch.setattr(
+        corpus_client.httpx, "get", lambda *a, **k: httpx.Response(200, json=[row])
+    )
+    with pytest.raises(CorpusUnavailable, match="unrelated path"):
+        fetch("26 USC 33 note(A)", db_path=db_path)
+    with sqlite3.connect(db_path) as conn:
+        assert not conn.execute("SELECT 1 FROM corpus_provisions").fetchall()

@@ -22,11 +22,19 @@ from __future__ import annotations
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
 
-from .citation_scope import normalize_citation
+from .citation_scope import (
+    RELATED_CITATIONS_SQL,
+    is_session_law_note,
+    normalize_citation,
+    related_citations,
+)
+from .citations import NUMBERED_SECTION_PATTERN
+from .corpus_client import citation_to_path, is_corpus_note_path
 from .db import connect, DEFAULT_DB
 
 
@@ -36,7 +44,14 @@ from .db import connect, DEFAULT_DB
 _CONFORMING_SOURCE_RE = re.compile(
     r"^\d+\s+(?:USC|CFR)\s+\S+"        # 26 USC 32(a) / 7 CFR 273.3
     r"|^policy:"                        # policy:usda/snap/...
-    r"|^Pub\.?\s*L\.?"                  # Pub. L. 117-2 session laws
+    r"|^Pub\.?\s*L\.?"                # Pub. L. 117-2 session laws
+)
+_CODIFIED_SOURCE_RE = re.compile(r"^\d+\s+(?:USC|CFR)(?:\s|$)")
+_CFR_PART_RE = re.compile(rf"(?P<title>\d+) CFR (?P<part>{NUMBERED_SECTION_PATTERN})")
+_PUBLIC_LAW_SOURCE_RE = re.compile(
+    r"^(?:Pub(?:lic)?\.?\s*L(?:aw)?\.?|P\.?\s*L\.?)"
+    r"\s*(?:No\.?\s*)?\d+\s*[-‐-—]\s*\d+\b",
+    re.IGNORECASE,
 )
 
 
@@ -104,6 +119,74 @@ def parse_citation_from_path(repo_relative: Path) -> tuple[str, str] | None:
         cite = _policy_citation(inner)
         return ("policy", cite) if cite else None
     return None
+
+
+def find_related_encodings(
+    conn: sqlite3.Connection, citation: str, *, match_file_path: bool = False,
+) -> list[sqlite3.Row]:
+    """Find files with the same citation or a containing or nested scope."""
+    if match_file_path and citation.endswith(".yaml"):
+        # Explicit file paths are opaque keys, not legal citations. Do not
+        # normalize their punctuation or broaden them to a citation search.
+        return conn.execute(
+            "SELECT * FROM axiom_encodings WHERE file_path = ?", (citation,),
+        ).fetchall()
+    query = normalize_citation(citation)
+    # The codified stem collects path-derived note labels like 32(a)(note).
+    # Include aliases with bare or comma-separated markers, then compare scope.
+    note = is_session_law_note(query)
+    target = query.partition(" note")[0] if note else query
+    candidates = conn.execute(
+        f"""
+        SELECT * FROM axiom_encodings
+        WHERE citation = :query OR {RELATED_CITATIONS_SQL}
+           OR (:note AND substr(citation, 1, length(:target) + 1)
+                         IN (:target || ' ', :target || ','))
+        """,
+        {"query": query, "target": target, "note": note},
+    )
+    return [
+        row for row in candidates
+        if related_citations(query, normalize_citation(row["citation"]))
+    ]
+
+
+def is_session_law_rule_source(source: str) -> bool:
+    """Whether an explicit rule source identifies a note or a public law."""
+    return is_session_law_note(source) or bool(_PUBLIC_LAW_SOURCE_RE.match(source.strip()))
+
+
+def _related_corpus_paths(first: str, second: str) -> bool:
+    return first == second or first.startswith(second + "/") or second.startswith(first + "/")
+
+
+def rule_scope_matches(
+    citation: str, rule_source: str, corpus_paths: Iterable[str | None],
+) -> bool:
+    """Compare a requested legal citation with one rule's source and provenance."""
+    target = normalize_citation(citation)
+    if is_session_law_note(target):
+        # Citation-scoped note evidence requires proof for the matched atom.
+        return False
+    source = normalize_citation(rule_source)
+    paths = [path for path in corpus_paths if path]
+    target_path = citation_to_path(target)
+    if any(is_corpus_note_path(path) for path in paths) or is_session_law_rule_source(source):
+        return False
+    if _CODIFIED_SOURCE_RE.match(source) and not related_citations(target, source):
+        return False
+    # CFR parts have no provision lookup path, but their prefix still
+    # bounds the rule's indexed proof.
+    if target_path is None and (part := _CFR_PART_RE.fullmatch(target)):
+        target_path = f"us/regulation/{part['title']}/{part['part']}"
+    # A section-level source can cover a finer target while the proof
+    # actually points to a sibling. Require compatible codified provenance
+    # whenever the index or rule file specifies it.
+    located_paths = [path for path in paths if path.startswith(("us/statute/", "us/regulation/"))]
+    return (
+        target_path is None or not located_paths
+        or any(_related_corpus_paths(path, target_path) for path in located_paths)
+    )
 
 
 def _index_rules(conn, encoding_id: str, yaml_doc: dict,
