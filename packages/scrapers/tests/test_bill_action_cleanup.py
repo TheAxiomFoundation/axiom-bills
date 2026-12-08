@@ -32,7 +32,9 @@ import importlib.util
 import json
 import re
 import sqlite3
+import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -68,6 +70,7 @@ from .test_bill_action_postgrest import (
 )
 from .test_supabase_row_level_security import (
     MIGRATIONS,
+    PSQL_FLAGS,
     Database,
     PsqlError,
     Server,
@@ -1549,6 +1552,81 @@ def test_an_insert_never_replays_onto_a_retired_row_a_live_row_writes_onto_by_ev
     assert {row["id"]: row for row in old_table.actions()} == original
 
 
+def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> None:
+    """The journal's unique index. Two open transactions can't see each
+    other's claim on a retired row, so the second waits on the first's journal
+    entry and the index refuses it once the first commits."""
+    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
+    _store(old_table.database, [
+        Copy(MARYLAND, DAYS[0], "Amended", hours_in=1, fingerprint=action_fingerprint(DAYS[0], "Amended",
+                                                                                   undated=True)),
+        Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=forged),
+        *(Copy(bill, STAMPS[0], "Status") for bill in (MARYLAND_B, MARYLAND_C)),
+    ])
+    old_table.database.run_file(MIGRATION)
+    original = {row["id"]: row for row in old_table.actions()}
+    retired = next(row_id for row_id, row in original.items() if row["fingerprint"] == forged)
+    old_table.through_verify()
+    old_table.step("swap")
+
+    # The first insert claims the retired row by its fingerprint and stays open.
+    first = subprocess.Popen(
+        ["psql", old_table.database.url, "-At", *PSQL_FLAGS],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    refusals: list[str] = []
+
+    def second() -> None:
+        # The dated action at the retired row's exact event claims it by event.
+        try:
+            old_table.database.run(f"""
+                set lock_timeout = '60s';
+                set role service_role;
+                insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
+                values ('{MARYLAND}', '{STAMPS[0].isoformat()}', 'Amended', 'https://example.test/second',
+                        '{action_fingerprint(STAMPS[0], "Amended")}')
+            """, timeout=120)
+        except PsqlError as error:
+            refusals.append(str(error))
+
+    try:
+        first.stdin.write(f"""
+            begin;
+            set role service_role;
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
+            values ('{MARYLAND}', '{DAYS[1].isoformat()}', 'Amended', 'https://example.test/first', '{forged}');
+            select 'claimed';
+        """)
+        first.stdin.flush()
+        assert first.stdout.readline().strip() == "claimed"
+        writer = Thread(target=second)
+        writer.start()
+        deadline = time.monotonic() + 60
+        while writer.is_alive() and old_table.database.run(
+            "select count(*) from pg_stat_activity where datname = current_database() "
+            "and wait_event_type = 'Lock' and wait_event = 'transactionid'"
+        ) != "1":
+            assert time.monotonic() < deadline, "the second insert never waited on the first"
+            time.sleep(0.05)
+        first.stdin.write("commit;\n")
+        first.stdin.close()
+        assert first.wait(timeout=60) == 0, first.stderr.read()
+        writer.join(timeout=120)
+    finally:
+        if first.poll() is None:
+            first.kill()
+
+    assert len(refusals) == 1 and "post_swap_writes_retired_event_id" in refusals[0], refusals
+    assert old_table.database.run(
+        "select string_agg(retired_event_id::text, ',') from bill_action_cleanup.post_swap_writes") == retired
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    original[retired]["source_url"] = "https://example.test/first"
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
 def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
     rows = _rows_exactly(old_table.database)
@@ -1734,11 +1812,16 @@ def test_the_migration_counts_up_to_the_guard_when_there_is_no_estimate(old_tabl
             old_table.database.run(with_guard)
 
 
-@pytest.mark.parametrize("guard", [-1, 9223372036854775807])
-def test_the_migration_refuses_a_guard_it_cannot_count_past(old_table, guard) -> None:
-    with_guard = f"set axiom_bills.event_key_row_guard = {guard};\n{MIGRATION.read_text(encoding='utf-8')}"
+@pytest.mark.parametrize(("guard", "refusal"), [
+    ("-1", "event_key_row_guard must be between 0 and"),
+    ("9223372036854775807", "event_key_row_guard must be between 0 and"),
+    # Never a quiet fall back to the default.
+    ("five million", 'invalid input syntax for type bigint: "five million"'),
+])
+def test_the_migration_refuses_a_guard_it_cannot_count_past(old_table, guard, refusal) -> None:
+    with_guard = f"set axiom_bills.event_key_row_guard = '{guard}';\n{MIGRATION.read_text(encoding='utf-8')}"
 
-    with pytest.raises(PsqlError, match="event_key_row_guard must be between 0 and"):
+    with pytest.raises(PsqlError, match=refusal):
         old_table.database.run(with_guard)
     assert "bill_actions_event_key" not in _catalog(old_table.database)["indexes"]
 
@@ -1765,17 +1848,19 @@ def test_a_valid_key_ends_the_migration_before_the_guard_and_size_checks(old_tab
 def test_the_count_stays_exact_past_two_to_the_24th(old_table, extra, refused) -> None:
     """A real holds whole numbers exactly only up to 2^24, so put the guard there.
 
-    A view stands in for the table, with no columns and no estimate, inside a
-    transaction that never commits. At the guard the migration reaches the
-    index build, which a view can't take; one row past it, the guard refuses.
+    A view stands in for the table, with the key's columns and no estimate,
+    inside a transaction that never commits. At the guard the migration
+    reaches the index build, which refuses a view; one row past it, the guard
+    refuses.
     """
     guard = 2 ** 24
     script = f"""
         begin;
         alter table bills.bill_actions rename to bill_actions_aside;
         create view bills.bill_actions as
-          select from generate_series(1, 4096) as a, generate_series(1, 4096) as b
-          union all select from generate_series(1, {extra});
+          select null::uuid as bill_id, null::timestamptz as occurred_at, null::text as action_text
+            from generate_series(1, 4096) as a, generate_series(1, 4096) as b
+          union all select null, null, null from generate_series(1, {extra});
         do $$ begin
           if (select reltuples from pg_class where oid = 'bills.bill_actions'::regclass) >= 0 then
             raise exception 'the stand-in has an estimate';
@@ -1793,7 +1878,7 @@ def test_the_count_stays_exact_past_two_to_the_24th(old_table, extra, refused) -
         assert f"exceeds the size guard of {guard} rows" in str(failure.value)
     else:
         assert "size guard" not in str(failure.value)
-        assert "create unique index bill_actions_event_key" in str(failure.value)
+        assert 'cannot create index on relation "bill_actions"' in str(failure.value)
     assert old_table.database.run("select to_regclass('bills.bill_actions_aside')") == ""
 
 

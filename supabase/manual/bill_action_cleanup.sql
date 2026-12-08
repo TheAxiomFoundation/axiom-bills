@@ -105,6 +105,9 @@ alter table bill_action_cleanup.state add column if not exists rules text;
 -- treat a stored row differently: install refuses a cleanup prepared under
 -- other rules, or before this stamp existed. Only a file that has the stamp
 -- checks it, so run install from this file again after updating the checkout.
+-- Never install a copy of this file without rules() over a cleanup in
+-- progress: it replaces these steps and the rollback trigger with its own, and
+-- its trigger can let swap-back lose a write.
 create or replace function bill_action_cleanup.rules() returns text
 language sql immutable as $$ select 'a1-dated-events-2026-12-08' $$;
 
@@ -274,12 +277,19 @@ begin
     end if;
     -- Swap-back writes a live row's changes onto the retired row at its exact
     -- event when the retired table has the event key and such a row exists, and
-    -- otherwise onto the retired row with its ID. A retired row that a live row
-    -- already writes onto that way, or that another insert claimed, can't take
-    -- this insert's metadata too. Unless a retired row holds an a1 or u1
-    -- fingerprint of another time or text, sync never sends such an insert: a
-    -- stored row with an undated action's text counts as present, and a dated
-    -- action's own fingerprint and event are already in the live table.
+    -- otherwise onto the retired row with its ID. So this insert can't take a
+    -- retired row that another insert claimed, that a live row with its ID
+    -- writes onto, or, with the retired event key, whose exact event another
+    -- live row holds. That last check counts an inserted row too, which
+    -- swap-back never writes onto that retired row, so it can refuse more than
+    -- it must. Unless a retired row holds an a1 or u1 fingerprint of another
+    -- time or text, sync never sends an insert these checks refuse. A stored row
+    -- with an undated action's text counts as present, so sync's u1 inserts
+    -- map onto no retired row. A dated insert maps onto one only at an event no
+    -- live row holds, and no other write can claim that row: a second insert at
+    -- the event hits the live event key, and a valid fingerprint's own row is
+    -- live. The unique index on the journal refuses the later of two inserts
+    -- whose open transactions claim one retired row at once.
     if replay_event_id is not null and (
          exists (select from bill_action_cleanup.post_swap_writes w
                   where w.retired_event_id = replay_event_id)

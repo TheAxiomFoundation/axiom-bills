@@ -4,7 +4,8 @@
 -- * Bill primary key is (jurisdiction, session, chamber, number). Never the
 --   number alone — bill numbers collide across sessions and chambers.
 -- * A re-scrape keeps one action row per fingerprint and never deletes one;
---   it can update a stored row's metadata (see _insert_actions in db.py).
+--   it can update a stored row's metadata, and an undated row's date to an
+--   earlier one seen (see _insert_actions in db.py).
 --   Status is derived from the highest-ranked action with a non-null
 --   normalized_status.
 -- * normalized_status is a TEXT field with a CHECK constraint (SQLite has

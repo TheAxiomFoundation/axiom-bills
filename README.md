@@ -175,8 +175,8 @@ the older fingerprints: delete it and scrape again (`make reset-db` deletes and
 remigrates `db/axiom_bills.sqlite`).
 
 Maryland's feed gives its milestone times no zone. The parser reads them as
-UTC, as earlier refreshes on UTC runners did, so stored actions keep their
-identities.
+UTC, as earlier refreshes on UTC runners did, so the actions those refreshes
+stored keep their identities.
 
 `supabase/manual/bill_action_cleanup.py` removes stored copies that share a
 bill, instant and text, and Maryland's snapshot copies. It builds a replacement

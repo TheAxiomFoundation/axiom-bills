@@ -17,11 +17,16 @@ Before you start:
   exact event, or is such an action, swap-back applies its metadata to the
   original row: by fingerprint always, and by exact event when the old table
   has the event key. Otherwise it puts the insert back as another row. An
-  insert that would land on a retired row another live row or insert already
-  writes onto is refused, so each retired row takes one write.
+  insert is refused when its retired row is already claimed by another
+  insert or by a live row with that row's ID, or, with the old table's event
+  key, when another live row holds that row's exact event, so each retired
+  row takes at most one write.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
-  refuses a cleanup prepared under other rules.
+  refuses a cleanup prepared under other rules. Never install a copy of the
+  SQL without bill_action_cleanup.rules() over a cleanup in progress: it
+  doesn't check the rules, it replaces the steps and the rollback trigger
+  with its own, and its trigger can let swap-back lose a write.
 - Check available disk space in Studio's Compute and Disk page.
 - Until the swap, a refresh reads every stored copy of its bills' actions, so
   one for a state with many copies may hit the statement timeout after earlier
