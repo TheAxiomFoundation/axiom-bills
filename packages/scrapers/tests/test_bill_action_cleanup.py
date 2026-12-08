@@ -1085,6 +1085,9 @@ def test_problems_counts_the_rows_build_removed(old_table) -> None:
     _store(old_table.database, [*_feed(STAMPS[0], "Passed"), *_feed(STAMPS[1], "Passed")])
     old_table.through_verify()
     assert old_table.step("problems") == []
+    status = old_table.step("status")
+    assert status["snapshot_rows_removed"] == len(MARYLAND_BILLS)
+    assert status["rows_kept"] == len(MARYLAND_BILLS)
 
     old_table.database.run(f"delete from {NEW} where bill_id = '{MARYLAND}'")
 

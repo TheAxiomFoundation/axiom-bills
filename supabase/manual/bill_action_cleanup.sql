@@ -233,7 +233,9 @@ language sql stable as $$
     'heap_pages', (select heap_pages from bill_action_cleanup.state),
     'copied_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.copied),
     'rows_read', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.copied),
-    'rows_kept', (select coalesce(sum(rows_added), 0) from bill_action_cleanup.copied),
+    -- The rows the copy added less those build folded into an undated row.
+    'rows_kept', (select coalesce(sum(rows_added), 0) from bill_action_cleanup.copied)
+                 - (select coalesce(sum(rows_removed), 0) from bill_action_cleanup.snapshot_times),
     'rows_changed', (select coalesce(sum(rows_changed), 0) from bill_action_cleanup.copied),
     'undated_rows', (select coalesce(sum(undated_rows), 0) from bill_action_cleanup.copied),
     'undated_on_whole_seconds', (select coalesce(sum(undated_on_whole_seconds), 0) from bill_action_cleanup.copied),
@@ -419,14 +421,17 @@ begin
                     where u.bill_id = n.bill_id
                       and u.fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true))
     returning n.bill_id, n.action_text, n.occurred_at, n.ingested_at
+  ), absorbed as (
+    update bill_action_cleanup.bill_actions u
+       set occurred_at = least(u.occurred_at, f.occurred_at),
+           ingested_at = least(u.ingested_at, f.ingested_at)
+      from folded f
+     where u.bill_id = f.bill_id
+       and u.fingerprint = bill_action_cleanup.action_fingerprint(null, f.action_text, true)
+    returning 1
   )
-  update bill_action_cleanup.bill_actions u
-     set occurred_at = least(u.occurred_at, f.occurred_at),
-         ingested_at = least(u.ingested_at, f.ingested_at)
-    from folded f
-   where u.bill_id = f.bill_id
-     and u.fingerprint = bill_action_cleanup.action_fingerprint(null, f.action_text, true);
-  get diagnostics removed = row_count;
+  -- Count the deleted rows themselves, not the undated rows that absorbed them.
+  select count(*) into removed from folded;
 
   update bill_action_cleanup.bill_actions n
      set fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true)
