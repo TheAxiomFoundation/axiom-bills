@@ -41,7 +41,7 @@ from threading import Thread
 from typing import ClassVar
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common import supabase_sync
@@ -410,11 +410,13 @@ STAMPS = [
 ]
 pool_moments = st.sampled_from(DAYS + HEARING + STAMPS)
 pool_texts = st.sampled_from(["Introduced", "Passed by the General Assembly", "Signed"]) | free_text
+# FEED draws a whole Maryland refresh: every Maryland bill at one time.
+FEED = "feed"
 copies_of_actions = st.lists(
     st.tuples(
-        st.sampled_from([*MARYLAND_BILLS, OTHER]),
+        st.sampled_from([*MARYLAND_BILLS, OTHER, FEED, FEED]),
         pool_moments,
-        pool_texts,
+        st.sampled_from(["Passed by the General Assembly", "Signed"]) | pool_texts,
         st.sampled_from([None, "lower", "upper"]),
         st.sampled_from([None, "introduced", "signed"]),
         st.sampled_from([None, "https://example.test/a", "https://example.test/b"]),
@@ -422,13 +424,29 @@ copies_of_actions = st.lists(
     max_size=40,
 ).map(lambda rows: [
     # In the order they arrive, so heap order and ingest order agree.
-    Copy(bill, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url)
+    Copy(each, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url)
     for place, (bill, moment, text, chamber, status, url) in enumerate(rows)
+    for each in (MARYLAND_BILLS if bill == FEED else (bill,))
 ])
+
+# Snapshots of one action at three times fold into one undated row. A time
+# only two Maryland bills hold, and a whole minute all three hold, keep their
+# exact identities.
+FOLDS = [
+    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=0, url="https://example.test/a"),
+    Copy(MARYLAND, DAYS[0], "Passed by the General Assembly", hours_in=0, chamber="lower"),
+    *_feed(STAMPS[0], "Passed by the General Assembly", hours_in=1, status="signed"),
+    *_feed(STAMPS[2], "Passed by the General Assembly", hours_in=2, url="https://example.test/b"),
+    *_feed(STAMPS[3], "Signed", bills=MARYLAND_BILLS[:2], hours_in=2),
+    Copy(OTHER, STAMPS[3], "Signed", hours_in=3),
+    *_feed(STAMPS[4], "Signed", hours_in=3),
+]
 
 
 @settings(max_examples=20, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(copies=copies_of_actions, pages=st.sampled_from([1, 2, 3, 1000]))
+@example(copies=FOLDS, pages=1)
+@example(copies=FOLDS, pages=1000)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture

@@ -40,7 +40,7 @@ from axiom_bills._common import supabase_sync
 from axiom_bills._common.models import BillAction
 from axiom_bills.jurisdictions.us_md.bill.scrape import parse_bill as parse_maryland
 
-from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run, _scraped
+from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run, _scrape_db, _scraped
 from .test_supabase_row_level_security import (
     IN_CI,
     MIGRATIONS,
@@ -206,10 +206,14 @@ def test_a_repeat_run_touches_no_row(tmp_path, live_rest) -> None:
 
 
 def test_a_new_row_takes_the_column_defaults(tmp_path, live_rest) -> None:
-    _ci_run(tmp_path, [_bill(ACTIONS)], "first")
-    local = sqlite3.connect(tmp_path / "first.sqlite")
+    path = _scrape_db(tmp_path, [_bill(ACTIONS)], "first", "us-zz")
+    local = sqlite3.connect(path)
+    # An old local time, so a sync that copied it would show.
+    local.execute("UPDATE bill_actions SET ingested_at = '2001-01-01 00:00:00'")
+    local.commit()
     local_ids = {row[0] for row in local.execute("SELECT id FROM bill_actions")}
     local.close()
+    supabase_sync.sync(str(path))
 
     stored = live_rest.actions()
 

@@ -167,13 +167,16 @@ Maryland's feed gives its milestone times no zone. The parser reads them as
 UTC, as earlier refreshes on UTC runners did, so stored actions keep their
 identities.
 
-`supabase/manual/bill_action_cleanup.py` removes the copies already stored. It
-builds a replacement table in batches, verifies it against the old table and
-swaps it in. `bill_action_cleanup.sql` explains each step and how to reverse
-it. Cleanup keeps one row per bill, instant and text. It collapses a Maryland
-row by bill and text when the row's time has seconds or fractions and at least
-3 Maryland bills hold a row at that exact time. Other rows keep their exact
-time. Which copy's metadata a kept row takes can depend on the batch size.
+`supabase/manual/bill_action_cleanup.py` removes stored copies that share a
+bill, instant and text, and Maryland's snapshot copies. It builds a replacement
+table in batches, verifies it against the old table and swaps it in.
+`bill_action_cleanup.sql` explains each step and how to reverse it. Cleanup
+keeps one row per bill, instant and text. It collapses a Maryland row by bill
+and text when the row's time has seconds or fractions and at least 3 Maryland
+bills hold a row at that exact time. Other rows keep their exact time, so copies
+that older refreshes stored at different times, such as actions dated with the
+refresh's clock, stay. Which copy's metadata a kept row takes can depend on the
+batch size.
 
 The event-key migration adds a unique index on bill, instant and action text
 hash. It refuses a table whose estimated row count exceeds 5 million, so a table

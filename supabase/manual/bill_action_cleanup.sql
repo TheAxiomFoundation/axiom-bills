@@ -1,4 +1,6 @@
--- Reduce bills.bill_actions to one row per action.
+-- Reduce bills.bill_actions to one row per bill, instant and text, with each
+-- Maryland snapshot action folded into one row per bill and text. Copies an
+-- older refresh stored at different times, other than those snapshots, stay.
 --
 -- The old sync could store another copy of an action on each refresh because
 -- its fingerprint included a new local bill ID. bill_action_cleanup.py runs

@@ -28,6 +28,15 @@ environment):
     # Look at some bill pages. About a week later:
     bill_action_cleanup.py --ref <project ref> finish
 
+To go back before finish:
+
+    bill_action_cleanup.py --ref <project ref> swap-back    # after swap only
+    # Rebuild the fingerprint key with the statements swap-back prints, over
+    # a direct connection. abort refuses until the key is valid.
+    bill_action_cleanup.py --ref <project ref> abort
+
+Refreshes can resume once the key is back.
+
 Against any other Postgres, use --url <connection string> in place of --ref, with
 psql on PATH.
 """
