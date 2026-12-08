@@ -212,6 +212,7 @@ class Copy:
 FIRST_REFRESH = datetime(2026, 6, 2, tzinfo=UTC)
 # A long URL fills the page, so a few rows span several heap pages and batches.
 PADDING = "x" * 1500
+METADATA = ("chamber", "normalized_status", "source_url")
 
 
 def _store(database: Database, copies: list[Copy]) -> list[str]:
@@ -231,8 +232,9 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
         ]) + ")"
         for place, copy in enumerate(copies)
     )
-    # returning gives back the insert's order, and a single insert fills the heap
-    # in the same order.
+    # returning gives back the insert's order. The heap needn't follow it: a
+    # later, smaller row can fill room left on an earlier page. _places reads
+    # where each row landed.
     out = database.run(f"""
         insert into bills.bill_actions
           (bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
@@ -240,6 +242,16 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
         returning id
     """)
     return out.split()
+
+
+def _places(database: Database, ids: list[str]) -> list[tuple[int, int]]:
+    """Each stored row's heap page and item, in the order of ids."""
+    where = {}
+    for line in database.run("select id || ' ' || ctid::text from bills.bill_actions").splitlines():
+        row_id, place = line.split(" ", 1)
+        page, item = place.strip("()").split(",")
+        where[row_id] = (int(page), int(item))
+    return [where[row_id] for row_id in ids]
 
 
 def _feed(moment: datetime, text: str, *, bills=MARYLAND_BILLS, **columns) -> list[Copy]:
@@ -257,40 +269,50 @@ def _snapshot_times(copies: list[Copy]) -> set[datetime]:
     return {moment for moment, bills in bills_at.items() if len(bills) >= 3}
 
 
-def _model(copies: list[Copy], ids: list[str]) -> list[dict]:
+def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pages: int) -> list[dict]:
     """What the kept rows should hold, worked out without any SQL.
 
-    A kept row's id comes from one of its copies, so "ids" lists them. A
-    collapsed snapshot takes the metadata of the last copy at its latest time.
+    A kept row's id comes from one of its copies, so "ids" lists them. "places"
+    gives each copy's heap page and item, and "pages" the copy's batch size. An
+    action takes its metadata from the copy in the last batch that holds one,
+    and within that batch from the latest ingest, then the later heap place. A
+    collapsed snapshot takes the metadata of its action at its latest time.
     """
-    snapshot_times = _snapshot_times(copies)
-    kept: dict[tuple, dict] = {}
-    for copy, row_id in zip(copies, ids, strict=True):
-        moment = action_instant(copy.occurred)
-        undated = copy.bill in MARYLAND_BILLS and moment in snapshot_times
-        key = (copy.bill, copy.text) if undated else (copy.bill, moment, copy.text)
+    events: dict[tuple, dict] = {}
+    for copy, row_id, (page, item) in zip(copies, ids, places, strict=True):
+        key = (copy.bill, action_instant(copy.occurred), copy.text)
         stored = FIRST_REFRESH + timedelta(hours=copy.hours_in)
-        known = kept.get(key)
-        latest = known is None or moment >= known["latest"]
+        rank = (page // pages, stored, page, item)
+        known = events.get(key)
         metadata = {
             "chamber": copy.chamber,
             "normalized_status": copy.status,
             "source_url": f"{copy.url}{PADDING}" if copy.url else None,
-        } if latest else {c: known[c] for c in ("chamber", "normalized_status", "source_url")}
-        kept[key] = {
+        } if known is None or rank > known["rank"] else {c: known[c] for c in METADATA}
+        events[key] = {
             "ids": {*(known["ids"] if known else ()), row_id},
-            "bill_id": copy.bill,
-            "action_text": copy.text,
-            "occurred_at": min(moment, known["occurred_at"]) if known else moment,
             "ingested_at": min(stored, known["ingested_at"]) if known else stored,
+            "rank": max(rank, known["rank"]) if known else rank,
             **metadata,
-            "fingerprint": action_fingerprint(moment, copy.text, undated=undated),
-            "latest": max(moment, known["latest"]) if known else moment,
         }
-    return sorted(
-        ({k: v for k, v in row.items() if k != "latest"} for row in kept.values()),
-        key=lambda row: (row["bill_id"], row["occurred_at"], row["action_text"]),
-    )
+
+    snapshot_times = _snapshot_times(copies)
+    kept: dict[tuple, dict] = {}
+    # Latest first, as build collapses snapshot times.
+    for (bill, moment, text), event in sorted(events.items(), key=lambda item: item[0][1], reverse=True):
+        undated = bill in MARYLAND_BILLS and moment in snapshot_times
+        key = (bill, text) if undated else (bill, moment, text)
+        known = kept.get(key)
+        kept[key] = {
+            "ids": {*(known["ids"] if known else ()), *event["ids"]},
+            "bill_id": bill,
+            "action_text": text,
+            "occurred_at": min(moment, known["occurred_at"]) if known else moment,
+            "ingested_at": min(event["ingested_at"], known["ingested_at"]) if known else event["ingested_at"],
+            **{c: (known or event)[c] for c in METADATA},
+            "fingerprint": action_fingerprint(moment, text, undated=undated),
+        }
+    return sorted(kept.values(), key=lambda row: (row["bill_id"], row["occurred_at"], row["action_text"]))
 
 
 def _parsed(rows: list[dict]) -> list[dict]:
@@ -305,8 +327,11 @@ def _parsed(rows: list[dict]) -> list[dict]:
     return sorted(out, key=lambda row: (row["bill_id"], row["occurred_at"], row["action_text"]))
 
 
-def _assert_matches_the_model(cleanup: Cleanup, copies: list[Copy], ids: list[str]) -> None:
-    found, expected = _parsed(cleanup.actions()), _model(copies, ids)
+def _assert_matches_the_model(
+    cleanup: Cleanup, copies: list[Copy], ids: list[str], places: list[tuple[int, int]], *, pages: int = 1000,
+) -> None:
+    """pages is the copy's batch size; 1000 is the driver's default."""
+    found, expected = _parsed(cleanup.actions()), _model(copies, ids, places, pages)
     for row, model in zip(found, expected, strict=False):
         assert row["id"] in model["ids"]
     without_ids = [{k: v for k, v in row.items() if k != "id"} for row in found]
@@ -423,7 +448,7 @@ copies_of_actions = st.lists(
     ),
     max_size=40,
 ).map(lambda rows: [
-    # In the order they arrive, so heap order and ingest order agree.
+    # In the order they arrive, so later copies have later ingest times.
     Copy(each, moment, text, hours_in=place // 4, chamber=chamber, status=status, url=url)
     for place, (bill, moment, text, chamber, status, url) in enumerate(rows)
     for each in (MARYLAND_BILLS if bill == FEED else (bill,))
@@ -456,17 +481,18 @@ def test_the_kept_rows_match_the_model(
 ) -> None:
     with _fresh_old_table(replayable, bills_schema) as cleanup:
         ids = _store(cleanup.database, copies)
+        places = _places(cleanup.database, ids)
 
         cleanup.through_verify(pages=pages)
         status = cleanup.step("status")
         problems = cleanup.step("problems")
         cleanup.step("swap")
 
-        _assert_matches_the_model(cleanup, copies, ids)
+        _assert_matches_the_model(cleanup, copies, ids, places, pages=pages)
         assert problems == []
         assert status["rows_read"] == status["rows_verified"] == len(copies)
         assert status["rows_missing"] == 0
-        assert status["rows_kept"] == len(_model(copies, ids))
+        assert status["rows_kept"] == len(_model(copies, ids, places, pages))
 
 
 def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
@@ -504,12 +530,13 @@ def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
         Copy(OTHER, STAMPS[1], "Work Session held.", hours_in=1),
     ]
     ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
 
     old_table.through_verify(pages=1)
     status = old_table.step("status")
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids)
+    _assert_matches_the_model(old_table, copies, ids, places, pages=1)
     assert status["snapshot_times"] == status["snapshot_times_done"] == 4
     assert status["snapshot_rows_removed"] == 6
     rows = _parsed(old_table.actions())
@@ -551,6 +578,7 @@ def test_a_stored_undated_row_absorbs_the_old_snapshots_and_keeps_its_metadata(o
 def test_build_resumes_partway_through_the_snapshot_times(old_table) -> None:
     copies = [copy for stamp in STAMPS[:4] for copy in _feed(stamp, "Passed", hours_in=stamp.day)]
     ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
     old_table.step("install")
     old_table.step("prepare")
     old_table.step("copy")
@@ -563,7 +591,7 @@ def test_build_resumes_partway_through_the_snapshot_times(old_table) -> None:
     old_table.step("verify")
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids)
+    _assert_matches_the_model(old_table, copies, ids, places)
     assert len(old_table.actions()) == len(MARYLAND_BILLS)
 
 
@@ -729,6 +757,7 @@ def test_every_scheme_the_sync_writes_lands_in_the_new_table(old_table) -> None:
 def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
     copies = [Copy(OTHER, DAYS[0], f"Action {i}", hours_in=i, url="https://example.test/a") for i in range(40)]
     ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
     old_table.step("install")
     old_table.step("prepare")
     pages = old_table.step("status")["heap_pages"]
@@ -746,7 +775,7 @@ def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
     old_table.step("verify", pages=2)
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids)
+    _assert_matches_the_model(old_table, copies, ids, places, pages=1)
 
 
 def test_a_failing_batch_retries_from_the_ledger(old_table, monkeypatch) -> None:
@@ -827,6 +856,7 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
     copies = [copy for run, stamp in enumerate((first, retired)) for copy in _feed(stamp, action, hours_in=run)]
     with _fresh_old_table(replayable, bills_schema) as cleanup:
         ids = _store(cleanup.database, copies)
+        places = _places(cleanup.database, ids)
         cleanup.database.run_file(MIGRATION)
         catalog = _catalog(cleanup.database)
         original = {row["id"]: row for row in cleanup.actions()}
@@ -835,7 +865,7 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
         cleanup.through_verify()
         cleanup.step("swap")
 
-        _assert_matches_the_model(cleanup, copies, ids)
+        _assert_matches_the_model(cleanup, copies, ids, places)
         # The kept row has the latest snapshot's id and the first snapshot's time.
         first_id, retired_id = ids[0], ids[len(MARYLAND_BILLS)]
         assert cleanup.actions()[0]["id"] == retired_id
@@ -1149,13 +1179,14 @@ def test_abort_returns_the_old_table(old_table) -> None:
 def test_the_cleanup_can_run_again_after_an_abort(old_table) -> None:
     copies = [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(5)]
     ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
     old_table.through_verify()
     old_table.step("abort")
 
     old_table.through_verify()
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids)
+    _assert_matches_the_model(old_table, copies, ids, places)
 
 
 def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
