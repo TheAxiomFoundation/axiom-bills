@@ -2,8 +2,9 @@
 """Run bill_action_cleanup.sql against a database, one step at a time.
 
 Each command does one step and prints where things stand. A stop at any point
-loses nothing: rerun the same command to carry on. bill_action_cleanup.sql
-explains the steps and how to reverse them.
+loses nothing: rerun the same command to carry on. A swap-back that already ran
+reports the rollback and prints the rebuild statements again.
+bill_action_cleanup.sql explains the steps and how to reverse them.
 
 Before you start:
 - Confirm no refresh is running, and hold off starting one until the swap:
@@ -11,13 +12,15 @@ Before you start:
 - After swap, refreshes can insert actions and update metadata. Until finish,
   deletions, including cascades from bills, and changes to stored action
   identities or first-seen timestamps are blocked. Inserts use IDs and
-  fingerprints free on both tables. If an insert overlaps a retired exact
-  event, swap-back applies its metadata to that event's original row when the
-  old table has the event key, and otherwise puts it back as another row.
+  fingerprints free on both tables, except an insert of the very action a
+  retired row holds under that fingerprint. If an insert overlaps a retired
+  exact event, or is such an action, swap-back applies its metadata to the
+  original row: by fingerprint always, and by exact event when the old table
+  has the event key. Otherwise it puts the insert back as another row.
 - Check available disk space in Studio's Compute and Disk page.
 - Until the swap, a refresh reads every stored copy of its bills' actions, so
-  one for a state with many copies, such as Montana, Utah or Wyoming, may hit
-  the statement timeout after earlier groups have written.
+  one for a state with many copies may hit the statement timeout after earlier
+  groups have written.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
 environment):

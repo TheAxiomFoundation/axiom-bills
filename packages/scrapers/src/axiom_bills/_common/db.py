@@ -17,7 +17,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from typing import Iterator
+from typing import Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 
 from .models import Bill, BillAction, NormalizedStatus, ScrapeResult, Session, STATUS_ORDER
@@ -93,6 +93,33 @@ def action_fingerprint(occurred_at: datetime, action_text: str, *,
 
 def is_undated_fingerprint(fingerprint: str) -> bool:
     return fingerprint.startswith(UNDATED_ACTION_SCHEME)
+
+
+ACTION_METADATA = ("chamber", "normalized_status", "source_url")
+
+
+def _value_rank(value: object) -> tuple[bool, str]:
+    """A missing value sorts below every text, the text "None" included."""
+    return (value is not None, "" if value is None else str(value))
+
+
+def action_rank(row: Mapping[str, object]) -> tuple:
+    """Sort key among copies of one action, so their order never decides.
+
+    The metadata comes first, then the moment and its spelling. An undated
+    action takes the first date seen apart from this, so a stored row that
+    already merged earlier copies ranks by the metadata it kept, and merging in
+    any order or in any number of steps gives one result.
+    """
+    occurred = row["occurred_at"]
+    moment = occurred if isinstance(occurred, datetime) else datetime.fromisoformat(str(occurred))
+    return (*(_value_rank(row[c]) for c in ACTION_METADATA), action_instant(moment),
+            _value_rank(occurred if isinstance(occurred, str) else moment.isoformat()))
+
+
+def first_seen(values: Iterable[str]) -> str:
+    """The earliest of an undated action's dates, ties going to the lower spelling."""
+    return min(values, key=lambda value: (action_instant(datetime.fromisoformat(value)), value))
 
 
 def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bill],
@@ -305,32 +332,56 @@ def _upsert_bill(
 def _insert_actions(
     conn: sqlite3.Connection, bill_id: str, actions: list[BillAction]
 ) -> int:
-    if not actions:
-        return 0
-    inserted = 0
+    """Store one row per action, whatever order its copies arrive in.
+
+    The copies of an action share its fingerprint. The stored row and this
+    scrape's copies settle together: the metadata action_rank puts last, and
+    for an undated action the first date seen. Returns the number of new rows.
+    """
+    copies: dict[str, list[dict]] = {}
     for action in actions:
         fp = action_fingerprint(action.occurred_at, action.action_text,
                                 undated=action.undated)
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO bill_actions
-                (id, bill_id, occurred_at, chamber, action_text,
-                 normalized_status, source_url, fingerprint)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                _new_id(),
-                bill_id,
-                action.occurred_at.isoformat(),
-                action.chamber.value if action.chamber else None,
-                action.action_text,
-                action.normalized_status.value if action.normalized_status else None,
-                action.source_url,
-                fp,
-            ),
-        )
-        if cur.rowcount > 0:
+        copies.setdefault(fp, []).append({
+            "occurred_at": action.occurred_at.isoformat(),
+            "chamber": action.chamber.value if action.chamber else None,
+            "action_text": action.action_text,
+            "normalized_status": action.normalized_status.value if action.normalized_status else None,
+            "source_url": action.source_url,
+        })
+    columns = ("id", "occurred_at", *ACTION_METADATA)
+    inserted = 0
+    for fp, rows in copies.items():
+        found = conn.execute(
+            f"SELECT {', '.join(columns)} FROM bill_actions WHERE bill_id = ? AND fingerprint = ?",
+            (bill_id, fp),
+        ).fetchone()
+        stored = dict(zip(columns, found)) if found else None
+        candidates = [*rows, stored] if stored else rows
+        chosen = max(candidates, key=action_rank)
+        occurred_at = (first_seen(row["occurred_at"] for row in candidates)
+                       if is_undated_fingerprint(fp) else chosen["occurred_at"])
+        values = (occurred_at, *(chosen[c] for c in ACTION_METADATA))
+        if stored is None:
+            conn.execute(
+                """
+                INSERT INTO bill_actions
+                    (id, bill_id, occurred_at, chamber, normalized_status,
+                     source_url, action_text, fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (_new_id(), bill_id, *values, rows[0]["action_text"], fp),
+            )
             inserted += 1
+        elif values != tuple(stored[c] for c in columns[1:]):
+            conn.execute(
+                """
+                UPDATE bill_actions
+                   SET occurred_at = ?, chamber = ?, normalized_status = ?, source_url = ?
+                 WHERE id = ?
+                """,
+                (*values, stored["id"]),
+            )
     return inserted
 
 

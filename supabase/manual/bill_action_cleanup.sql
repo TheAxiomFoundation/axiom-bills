@@ -51,8 +51,11 @@
 -- for the whole file. The fix gives them undated u1 fingerprints; older rows carry
 -- each refresh's time. The feed's milestone fields carry dates or minutes. So
 -- cleanup treats a Maryland row as one of these snapshots when its time has
--- seconds or fractions of a second and at least 3 Maryland bills hold a row at
--- that exact time. Copy records those times, build collapses each snapshot by bill
+-- seconds or fractions of a second, at least 3 Maryland bills hold a row at
+-- that exact time, and no row of its exact event holds the a1 fingerprint the
+-- current parser gives a dated action. Such an a1 row records a milestone the
+-- parser dated from the feed, so it neither counts toward the 3 bills nor
+-- folds. Copy records those times, build collapses each snapshot by bill
 -- and text to its earliest date, and verify checks against the same times. A
 -- dated row that fails the test keeps its exact time and text. A stored u1 row
 -- absorbs the snapshots of its text and takes the earliest of their dates.
@@ -158,6 +161,21 @@ language sql stable parallel safe as $$
   end
 $$;
 
+-- Whether a stored row of this exact event (bill, moment, text) holds the a1
+-- fingerprint the current parsers give a dated action. A parser dated that
+-- event from its source, so cleanup never reads it as a Maryland snapshot.
+-- Copy, build and verify call it before the swap, while bills.bill_actions is
+-- still the old table.
+create or replace function bill_action_cleanup.dated_by_source(
+  bill_id uuid, occurred_at timestamptz, action_text text
+) returns boolean
+language sql stable parallel safe as $$
+  select exists (
+    select from bills.bill_actions d
+     where d.bill_id = $1 and d.occurred_at = $2 and d.action_text = $3
+       and d.fingerprint = bill_action_cleanup.action_fingerprint($2, $3, false))
+$$;
+
 create or replace function bill_action_cleanup.action_batch(first_page bigint, next_page bigint)
 returns table (
   id uuid, bill_id uuid, occurred_at timestamptz, chamber bills.chamber,
@@ -177,8 +195,10 @@ language sql stable parallel safe as $$
                  and d.action_text = a.action_text and d.fingerprint <> a.fingerprint))
          -- Build fills snapshot_times after the copy, so the copy stores
          -- Maryland snapshots at their exact times and verify reads them as undated.
+         -- An event the current parsers dated keeps its time.
          or (exists (select from bill_action_cleanup.snapshot_times t where t.occurred_at = a.occurred_at)
-             and exists (select from bills.bills b where b.id = a.bill_id and b.jurisdiction = 'us-md'))
+             and exists (select from bills.bills b where b.id = a.bill_id and b.jurisdiction = 'us-md')
+             and not bill_action_cleanup.dated_by_source(a.bill_id, a.occurred_at, a.action_text))
     from bills.bill_actions a
    where a.ctid >= format('(%s,0)', first_page)::tid
      and a.ctid < format('(%s,0)', next_page)::tid
@@ -197,16 +217,28 @@ create or replace function bill_action_cleanup.record_post_swap_write() returns 
 language plpgsql security definer set search_path = pg_catalog as $$
 declare
   replay_event_id uuid;
+  same_action boolean;
   same_action_text boolean;
 begin
   if tg_op = 'INSERT' then
     -- Reserve the retired IDs and fingerprints for journal replay.
-    if exists (select from bill_action_cleanup_old.bill_actions where id = new.id)
-       or exists (select from bill_action_cleanup_old.bill_actions
-                   where bill_id = new.bill_id and fingerprint = new.fingerprint) then
+    if exists (select from bill_action_cleanup_old.bill_actions where id = new.id) then
       raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
     end if;
-    if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
+    -- A retired row with this fingerprint keeps it. When that row records the
+    -- same action (a u1 row by its text, any other by its time and text),
+    -- swap-back writes this insert's metadata onto it instead.
+    select o.id, o.action_text = new.action_text
+                 and (o.fingerprint like 'u1:%' or o.occurred_at = new.occurred_at)
+      into replay_event_id, same_action
+      from bill_action_cleanup_old.bill_actions o
+     where o.bill_id = new.bill_id and o.fingerprint = new.fingerprint
+     limit 1;
+    if same_action is false then
+      raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
+    end if;
+    if replay_event_id is null
+       and to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
       select o.id, o.action_text = new.action_text into replay_event_id, same_action_text
         from bill_action_cleanup_old.bill_actions o
        where o.bill_id = new.bill_id and o.occurred_at = new.occurred_at
@@ -252,7 +284,8 @@ language sql stable as $$
     'verified_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.verified),
     'rows_verified', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.verified),
     'rows_missing', (select coalesce(sum(rows_missing), 0) from bill_action_cleanup.verified),
-    'swapped', (select swapped_at is not null from bill_action_cleanup.state)
+    'swapped', (select swapped_at is not null from bill_action_cleanup.state),
+    'rolled_back', (select rolled_back_at is not null from bill_action_cleanup.state)
   )
 $$;
 
@@ -343,6 +376,7 @@ begin
       from raw r
       join bills.bills b on b.id = r.bill_id
      where b.jurisdiction = 'us-md' and r.occurred_at <> date_trunc('minute', r.occurred_at)
+       and not bill_action_cleanup.dated_by_source(r.bill_id, r.occurred_at, r.action_text)
     on conflict do nothing
   ), identified as (
     select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint
@@ -405,7 +439,8 @@ $$;
 -- Collapses the Maryland snapshots at one snapshot time. Build runs the times
 -- latest first. A row whose action already has an undated row folds into it,
 -- moving its dates earlier and leaving its metadata, which came from a later
--- snapshot. Any other row at the time becomes that undated row.
+-- snapshot. Any other row at the time becomes that undated row. An event the
+-- current parsers dated (dated_by_source) stays as it is.
 create or replace function bill_action_cleanup.collapse_snapshot(snapshot_time timestamptz)
 returns void
 language plpgsql
@@ -423,6 +458,7 @@ begin
      using bill_action_cleanup.maryland_times m
      where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
        and n.fingerprint not like 'u1:%'
+       and not bill_action_cleanup.dated_by_source(n.bill_id, n.occurred_at, n.action_text)
        and exists (select from bill_action_cleanup.bill_actions u
                     where u.bill_id = n.bill_id
                       and u.fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true))
@@ -443,7 +479,8 @@ begin
      set fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true)
     from bill_action_cleanup.maryland_times m
    where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
-     and n.fingerprint not like 'u1:%';
+     and n.fingerprint not like 'u1:%'
+     and not bill_action_cleanup.dated_by_source(n.bill_id, n.occurred_at, n.action_text);
   get diagnostics changed = row_count;
 
   update bill_action_cleanup.snapshot_times
@@ -775,6 +812,12 @@ language plpgsql as $$
 begin
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
+  -- A retry after a reply was lost finds the work done and reports it, so the
+  -- driver prints the rebuild statements again.
+  if exists (select from bill_action_cleanup.state
+              where swapped_at is null and rolled_back_at is not null) then
+    return bill_action_cleanup.status();
+  end if;
   if (select swapped_at from bill_action_cleanup.state) is null then
     raise exception 'swap has not run';
   end if;
@@ -793,7 +836,7 @@ begin
   -- Check journals written before the reservation trigger was installed.
   if exists (
     select from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-     where w.inserted and exists (
+     where w.inserted and w.retired_event_id is null and exists (
        select from bill_action_cleanup_old.bill_actions o
         where o.bill_id = a.bill_id and o.fingerprint = a.fingerprint)
   ) then

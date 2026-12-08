@@ -11,7 +11,8 @@ They check that:
   for the feed's snapshot times, found from the rows themselves, whatever the
   batch size;
 - a Maryland time counts as a snapshot only with seconds or fractions and at
-  least 3 Maryland bills, so a milestone on one bill keeps its dated identity;
+  least 3 Maryland bills, so a milestone on one bill keeps its dated identity,
+  and a row the current parser dated (its a1 fingerprint) never counts or folds;
 - a stop anywhere loses nothing, and a batch out of order fails;
 - the driver reads each kind of reply the real Management API gives;
 - the old table refuses every write from prepare on, and API roles read it as
@@ -260,12 +261,21 @@ def _feed(moment: datetime, text: str, *, bills=MARYLAND_BILLS, **columns) -> li
     return [Copy(bill, moment, text, **columns) for bill in bills]
 
 
+def _parser_dated(copies: list[Copy]) -> set[tuple]:
+    """The events a stored row holds under the a1 fingerprint the parsers give them."""
+    return {(copy.bill, action_instant(copy.occurred), copy.text) for copy in copies
+            if copy.fingerprint == action_fingerprint(copy.occurred, copy.text)}
+
+
 def _snapshot_times(copies: list[Copy]) -> set[datetime]:
-    """Maryland times with seconds or fractions that at least 3 Maryland bills hold."""
+    """Maryland times with seconds or fractions that at least 3 Maryland bills
+    hold, counting only events no parser dated."""
+    dated = _parser_dated(copies)
     bills_at: dict[datetime, set[str]] = {}
     for copy in copies:
         moment = action_instant(copy.occurred)
-        if copy.bill in MARYLAND_BILLS and moment != moment.replace(second=0, microsecond=0):
+        if (copy.bill in MARYLAND_BILLS and moment != moment.replace(second=0, microsecond=0)
+                and (copy.bill, moment, copy.text) not in dated):
             bills_at.setdefault(moment, set()).add(copy.bill)
     return {moment for moment, bills in bills_at.items() if len(bills) >= 3}
 
@@ -281,7 +291,8 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
     A stored u1 row goes by its text unless another copy shares its exact time
     and text. Maryland snapshots fold into a stored u1 row of their text and
     keep its metadata; otherwise they take the metadata of their action at its
-    latest time. Either way the row takes the earliest date.
+    latest time. Either way the row takes the earliest date. An event a stored
+    a1 row holds never folds.
     """
     exact = Counter((copy.bill, action_instant(copy.occurred), copy.text) for copy in copies)
     events: dict[tuple, dict] = {}
@@ -307,6 +318,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
         }
 
     snapshot_times = _snapshot_times(copies)
+    parser_dated = _parser_dated(copies)
     kept: dict[tuple, dict] = {
         (bill, text): {**event, "bill_id": bill, "action_text": text,
                        "fingerprint": action_fingerprint(event["occurred_at"], text, undated=True)}
@@ -316,7 +328,8 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
     dated = sorted((item for item in events.items() if item[0][1] is not None),
                    key=lambda item: item[0][1], reverse=True)
     for (bill, moment, text), event in dated:
-        undated = bill in MARYLAND_BILLS and moment in snapshot_times
+        undated = (bill in MARYLAND_BILLS and moment in snapshot_times
+                   and (bill, moment, text) not in parser_dated)
         key = (bill, text) if undated else (bill, moment, text)
         known = kept.get(key)
         kept[key] = {
@@ -650,11 +663,7 @@ def test_build_resumes_partway_through_the_snapshot_times(old_table) -> None:
     assert len(old_table.actions()) == len(MARYLAND_BILLS)
 
 
-@pytest.mark.parametrize("current_fingerprints", [False, True], ids=["legacy", "explicit"])
-@pytest.mark.parametrize("collapse", [False, True], ids=["preserved", "collapsed"])
-def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
-    old_table, current_fingerprints, collapse,
-) -> None:
+def _amendments() -> list:
     bill = parse_maryland({
         **MARYLAND_ROW,
         "ReportDateHouseOfOrigin": "2026-02-02T12:00:03",
@@ -665,16 +674,28 @@ def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
     assert bill is not None
     amended = [action for action in bill.actions if action.action_text == "Amended"]
     assert len(amended) == 2 and all(not action.undated for action in amended)
+    return amended
+
+
+@pytest.mark.parametrize(("bills", "current_fingerprints"), [(1, False), (1, True), (3, True)],
+                         ids=["one-bill-legacy", "one-bill-explicit", "three-bills-explicit"])
+@pytest.mark.parametrize("collapse", [False, True], ids=["preserved", "collapsed"])
+def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
+    old_table, bills, current_fingerprints, collapse,
+) -> None:
+    amended = _amendments()
+    holders = MARYLAND_BILLS[:bills]
     expected = {action_fingerprint(action.occurred_at, action.action_text) for action in amended}
     _store(old_table.database, [
         Copy(
-            MARYLAND, action.occurred_at, action.action_text,
+            bill, action.occurred_at, action.action_text,
             fingerprint=action_fingerprint(action.occurred_at, action.action_text)
             if current_fingerprints else None,
         )
-        for action in amended
+        for bill in holders for action in amended
     ])
     old_table.through_build()
+    assert old_table.step("status")["snapshot_times"] == 0
 
     if collapse:
         # Simulate the earlier cleanup's single u1 row at the first date.
@@ -684,13 +705,53 @@ def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
             delete from {NEW} where occurred_at = {_sql_text(later.isoformat())}::timestamptz;
             update {NEW} set fingerprint = {_sql_text(undated)};
         """)
-        assert old_table.step("verify")["rows_missing"] == 2
-        with pytest.raises(RuntimeError, match="verify found 2 rows"):
+        assert old_table.step("verify")["rows_missing"] == 2 * bills
+        with pytest.raises(RuntimeError, match=f"verify found {2 * bills} rows"):
             old_table.step("swap")
     else:
         assert old_table.step("verify")["rows_missing"] == 0
         old_table.step("swap")
-        assert {row["fingerprint"] for row in old_table.actions()} == expected
+        rows = old_table.actions()
+        assert len(rows) == 2 * bills
+        assert {row["fingerprint"] for row in rows} == expected
+
+
+def test_legacy_rows_at_a_time_three_maryland_bills_share_fold_as_a_snapshot(old_table) -> None:
+    # Bare hashes carry no sign of which parser dated them, so the documented
+    # rule reads a sub-minute time on 3 bills as the feed's snapshot time.
+    amended = _amendments()
+    earlier = min(action_instant(action.occurred_at) for action in amended)
+    _store(old_table.database, [
+        Copy(bill, action.occurred_at, action.action_text)
+        for bill in MARYLAND_BILLS for action in amended
+    ])
+
+    old_table.through_verify()
+    old_table.step("swap")
+
+    rows = _parsed(old_table.actions())
+    assert [(row["bill_id"], row["occurred_at"]) for row in rows] == [(bill, earlier) for bill in MARYLAND_BILLS]
+    assert {row["fingerprint"] for row in rows} == {action_fingerprint(earlier, "Amended", undated=True)}
+
+
+def test_a_parser_dated_event_does_not_count_toward_a_snapshot_time(old_table) -> None:
+    # Two bills' legacy rows and a third bill's a1 row at one time: the a1 row
+    # is no evidence of a feed time, so the legacy rows keep their time too.
+    moment, text = STAMPS[0], "Hearing"
+    copies = [
+        Copy(MARYLAND, moment, text),
+        Copy(MARYLAND_B, moment, text),
+        Copy(MARYLAND_C, moment, text, fingerprint=action_fingerprint(moment, text)),
+    ]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+
+    old_table.through_verify()
+    assert old_table.step("status")["snapshot_times"] == 0
+    old_table.step("swap")
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+    assert {row["fingerprint"] for row in old_table.actions()} == {action_fingerprint(moment, text)}
 
 
 def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> None:
@@ -1301,25 +1362,56 @@ def test_swap_back_reserves_retired_fingerprints_until_the_key_is_rebuilt(old_ta
         Copy(MARYLAND, STAMPS[0], action, fingerprint=snapshot),
         Copy(MARYLAND, STAMPS[0], action, hours_in=1, fingerprint=dated),
     ])
-    original = old_table.actions()
+    original = {row["id"]: row for row in old_table.actions()}
+    retired_snapshot = next(row_id for row_id, row in original.items() if row["fingerprint"] == snapshot)
     old_table.through_verify()
     old_table.step("swap")
     assert [row["fingerprint"] for row in old_table.actions()] == [dated]
 
+    # Another action can't take a retired fingerprint.
     with pytest.raises(PsqlError, match="fingerprint is reserved for swap-back"):
         old_table.database.as_role("service_role", f"""
             insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
-            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', '{snapshot}')
+            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', 'Not amended', '{snapshot}')
         """)
+    # The same undated action maps to its retired row, which swap-back updates.
+    old_table.database.run(f"""
+        set role service_role;
+        insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
+        values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'https://example.test/later', '{snapshot}')
+    """)
+    assert old_table.database.run(
+        "select count(*) from bill_action_cleanup.post_swap_writes"
+        f" where inserted and retired_event_id = '{retired_snapshot}'"
+    ) == "1"
     old_table.step("swap-back")
 
     with pytest.raises(RuntimeError, match="rebuild the original fingerprint key before abort"):
         old_table.step("abort")
-    assert old_table.database.run("select count(*) from bill_action_cleanup.bill_actions") == "1"
+    assert old_table.database.run("select count(*) from bill_action_cleanup.bill_actions") == "2"
     _rebuild_the_unique_index(old_table.database)
     old_table.step("abort")
     assert old_table.database.run("select to_regclass('bill_action_cleanup.bill_actions')") == ""
-    assert {row["id"]: row for row in old_table.actions()} == {row["id"]: row for row in original}
+    original[retired_snapshot]["source_url"] = "https://example.test/later"
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
+def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
+    rows = _rows_exactly(old_table.database)
+    old_table.through_verify()
+    old_table.step("swap")
+    first = old_table.step("swap-back")
+
+    said: list[str] = []
+    again = driver.run_step(old_table.connection, "swap-back", say=said.append)
+
+    assert again == first and again["rolled_back"] is True and again["swapped"] is False
+    assert any(driver.REBUILD_UNIQUE_INDEX.strip() in line for line in said)
+    assert _rows_exactly(old_table.database) == rows
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+    assert _rows_exactly(old_table.database) == rows
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:
@@ -1456,7 +1548,7 @@ def test_the_migration_refuses_a_table_still_holding_its_copies(old_table) -> No
         "update pg_class set reltuples = 6000000 where oid = 'bills.bill_actions'::regclass"
     )
 
-    with pytest.raises(PsqlError, match="exceeds the estimated size guard"):
+    with pytest.raises(PsqlError, match="exceeds the size guard of 5000000 rows"):
         old_table.database.run_file(MIGRATION)
 
 
@@ -1473,6 +1565,33 @@ def test_the_migration_counts_a_table_with_no_estimate(old_table) -> None:
     old_table.database.run_file(MIGRATION)
 
     assert "bill_actions_event_key" in _catalog(old_table.database)["indexes"]
+
+
+@pytest.mark.parametrize(("guard", "builds"), [(2, False), (3, True)])
+def test_the_migration_counts_up_to_the_guard_when_there_is_no_estimate(old_table, guard, builds) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[day], "Introduced") for day in range(3)])
+    old_table.database.run("update pg_class set reltuples = -1 where oid = 'bills.bill_actions'::regclass")
+    with_guard = f"set axiom_bills.event_key_row_guard = {guard};\n{MIGRATION.read_text(encoding='utf-8')}"
+
+    if builds:
+        old_table.database.run(with_guard)
+        assert "bill_actions_event_key" in _catalog(old_table.database)["indexes"]
+    else:
+        with pytest.raises(PsqlError, match=f"exceeds the size guard of {guard} rows"):
+            old_table.database.run(with_guard)
+
+
+@pytest.mark.parametrize("index", [
+    "create index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at, md5(action_text))",
+    "create unique index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at)",
+    "create unique index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at, md5(action_text))"
+    " where chamber is not null",
+], ids=["not-unique", "wrong-key", "partial"])
+def test_the_migration_refuses_a_same_named_index_that_is_not_the_key(old_table, index) -> None:
+    old_table.database.run(index)
+
+    with pytest.raises(PsqlError, match="exists but is not a valid unique key"):
+        old_table.database.run_file(MIGRATION)
 
 
 def test_the_migration_fails_on_exact_copies_and_leaves_no_key(old_table) -> None:
@@ -1516,8 +1635,9 @@ def test_a_sync_after_the_swap_adds_nothing(
     assert len(live_rest.actions()) == len(ACTIONS) + 1
 
 
+@pytest.mark.parametrize("scheme", ["bare", "a1"])
 def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
-    tmp_path, live_rest, owner_role,  # noqa: F811 - fixtures
+    tmp_path, live_rest, owner_role, scheme,  # noqa: F811 - fixtures
 ) -> None:
     def maryland_bill(actions, number="HB1"):
         return _bill(actions, number).model_copy(update={"jurisdiction": "us-md"})
@@ -1530,7 +1650,11 @@ def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
     }
     bill_id = bill_ids["HB1"]
     action = "Favorable"
-    copies = [Copy(bill, stamp, action) for stamp in STAMPS[:2] for bill in bill_ids.values()]
+    # Bare hashes at a time 3 bills share fold into one undated row per bill;
+    # rows the current parser dated keep their times.
+    copies = [Copy(bill, stamp, action,
+                   fingerprint=None if scheme == "bare" else action_fingerprint(stamp, action))
+              for stamp in STAMPS[:2] for bill in bill_ids.values()]
     ids = _store(live_rest.database, copies)
     retired_id = ids[len(numbers)]
     live_rest.database.run_file(MIGRATION)
@@ -1548,11 +1672,16 @@ def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
     bill = maryland_bill([dated, unrelated])
     counts = _ci_run(tmp_path, [bill], "overlap", jurisdiction="us-md")
 
-    assert counts["bill_actions"] == 2
     after_sync = cleanup.actions()
-    assert len(after_sync) == len(numbers) + 2
-    overlap = next(row for row in after_sync if row["fingerprint"] == action_fingerprint(STAMPS[1], action))
-    assert overlap["bill_id"] == bill_id
+    if scheme == "bare":
+        assert counts["bill_actions"] == 2
+        assert len(after_sync) == len(numbers) + 2
+    else:
+        assert len(after_sync) == 2 * len(numbers) + 1
+    overlap = next(row for row in after_sync
+                   if row["bill_id"] == bill_id and row["fingerprint"] == action_fingerprint(STAMPS[1], action))
+    # A bare hash's fold leaves the later event to a new row; an a1 row takes the update.
+    assert (overlap["id"] == retired_id) is (scheme == "a1")
     unrelated_row = next(row for row in after_sync if row["action_text"] == unrelated.action_text)
     assert overlap["source_url"] == dated.source_url
 

@@ -26,10 +26,13 @@ from typing import Any, Callable, Iterable
 import httpx
 
 from .db import (
+    ACTION_METADATA,
     ACTION_SCHEME,
     UNDATED_ACTION_SCHEME,
     action_fingerprint,
     action_instant,
+    action_rank,
+    first_seen,
     is_undated_fingerprint,
 )
 from .section_preservation import (
@@ -369,7 +372,7 @@ def _remote_child_ids(
 # Limit each remote read to this many bills. Pages deep in the result have to
 # walk past earlier rows, including any copies that predate cleanup.
 _ACTION_BILLS_PER_READ = 20
-_ACTION_METADATA = ("chamber", "normalized_status", "source_url")
+_ACTION_METADATA = ACTION_METADATA
 _ActionEvent = tuple[str, datetime, str]
 
 
@@ -415,12 +418,14 @@ def _undated_rank(row: dict) -> tuple:
 
 
 def _local_rank(row: dict) -> tuple:
-    """Sort key among local rows for one action: the latest observation wins.
+    """Sort key among local rows for one action, as db.action_rank orders them.
 
     The whole row breaks ties, so the order the rows arrive in never decides.
+    A null sorts apart from the text "None".
     """
-    return (_instant(row["occurred_at"]), *(str(row[c]) for c in _ACTION_METADATA),
-            sorted((key, str(value)) for key, value in row.items()))
+    return (action_rank(row),
+            sorted((key, value is not None, "" if value is None else str(value))
+                   for key, value in row.items()))
 
 
 def _action_write(local: dict, target: dict | None, *, occurred_at: datetime,
@@ -466,8 +471,8 @@ def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dic
             undated_copies.setdefault((bill, text), []).append(row)
 
     # One local row per action. Several local bills can map to one stored bill,
-    # so pick the same row whatever order they arrive in: the latest
-    # observation's metadata, with an undated action's first date seen.
+    # so pick the same row whatever order they arrive in: the metadata
+    # _local_rank puts last, with an undated action's first date seen.
     dated_rows: dict[_ActionEvent, list[dict]] = {}
     undated_rows: dict[tuple, list[dict]] = {}
     for row in local_rows:
@@ -480,7 +485,7 @@ def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dic
     dated = {event: max(rows, key=_local_rank) for event, rows in dated_rows.items()}
     undated = {
         key: {**max(rows, key=_local_rank),
-              "occurred_at": min((row["occurred_at"] for row in rows), key=lambda value: (_instant(value), value))}
+              "occurred_at": first_seen(row["occurred_at"] for row in rows)}
         for key, rows in undated_rows.items()
     }
 

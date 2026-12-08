@@ -185,18 +185,21 @@ table in batches, verifies it against the old table and swaps it in.
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
 bills hold a row at that exact time, and a collapsed row takes the earliest date
-among the rows it replaces. Other dated rows keep their exact time, so copies
+among the rows it replaces. A row whose event already has a stored row under the
+`a1:` fingerprint the parser gives a dated action keeps its time, and doesn't
+count toward the 3 bills. Other dated rows keep their exact time, so copies
 that older refreshes stored at different times, such as actions dated with the
 refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
-so a refresh of a state with many copies, such as Montana, Utah or Wyoming, may
-hit the statement timeout after earlier groups have written. Run the cleanup
-before refreshing those states.
+so a refresh of a state with many copies may hit the statement timeout after
+earlier groups have written. Run the cleanup before refreshing such a state.
 
 The event-key migration adds a unique index on bill, instant and action text
-hash. It refuses a table whose estimated row count exceeds 5 million, so a table
-still holding copies needs the cleanup first. When an insert hits the event key,
+hash. It fails on exact copies of an event and refuses a table whose estimated
+row count exceeds 5 million, so a table holding exact copies, or one over that
+size, needs the cleanup first. An index already under the key's name must be
+that key, valid and immediate. When an insert hits the event key,
 sync re-reads the bills and replans while each re-read shows a new winning row.
 
 `packages/scrapers/tests/test_bill_action_identity.py` checks the sync's

@@ -7,6 +7,8 @@ copies of the same action. Maryland uses a snapshot time for synthesized actions
 These properties hold for every input:
 
 - A repeat scrape or sync adds no row and writes no row.
+- The local rows don't depend on the order an action's copies arrive in, in
+  one write or across several.
 - Every distinct action survives.
 - An action the remote table already holds, in any number of old copies, gains
   no row.
@@ -247,6 +249,83 @@ def test_writing_a_bill_twice_adds_nothing_and_loses_nothing(scraped) -> None:
     assert second == 0
     assert first == len(stored) == len(distinct)
     assert {row["fingerprint"] for row in stored} == distinct
+
+
+def _respelled_copy(action: tuple, data: st.DataObject) -> BillAction:
+    bill_moment, text, undated = action
+    return BillAction(
+        occurred_at=data.draw(moments if undated else _respelled(bill_moment)),
+        action_text=text,
+        undated=undated,
+        chamber=data.draw(st.sampled_from([None, Chamber.LOWER, Chamber.UPPER])),
+        normalized_status=data.draw(st.sampled_from([None, NormalizedStatus.INTRODUCED])),
+        # The text "None" must not tie with a missing URL.
+        source_url=data.draw(st.sampled_from([None, "None", "https://example.test/a"])),
+    )
+
+
+def _local_actions(*writes: list[BillAction]) -> list[tuple]:
+    conn = _local_actions_table()
+    for scraped in writes:
+        bills_db._insert_actions(conn, "bill", scraped)
+    return sorted(tuple(row) for row in conn.execute(
+        "SELECT occurred_at, chamber, action_text, normalized_status, source_url, fingerprint"
+        " FROM bill_actions"
+    ))
+
+
+@settings(deadline=None)
+@given(
+    actions_seen=st.lists(st.tuples(moments, st.sampled_from(["Referred", "Passed"]), st.booleans()),
+                          min_size=1, max_size=3),
+    data=st.data(),
+)
+def test_the_order_copies_arrive_in_changes_no_local_row(actions_seen, data) -> None:
+    scraped = [_respelled_copy(data.draw(st.sampled_from(actions_seen)), data)
+               for _ in range(data.draw(st.integers(1, 8)))]
+    shuffled = data.draw(st.permutations(scraped))
+    cut = data.draw(st.integers(0, len(shuffled)))
+
+    once = _local_actions(scraped)
+
+    assert _local_actions(shuffled) == once
+    assert _local_actions(shuffled[:cut], shuffled[cut:]) == once
+
+
+def test_two_spellings_of_one_instant_keep_one_row_in_either_order() -> None:
+    copies = [
+        BillAction(occurred_at=datetime(2026, 3, 1, 17, tzinfo=UTC), action_text="Referred",
+                   chamber=Chamber.LOWER),
+        BillAction(occurred_at=datetime(2026, 3, 1, 12, tzinfo=timezone(timedelta(hours=-5))),
+                   action_text="Referred", chamber=Chamber.UPPER),
+    ]
+    forward, reverse = _local_actions(copies), _local_actions(copies[::-1])
+
+    assert forward == reverse
+    [(_, chamber, *_)] = forward
+    assert chamber == "upper"
+
+
+def test_an_undated_local_row_keeps_the_first_date_seen() -> None:
+    seen = [BillAction(occurred_at=datetime(2026, 6, day, tzinfo=UTC), action_text="Passed", undated=True,
+                       source_url=url)
+            for day, url in ((2, "https://example.test/b"), (1, None), (3, "https://example.test/a"))]
+
+    [(occurred_at, _, _, _, source_url, _)] = _local_actions(*([action] for action in seen))
+
+    assert occurred_at == "2026-06-01T00:00:00+00:00"
+    assert source_url == "https://example.test/b"
+
+
+def test_a_null_and_the_text_none_pick_the_same_local_row_in_either_order() -> None:
+    moment = "2026-06-01T00:00:00+00:00"
+    empty = _scraped(moment, source_url=None)
+    text = _scraped(moment, source_url="None")
+
+    plans = [supabase_sync._action_changes(rows, []) for rows in ([empty, text], [text, empty])]
+
+    assert plans[0] == plans[1]
+    assert [write["source_url"] for write in plans[0]] == ["None"]
 
 
 # --- The sync's plan -------------------------------------------------------
