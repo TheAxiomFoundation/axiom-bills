@@ -21,10 +21,13 @@ import json
 import os
 import sqlite3
 import uuid
+from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-from .citation_scope import is_session_law_note, op_affects_encoding
+from .amendment_blocks import parse_bill_amendments
+from .citation_scope import is_session_law_note, normalize_citation, op_affects_encoding
+from .corpus_client import citation_to_path, corpus_path_aliases
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
@@ -124,30 +127,55 @@ def _encodings_for_section(conn: sqlite3.Connection, citation: str) -> list[sqli
     return find_related_encodings(conn, citation)
 
 
-def _effective_from_for_bill(row: sqlite3.Row,
-                             payload: dict | None = None) -> date:
-    """Pick the effective date the variant should claim.
-
-    Best: the statutory effective date extracted from the bill text
-    ("shall apply to taxable years beginning after..."), stored in the
-    diffs payload by precompute-diffs. Fallback: the bill's most recent
-    status change; then today. Rulespec just needs *some* date and this
-    is a proposed variant, not law yet — but when the bill states its
-    date, the patched version must carry it.
-    """
-    statutory = (payload or {}).get("statutory_effective_from")
-    if statutory:
-        try:
-            return date.fromisoformat(statutory)
-        except ValueError:
-            pass
-    raw = row["current_status_at"] if "current_status_at" in row.keys() else None
-    if not raw:
-        return date.today()
+def _iso_date(raw: str | None) -> date | None:
     try:
-        return datetime.fromisoformat(raw.split(" ")[0]).date()
+        return date.fromisoformat(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _fallback_effective_date(row: sqlite3.Row) -> date:
+    raw = row["current_status_at"]
+    try:
+        return datetime.fromisoformat(raw.split(" ")[0]).date() if raw else date.today()
     except ValueError:
         return date.today()
+
+
+def _instruction_key(op: dict) -> tuple:
+    return (
+        op["kind"], op.get("needle") or "", op.get("payload") or "",
+        op.get("anchor") or "", op.get("redesignate_to") or "", bool(op.get("at_end")),
+    )
+
+
+def _has_current_codified_scope(op: dict, target: str) -> bool:
+    source = op.get("scope_source")
+    if source in ("sliced", "unscoped"):
+        # Current codified fallbacks deliberately carry a null exact path.
+        return "scope_path" in op and op["scope_path"] is None
+    path = citation_to_path(target)
+    return bool(path and source in ("block", "corpus")
+                and op.get("scope_path") in corpus_path_aliases(path))
+
+
+def _legacy_instruction_scopes(conn: sqlite3.Connection, bill_id: str,
+                               text_sha: str | None) -> dict:
+    """Classify instructions from the bill text version that produced the diff."""
+    if not text_sha:
+        return {}
+    row = conn.execute(
+        "SELECT text FROM bill_texts WHERE bill_id=? AND text_sha256=? LIMIT 1",
+        (bill_id, text_sha),
+    ).fetchone()
+    if row is None:
+        return {}
+    scopes = defaultdict(Counter)
+    for block in parse_bill_amendments(row["text"]):
+        for op in block.operations:
+            scope = (normalize_citation(block.target), normalize_citation(op.target))
+            scopes[_instruction_key(vars(op))][scope] += 1
+    return scopes
 
 
 def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
@@ -236,7 +264,10 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
         return counts
     payload = json.loads(diffs) if isinstance(diffs, str) else diffs
     text_sha = payload.get("source_text_sha256")
-    eff_from = _effective_from_for_bill(bill_row, payload)
+    statutory_date = _iso_date(payload.get("statutory_effective_from"))
+    fallback_date = _fallback_effective_date(bill_row)
+    legacy_scopes = None
+    stored_instructions = None
 
     # Group all bill ops by their target encoded file. A single rule
     # YAML may encode multiple sections; we want every op against any of
@@ -250,6 +281,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     unapplied_by_enc: dict[str, list[tuple[Op, str]]] = {}
     block_raw_by_enc: dict[str, set[str]] = {}
     encoding_by_id: dict[str, sqlite3.Row] = {}
+    unverified_legacy_encodings: set[str] = set()
     for section in payload.get("sections", []):
         section_ops = (
             [(raw, True) for raw in section.get("applied_ops") or []]
@@ -275,6 +307,30 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                     is_session_law_note(target_citation) or is_session_law_note(op_target)
                 ):
                     was_applied = stored_note_scope_proven(section, raw_op)
+                elif was_applied and not _has_current_codified_scope(raw_op, op_target):
+                    # The old serializer retained the operation prose but could
+                    # omit the header that distinguished a note from the Code.
+                    if legacy_scopes is None:
+                        legacy_scopes = _legacy_instruction_scopes(conn, bill_id, text_sha)
+                        stored_instructions = Counter(
+                            (_instruction_key(op), normalize_citation(stored["citation"]),
+                             normalize_citation(op.get("target") or stored["citation"]))
+                            for stored in payload.get("sections", [])
+                            for op in (stored.get("applied_ops") or [])
+                            + (stored.get("unapplied_ops") or [])
+                        )
+                    instruction = _instruction_key(raw_op)
+                    scope = (normalize_citation(target_citation), normalize_citation(op_target))
+                    scopes = legacy_scopes.get(instruction, {})
+                    # One parsed codified occurrence cannot prove duplicate
+                    # historical rows when a different header is now refused.
+                    was_applied = (
+                        scopes.get(scope) == stored_instructions[(instruction, *scope)]
+                        and not any(is_session_law_note(citation) for candidate in scopes
+                                    for citation in candidate)
+                    )
+                    if not was_applied:
+                        unverified_legacy_encodings.add(enc["id"])
                 encoding_by_id[enc["id"]] = enc
                 bucket = applied_by_enc if was_applied else unapplied_by_enc
                 bucket.setdefault(enc["id"], []).append((Op(
@@ -305,7 +361,23 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             str(Path.home() / repo),
         )))
         baseline_path = repo_root / file_path
-        if not baseline_path.exists():
+        baseline_yaml = baseline_path.read_text() if baseline_path.exists() else None
+        fingerprint = _ops_fingerprint(fingerprint_ops, baseline_yaml, block_raws)
+        eff_from = statutory_date or fallback_date
+        if statutory_date is None:
+            previous = conn.execute(
+                """SELECT effective_from FROM rule_variants
+                   WHERE bill_id=? AND file_path=? AND source_ops_fingerprint=?""",
+                (bill_id, file_path, fingerprint),
+            ).fetchone()
+            if previous:
+                eff_from = _iso_date(previous["effective_from"]) or eff_from
+
+        scope_note = (
+            "Stored amendment scope could not be verified from the bill text."
+            if encoding_id in unverified_legacy_encodings else ""
+        )
+        if baseline_yaml is None:
             # Repo not checked out; record a no-op variant so the bill
             # page can show "no baseline available" rather than silently
             # dropping it.
@@ -314,10 +386,9 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 tier=Tier.NO_OP, patched_rule_names=[],
                 baseline_yaml=None, patched_yaml=None,
                 diff_summary=None,
-                note=f"Baseline YAML not on disk at {baseline_path}",
+                note=f"Baseline YAML not on disk at {baseline_path}. {scope_note}".rstrip(),
                 effective_from=eff_from,
-                ops_fingerprint=_ops_fingerprint(
-                    fingerprint_ops, None, block_raws),
+                ops_fingerprint=fingerprint,
                 legacy_fingerprint=_legacy_ops_fingerprint(
                     fingerprint_ops, None),
                 text_sha256=text_sha,
@@ -326,10 +397,6 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             )
             counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
             continue
-        baseline_yaml = baseline_path.read_text()
-        fingerprint = _ops_fingerprint(
-            fingerprint_ops, baseline_yaml, block_raws)
-
         if any(is_session_law_note(op.target) for op in applied_ops + unapplied_ops):
             # Even corpus-proven note edits need separate matched-atom
             # proof before an automatic RuleSpec substitution is safe.
@@ -373,6 +440,9 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             note = (f"{len(unapplied_ops)} amendment instruction(s) parsed "
                     "but could not be auto-applied to corpus text — "
                     "needs review.")
+
+        if scope_note:
+            note = f"{note} {scope_note}" if note else scope_note
 
         outcome = _upsert_variant(
             conn, bill_id, encoding_id, file_path,

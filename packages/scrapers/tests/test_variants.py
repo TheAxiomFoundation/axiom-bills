@@ -12,13 +12,17 @@ behavior the iterative loop depends on:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
+from axiom_bills._common.corpus_client import citation_to_path
 from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
 
 
@@ -71,6 +75,8 @@ def _diffs_payload(needle: str = "$600", payload: str = "$750",
                 "target": citation,
                 "needle": needle,
                 "payload": payload,
+                "scope_source": "block",
+                "scope_path": citation_to_path(citation),
             }],
         }],
     })
@@ -153,6 +159,83 @@ def test_recompute_with_same_inputs_is_a_no_op(conn):
     assert dict(_variant(conn)) == before
 
 
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(status_date=st.dates(min_value=date(2026, 6, 2), max_value=date(2030, 1, 1)))
+def test_auto_effective_date_stays_stable_on_status_update(conn, status_date):
+    # Hypothesis reuses the connection. Start each example from the same variant inputs.
+    conn.execute("DELETE FROM rule_variants")
+    conn.execute("UPDATE bills SET current_status_at='2026-06-01 00:00:00' WHERE id='b1'")
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    before = dict(_variant(conn))
+    assert before["effective_from"] == "2026-06-01"
+
+    conn.execute("UPDATE bills SET current_status_at=? WHERE id='b1'", (status_date.isoformat(),))
+    counts = compute_for_bill(conn, "b1")
+
+    assert counts["unchanged"] == 1
+    assert counts["substitution"] == 0
+    assert dict(_variant(conn)) == before
+
+
+@pytest.mark.parametrize(
+    "source", ["note", "null-path", "sibling-path", "duplicate", "missing", "codified"],
+)
+def test_head_does_not_auto_patch_the_misclassified_legacy_note(conn, source):
+    # Old diff serialization kept the instruction without its header and
+    # classified both forms as the codified section.
+    instruction = 'is amended by striking "$600" and inserting "$750".'
+    text = 'Section 32 of title 26, United States Code, ' + instruction
+    if source in ("note", "null-path", "sibling-path"):
+        text = 'Section 101 of the Example Act (26 U.S.C. 32 note) ' + instruction
+    elif source == "duplicate":
+        text += '\n\nSection 101(a) of the Example Act (26 U.S.C. 32 note) ' + instruction
+    text_sha = hashlib.sha256(text.encode()).hexdigest()
+    diffs = json.loads(_diffs_payload(text_sha=text_sha, citation="26 USC 32"))
+    section = diffs["sections"][0]
+    section.update(block_raw=None, citation_path="us/statute/26/32")
+    del section["applied_ops"][0]["scope_path"]
+    section["applied_ops"][0].update(
+        raw='by striking "$600" and inserting "$750"', scope_source="block"
+    )
+    if source in ("null-path", "sibling-path"):
+        section["applied_ops"][0]["scope_path"] = (
+            None if source == "null-path" else "us/statute/26/33"
+        )
+    if source == "duplicate":
+        diffs["sections"].append(section)
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+    if source != "missing":
+        conn.execute(
+            """INSERT INTO bill_texts
+               (id, bill_id, version_label, source_url, format, text, text_sha256)
+               VALUES ('text1', 'b1', 'introduced', 'https://example.gov/text', 'txt', ?, ?)""",
+            (text, text_sha),
+        )
+
+    counts = compute_for_bill(conn, "b1")
+
+    if source == "codified":
+        assert counts["substitution"] == 1
+        assert _variant(conn)["proposed_by"] == "auto"
+    else:
+        assert counts["substitution"] == 0
+        assert _variant(conn)["patched_yaml"] is None
+        assert _variant(conn)["proposed_by"] is None
+        assert "scope" in _variant(conn)["note"]
+
+
+@pytest.mark.parametrize("scope_source", ["sliced", "unscoped"])
+def test_current_codified_fallback_can_auto_patch(conn, scope_source):
+    diffs = json.loads(_diffs_payload())
+    diffs["sections"][0]["applied_ops"][0].update(
+        scope_source=scope_source, scope_path=None,
+    )
+    conn.execute("UPDATE bills SET diffs=? WHERE id='b1'", (json.dumps(diffs),))
+
+    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    assert _variant(conn)["proposed_by"] == "auto"
+
+
 def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
     assert compute_for_bill(conn, "b1")["substitution"] == 1
     before = _variant(conn)
@@ -194,16 +277,19 @@ def test_auto_patch_refreshes_yaml_and_summary_when_codified_atom_leaves_scope(c
     conn.execute(
         "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/b' WHERE id='a2'"
     )
+    conn.execute("UPDATE bills SET current_status_at='2027-01-01' WHERE id='b1'")
     assert compute_for_bill(conn, "b1")["substitution"] == 1
     updated = _variant(conn)
     assert updated["id"] == before["id"]
     assert updated["source_ops_fingerprint"] == before["source_ops_fingerprint"]
+    assert updated["effective_from"] == before["effective_from"]
     assert updated["patched_rule_names"] == before["patched_rule_names"]
     assert updated["diff_summary"] == "$600 → $750"
     assert "850" not in updated["patched_yaml"]
     assert compute_for_bill(conn, "b1")["unchanged"] == 1
 
     conn.execute("DELETE FROM rule_variants")
+    conn.execute("UPDATE bills SET current_status_at='2026-06-01' WHERE id='b1'")
     assert compute_for_bill(conn, "b1")["substitution"] == 1
     assert updated["patched_yaml"] == _variant(conn)["patched_yaml"]
 

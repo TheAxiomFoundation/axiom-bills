@@ -934,6 +934,37 @@ def test_sync_backstop_historical_note_strike_is_text_only(monkeypatch):
     assert section["diff"] == []
 
 
+@given(scope=st.sampled_from(["missing", "sliced", "sibling", "exact"]))
+def test_sync_local_historical_note_delta(scope):
+    _, stored = _historical_note_strike(canonical=True)
+    op = stored["applied_ops"][0]
+    if scope == "exact":
+        stored["current_text"] = "(1) $600."
+        stored["applied_text"] = "(1) ."
+        stored["diff"] = [{"kind": "remove", "text": "(1) $600."},
+                          {"kind": "add", "text": "(1) ."}]
+        op.update(scope_source="corpus", scope_path="us/statute/26/32/note/1")
+    elif scope != "missing":
+        op.update(
+            scope_source="sliced" if scope == "sliced" else "corpus",
+            scope_path="us/statute/26/32/note/2",
+        )
+    rows = [{"id": "remote-b1", "diffs": _payload(stored)}]
+
+    assert supabase_sync._preserve_into_rows(object(), rows) == 0
+
+    section = rows[0]["diffs"]["sections"][0]
+    assert section["current_text"] == stored["current_text"]
+    if scope == "exact":
+        assert section == stored
+    else:
+        assert section["corpus_diff_dropped"]
+        assert section["applied_text"] == section["current_text"]
+        assert section["applied_ops"] == section["diff"] == []
+        assert "scope" in section["unapplied_ops"][0]["note"]
+        assert "scope" in section["parse_warnings"][-1]
+
+
 def test_sync_backstop_fails_when_the_stored_rows_cannot_be_read(monkeypatch):
     """A run that cannot read the stored sections must not replace them."""
     def unreadable(client, ids):

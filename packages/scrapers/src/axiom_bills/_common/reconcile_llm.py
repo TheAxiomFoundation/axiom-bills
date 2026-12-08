@@ -363,7 +363,7 @@ def _encoding_payload(
     citation: str | None,
 ) -> dict:
     rules = []
-    excluded_rules = False
+    excluded_evidence = False
     for r in conn.execute(
         """
         SELECT id, rule_name, rule_kind, rule_source, rule_dtype, module_corpus_citation_path
@@ -381,12 +381,21 @@ def _encoding_payload(
                 """, (r["id"],),
             )
         ]
-        proof_paths = [a["corpus_citation_path"] for a in atoms if a["corpus_citation_path"]]
-        if citation is not None and not rule_scope_matches(
-            citation, r["rule_source"], proof_paths or [r["module_corpus_citation_path"]],
-        ):
-            excluded_rules = True
-            continue
+        if citation is not None:
+            source = r["rule_source"]
+            module_path = r["module_corpus_citation_path"]
+            proof_paths = [a["corpus_citation_path"] for a in atoms if a["corpus_citation_path"]]
+            if not rule_scope_matches(citation, source, proof_paths or [module_path]):
+                excluded_evidence = True
+                continue
+            matching_atoms = [
+                atom for atom in atoms
+                if rule_scope_matches(
+                    citation, source, [atom["corpus_citation_path"] or module_path],
+                )
+            ]
+            excluded_evidence = excluded_evidence or len(matching_atoms) != len(atoms)
+            atoms = matching_atoms
         rules.append({
             "name": r["rule_name"], "kind": r["rule_kind"],
             "source": r["rule_source"], "dtype": r["rule_dtype"],
@@ -401,9 +410,8 @@ def _encoding_payload(
             "Citation-scoped RuleSpec evidence for notes requires proof for "
             "the matched atom; not available pending review."
         )
-    # The variant stores whole-file YAML. Return it only when the rule query
-    # covers the file, or when the caller explicitly requests that file.
-    if bill_id and (citation is None or (rules and not excluded_rules)):
+    # Whole-file YAML carries every rule and atom, including any excluded above.
+    if bill_id and (citation is None or (rules and not excluded_evidence)):
         try:
             v = conn.execute(
                 """

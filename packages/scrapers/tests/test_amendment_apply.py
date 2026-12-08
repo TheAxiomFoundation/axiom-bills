@@ -4,12 +4,15 @@ synthetic corpus body. Real-bill end-to-end tests live in the API.
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from axiom_bills._common import amendment_blocks
 from axiom_bills._common.amendment_blocks import (
     AmendmentBlock,
     Op,
     apply_block,
+    apply_op,
     parse_bill_amendments,
 )
 from axiom_bills._common.amendments import slice_subsection
@@ -88,7 +91,10 @@ def test_note_strike_records_the_scope_of_a_located_block(provenance):
     )
     rows = {block.target: "(1) The old rate applies."} if provenance == "corpus" else {}
 
-    result = apply_block(block, body, _slice, resolve_scope=_corpus(rows), body_is_exact=False)
+    result = apply_block(
+        block, body, _slice, resolve_scope=_corpus(rows), body_is_exact=False,
+        body_scope_path="us/statute/26/32/note",
+    )
 
     assert [op.scope_source for op in result.applied] == [provenance]
     assert [op.scope_path for op in result.applied] == ["us/statute/26/32/note/1"]
@@ -168,25 +174,63 @@ def test_unique_needle_is_not_note_scope_proof(target):
     assert result.notes
 
 
-def test_duplicate_note_child_rows_do_not_prove_a_location():
-    body = "Shared eligibility. Shared eligibility. Existing amount is $600."
+@pytest.mark.parametrize("copies", [1, 2], ids=["unique", "duplicate"])
+@given(amount=st.integers(min_value=1, max_value=999))
+def test_duplicate_note_child_rows_do_not_prove_a_location(copies, amount):
+    row = f"Shared eligibility starts at ${amount}."
+    body = "\n\n".join(f"({label}) {row}" for label in range(1, copies + 1))
     child = "26 USC 32 note(1)"
     block = AmendmentBlock(
-        target="26 USC 32 note", operations=[Op(kind="strike", target=child, needle="$600")]
+        target="26 USC 32 note",
+        operations=[Op(kind="strike-insert", target=child, needle=row, payload="Revised eligibility.")],
     )
-    result = apply_block(block, body, _slice, resolve_scope=_corpus({child: "Shared eligibility."}))
+    result = apply_block(block, body, _slice, resolve_scope=_corpus({child: row}))
 
-    assert result.applied == []
-    assert result.after_text == body
-    assert result.notes
+    if copies == 1:
+        assert [op.scope_path for op in result.applied] == ["us/statute/26/32/note/1"]
+        assert result.after_text == "(1) Revised eligibility."
+        assert not result.unapplied
+    else:
+        assert result.applied == []
+        assert result.after_text == body
+        assert result.notes
+
+
+@pytest.mark.parametrize("route", ["nested-operation", "ancestor-block", "direct-operation"])
+@given(labels=st.permutations(("a", "b-1", "aa", "2A")))
+def test_exact_note_row_requires_its_own_label_boundary(route, labels):
+    wanted, sibling, *_ = labels
+    parent = "26 USC 32 note"
+    target = f"{parent}({wanted})"
+    body = f"({wanted}) Another provision.\n\n({sibling}) The old rate applies."
+    op = Op(kind="strike-insert", target=target, needle="old rate", payload="new rate")
+    resolve_scope = _corpus({target: "The old rate applies."})
+
+    if route == "direct-operation":
+        after, applied, reason = apply_op(op, body, parent, resolve_scope=resolve_scope)
+        assert after == body
+        assert not applied
+        assert reason
+    else:
+        exact = route == "nested-operation"
+        block = AmendmentBlock(target=parent if exact else target, operations=[op])
+        result = apply_block(
+            block, body, _slice, resolve_scope=resolve_scope, body_is_exact=exact,
+            body_scope_path="us/statute/26/32/note",
+        )
+        assert result.after_text == result.before_text == body
+        assert not result.applied
+        assert result.unapplied[0][1]
+        assert result.notes
+    assert op.scope_path is None
 
 
 def test_subsequent_note_child_edit_stays_at_original_verified_location():
     parent = "26 USC 32 note"
     child, sibling = parent + "(1)", parent + "(2)"
-    # Flattened text has no markers. The second edit cannot find the
-    # original corpus child row after the first edit changes its text.
-    body = "Eligible amount $600. Other amount $600."
+    # The second edit cannot find the original corpus child row after
+    # the first edit changes its text.
+    body = "(1) Eligible amount $600.\n\n(2) Other amount $600."
     block = AmendmentBlock(
         target=parent,
         operations=[
@@ -200,7 +244,7 @@ def test_subsequent_note_child_edit_stays_at_original_verified_location():
         resolve_scope=_corpus({child: "Eligible amount $600.", sibling: "Other amount $600."}),
     )
 
-    assert result.after_text == "Eligible amount $800. Other amount $900."
+    assert result.after_text == "(1) Eligible amount $800.\n\n(2) Other amount $900."
     assert [op.scope_source for op in result.applied] == ["corpus"] * 3
     assert [op.scope_path for op in result.applied] == [
         "us/statute/26/32/note/1", "us/statute/26/32/note/1", "us/statute/26/32/note/2",

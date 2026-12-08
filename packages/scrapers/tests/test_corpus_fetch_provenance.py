@@ -338,7 +338,7 @@ def test_exact_note_edit_requires_compatible_path_and_exact_flag(monkeypatch, pa
 def test_exact_child_row_must_match_actual_note_path(monkeypatch, child_path, claimed_exact, applies):
     parent = _provision(
         citation_path="us/statute/26/32/note", citation="26 USC 32 note",
-        body="The old rate applies. Another provision.",
+        body="(a) The old rate applies.\n\n(b) Another provision.",
     )
     child = _provision(
         citation_path=child_path, citation="26 USC 32 note(a)",
@@ -355,12 +355,40 @@ def test_exact_child_row_must_match_actual_note_path(monkeypatch, child_path, cl
         (op,) = section["applied_ops"]
         assert op["scope_source"] == "corpus"
         assert op["scope_path"] == "us/statute/26/32/note/a"
-        assert section["applied_text"] == "The new rate applies. Another provision."
+        assert section["applied_text"] == "(a) The new rate applies.\n\n(b) Another provision."
     else:
         assert not section["applied_ops"]
         assert section["applied_text"] == section["current_text"]
         assert section["unapplied_ops"][0]["note"]
         assert section["parse_warnings"]
+
+
+def test_child_text_in_wrong_sibling(monkeypatch):
+    parent = _provision(
+        citation_path="us/statute/26/32/note", citation="26 USC 32 note",
+        body="(a) Another provision.\n\n(b) The old rate applies.",
+        fetched_at="2026-12-01T00:00:00+00:00",
+    )
+    child = _provision(
+        citation_path="us/statute/26/32/note/a", citation="26 USC 32 note(a)",
+        body="The old rate applies.", fetched_at="2026-12-08T00:00:00+00:00",
+    )
+    bill = (
+        "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
+        "    (1) in subsection (a), by striking ``old rate'' and inserting ``new rate''."
+    )
+    rows = {parent.citation: parent, child.citation: child}
+
+    section = _compute_note(monkeypatch, bill, lambda target, *, db_path: rows[target])
+
+    assert section["current_text"] == section["applied_text"] == parent.body
+    assert not section["applied_ops"]
+    assert not section["diff"]
+    (op,) = section["unapplied_ops"]
+    assert op["target"] == child.citation
+    assert op["scope_path"] is None
+    assert op["note"]
+    assert section["parse_warnings"]
 
 
 @pytest.mark.parametrize(

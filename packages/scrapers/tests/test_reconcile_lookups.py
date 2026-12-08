@@ -106,6 +106,34 @@ def test_lookup_rules_accepts_dotted_title_only_citation(conn):
     assert [entry["citation"] for entry in json.loads(result)] == ["26 USC"]
 
 
+def test_title_lookup_keeps_matching_rule(conn):
+    _index_encoding(conn, "statutes/26.yaml")
+    conn.executemany(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES (?, 'e1', ?, ?)",
+        [
+            ("r1", "eligibility", "26 USC 32(a)"),
+            ("r2", "other_title", "260 USC 32(a)"),
+        ],
+    )
+
+    result = _execute_lookup(conn, None, "lookup_rules", {"citation": "26 U.S.C."})
+    (encoding,) = json.loads(result)
+    assert [rule["name"] for rule in encoding["rules"]] == ["eligibility"]
+
+
+@given(title=st.integers(1, 50), section=st.integers(1, 9999))
+@example(title=26, section=32)
+def test_title_rule_scope_requires_compatible_proof(title, section):
+    citation = f"{title} U.S.C."
+    source = f"{title} USC {section}(a)"
+    assert rule_scope_matches(citation, source, [f"us/statute/{title}/{section}/a"])
+    assert not rule_scope_matches(citation, f"{title}0 USC {section}(a)", [])
+    assert not rule_scope_matches(
+        citation, source, [f"us/statute/{title}0/{section}/a"]
+    )
+
+
 @pytest.mark.parametrize(
     ("tool", "miss"),
     [
@@ -272,6 +300,47 @@ def test_scoped_rule_lookup_omits_full_file_variant_for_mixed_scopes(conn):
 
     for full_query in (file_path, "26 USC 32"):
         (full,) = json.loads(_resolve_rules(conn, "b1", full_query))
+        assert full["bill_variant"]["patched_yaml"] == patched_yaml
+
+
+def test_lookup_refuses_sibling_atom_inside_a_rule(conn):
+    for migration in ("007_rule_variants.sql", "008_rule_variant_provenance.sql"):
+        conn.executescript((MIGRATIONS / migration).read_text())
+    file_path = "statutes/26/32.yaml"
+    _index_encoding(conn, file_path)
+    conn.execute(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES ('r1', 'e1', 'eligibility', '26 USC 32')"
+    )
+    conn.executemany(
+        "INSERT INTO encoded_rule_atoms (id, rule_id, atom_path, corpus_citation_path, text) "
+        "VALUES (?, 'r1', ?, ?, ?)",
+        [
+            ("a1", "description", "us/statute/26/32/a", "Eligibility requirement."),
+            ("a2", "versions[0].formula", "us/statute/26/32/b", "Wrong sibling cap."),
+        ],
+    )
+    patched_yaml = "rules: [{name: eligibility}]"
+    conn.execute(
+        """
+        INSERT INTO rule_variants
+          (id, bill_id, encoding_id, file_path, tier, patched_rule_names, patched_yaml)
+        VALUES ('v1', 'b1', 'e1', ?, 'substitution', '["eligibility"]', ?)
+        """,
+        (file_path, patched_yaml),
+    )
+
+    (encoding,) = json.loads(_resolve_rules(conn, "b1", "26 USC 32(a)"))
+    (rule,) = encoding["rules"]
+    assert [atom["path"] for atom in rule["atoms"]] == ["description"]
+    assert "bill_variant" not in encoding
+
+    for full_query in (file_path, "26 USC 32"):
+        (full,) = json.loads(_resolve_rules(conn, "b1", full_query))
+        assert {atom["path"] for atom in full["rules"][0]["atoms"]} == {
+            "description",
+            "versions[0].formula",
+        }
         assert full["bill_variant"]["patched_yaml"] == patched_yaml
 
 

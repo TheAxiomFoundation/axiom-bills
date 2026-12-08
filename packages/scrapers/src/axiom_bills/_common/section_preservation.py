@@ -58,6 +58,7 @@ _OP_PARSE_FIELDS = (
 # a lead-in, so it carries none of its own: the reconciliation prompt
 # renders an unapplied op as "[could not be auto-applied: <note>] <raw>".
 NOT_REAPPLIED_NOTE = "the corpus did not serve this section at this refresh"
+UNPROVED_NOTE_SCOPE = "Stored note edit lacked verified exact operation scope."
 
 
 def touch_flags(sections: list[dict]) -> tuple[bool, bool, bool]:
@@ -162,7 +163,22 @@ def stored_note_scope_proven(section: dict, op: dict) -> bool:
     return op.get("scope_source") == "corpus"
 
 
-def _text_only(fresh: dict, stored: dict) -> dict:
+def _unproved_note_delta(section: dict) -> bool:
+    note_section = is_session_law_note(section.get("citation") or "")
+    applied_ops = section.get("applied_ops") or ()
+    if not applied_ops:
+        return note_section and (
+            bool(section.get("diff"))
+            or section.get("applied_text") != section.get("current_text")
+        )
+    return any(
+        (note_section or is_session_law_note(op.get("target") or ""))
+        and not stored_note_scope_proven(section, op)
+        for op in applied_ops
+    )
+
+
+def _text_only(fresh: dict, stored: dict, *, operation_note: str = NOT_REAPPLIED_NOTE) -> dict:
     """The fresh section, carrying the stored section's corpus facts.
 
     Same shape ``precompute-diffs`` writes when it finds the text and can
@@ -176,10 +192,27 @@ def _text_only(fresh: dict, stored: dict) -> dict:
     kept["diff"] = []
     kept["applied_ops"] = []
     kept["unapplied_ops"] = [
-        {**op, "note": NOT_REAPPLIED_NOTE} for op in _all_ops(fresh)
+        {**op, "note": operation_note} for op in _all_ops(fresh)
     ]
     kept["corpus_diff_dropped"] = True
     return kept
+
+
+def discard_unproved_note_deltas(payload: dict | None) -> dict | None:
+    """Keep corpus facts when an outgoing note delta lacks operation proof."""
+    if not payload:
+        return payload
+    checked = []
+    changed = False
+    for section in payload.get("sections") or []:
+        if _unproved_note_delta(section):
+            changed = True
+            section = _text_only(section, section, operation_note=UNPROVED_NOTE_SCOPE)
+            section["parse_warnings"] = [
+                *(section.get("parse_warnings") or ()), UNPROVED_NOTE_SCOPE,
+            ]
+        checked.append(section)
+    return {**payload, "sections": checked} if changed else payload
 
 
 def preserve_stored_sections(
@@ -258,19 +291,7 @@ def preserve_stored_sections(
             if not paths or not all(corpus_path_matches_note(citation, path) for path in paths):
                 merged.append(section)
                 continue
-        applied_ops = source.get("applied_ops") or ()
-        # A historical payload can claim a changed body or a diff without
-        # recording any applied operation. Even when the fresh parse has
-        # no operations either, that delta has no positive scope evidence.
-        unproved_delta = is_session_law_note(citation) and not applied_ops and (
-            bool(source.get("diff"))
-            or source.get("applied_text") != source.get("current_text")
-        )
-        unverified_note_edit = unproved_delta or any(
-            (is_session_law_note(citation) or is_session_law_note(op.get("target") or ""))
-            and not stored_note_scope_proven(source, op)
-            for op in applied_ops
-        )
+        unverified_note_edit = _unproved_note_delta(source)
         if not unverified_note_edit and _same_instruction(
             section, source, same_bill_text=same_bill_text
         ):
@@ -283,7 +304,7 @@ def preserve_stored_sections(
             if unverified_note_edit:
                 kept["parse_warnings"] = [
                     *(kept.get("parse_warnings") or ()),
-                    "Stored note edit lacked verified exact operation scope.",
+                    UNPROVED_NOTE_SCOPE,
                 ]
         kept["corpus_stale"] = True
         if source.get("corpus_text_as_of"):

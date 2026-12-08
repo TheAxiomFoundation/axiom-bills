@@ -47,6 +47,7 @@ _CONFORMING_SOURCE_RE = re.compile(
     r"|^Pub\.?\s*L\.?"                # Pub. L. 117-2 session laws
 )
 _CODIFIED_SOURCE_RE = re.compile(r"^\d+\s+(?:USC|CFR)(?:\s|$)")
+_CODIFIED_TITLE_RE = re.compile(r"(?P<title>\d+) (?P<code>USC|CFR)")
 _CFR_PART_RE = re.compile(rf"(?P<title>\d+) CFR (?P<part>{NUMBERED_SECTION_PATTERN})")
 _PUBLIC_LAW_SOURCE_RE = re.compile(
     r"^(?:Pub(?:lic)?\.?\s*L(?:aw)?\.?|P\.?\s*L\.?)"
@@ -173,11 +174,19 @@ def rule_scope_matches(
     target_path = citation_to_path(target)
     if any(is_corpus_note_path(path) for path in paths) or is_session_law_rule_source(source):
         return False
-    if _CODIFIED_SOURCE_RE.match(source) and not related_citations(target, source):
+    target_title = _CODIFIED_TITLE_RE.fullmatch(target)
+    if _CODIFIED_SOURCE_RE.match(source) and not (
+        related_citations(target, source)
+        or (target_title and source.startswith(target + " "))
+        or (_CODIFIED_TITLE_RE.fullmatch(source) and target.startswith(source + " "))
+    ):
         return False
-    # CFR parts have no provision lookup path, but their prefix still
-    # bounds the rule's indexed proof.
-    if target_path is None and (part := _CFR_PART_RE.fullmatch(target)):
+    # Code titles and CFR parts have no provision lookup path, but their prefixes
+    # bound the rule's indexed proof.
+    if target_title:
+        namespace = "statute" if target_title["code"] == "USC" else "regulation"
+        target_path = f"us/{namespace}/{target_title['title']}"
+    elif target_path is None and (part := _CFR_PART_RE.fullmatch(target)):
         target_path = f"us/regulation/{part['title']}/{part['part']}"
     # A section-level source can cover a finer target while the proof
     # actually points to a sibling. Require compatible codified provenance

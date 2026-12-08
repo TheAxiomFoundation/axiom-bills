@@ -26,6 +26,7 @@ import httpx
 
 from .citation_scope import is_session_law_note
 from .section_preservation import (
+    discard_unproved_note_deltas,
     has_corpus_miss,
     preserve_stored_sections,
     touch_flags,
@@ -363,11 +364,12 @@ def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
 
     ``bills_rows`` already carry remote ids. Any row about to overwrite a
     remote section that had matched corpus text with a corpus miss gets
-    the stored section back (see section_preservation). After
-    ``hydrate-diffs`` it keeps nothing, but it is not free: a bill that
-    still holds a miss the stored payload never matched stays a
-    candidate, so its stored row is read again.
+    the stored section back (see section_preservation). Validate local
+    note deltas even for matches that bypass remote preservation.
     """
+    for row in bills_rows:
+        if row.get("diffs"):
+            row["diffs"] = discard_unproved_note_deltas(row["diffs"])
     candidates = [r for r in bills_rows if has_corpus_miss(r.get("diffs"))]
     if not candidates:
         return 0

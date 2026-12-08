@@ -155,6 +155,50 @@ def test_chain_reference_of_such_code():
     assert blocks[1].target == "26 USC 25"
 
 
+@pytest.mark.parametrize(("heading", "title"), [
+    ("Amendment of the Internal Revenue Code of 1986.\n", "26"),
+    ("Amendment of title 38, United States Code.\n", "38"),
+    ("Amendments to title 26, United States Code, and title 38, United States Code.\n", None),
+    ("", None),
+])
+@settings(deadline=None)
+@given(prior_title=st.integers(1, 25), prior_context=st.booleans())
+@example(prior_title=7, prior_context=False)
+def test_note_does_not_inherit_an_unrelated_chain_title(heading, title, prior_title, prior_context):
+    preamble = "Amendment of the Internal Revenue Code of 1986.\n" if prior_context else ""
+    text = (
+        preamble
+        + f"Section 12 of title {prior_title}, United States Code, is amended by striking ``A''.\n"
+        "Section 101 of the Example Act (26 U.S.C. 32 note) is amended by striking ``B''.\n"
+        + heading
+        + "Section 33 of such title is amended by striking ``C''."
+    )
+    first, note, chained = parse_bill_amendments(text)
+    assert first.target == f"{prior_title} USC 12"
+    assert note.target == "26 USC 32 note"
+    if title is None:
+        assert chained.target == "unresolved:33"
+        assert chained.operations == []
+        assert chained.parse_warnings
+    else:
+        assert chained.target == f"{title} USC 33"
+        assert [op.target for op in chained.operations] == [chained.target]
+
+
+def test_unresolved_note_does_not_preserve_chain_title():
+    text = (
+        "Section 12 of title 7, United States Code, is amended by striking ``A''.\n"
+        "Section 101(a) of the Example Act (26 U.S.C. 32 note) is amended by striking ``B''.\n"
+        "Section 33 of such title is amended by striking ``C''."
+    )
+    first, note, chained = parse_bill_amendments(text)
+    assert first.target == "7 USC 12"
+    assert note.target == "unresolved:101(a)"
+    assert chained.target == "unresolved:33"
+    assert chained.operations == []
+    assert chained.parse_warnings
+
+
 def test_multi_letter_hyphenated_section():
     """Title 42 sections like 300hh-14 have 2-3 letters before hyphen."""
     text = (
@@ -236,6 +280,40 @@ def test_malformed_header_subdivision_refuses_broader_citation(prefix, separator
     assert block.target.startswith("unresolved:3")
     assert block.operations == []
     assert "malformed subdivision in amendment header" in block.parse_warnings
+
+
+@pytest.mark.parametrize("header", [
+    "Subsection ({label}) of Section 101 of the Example Act (26 U.S.C. 32 note)",
+    "Section 101 (26 U.S.C. 32 note) ({label})",
+])
+@settings(deadline=None)
+@given(label=st.sampled_from(("", " ", "a b", "1 - 2")))
+@example(label="")
+@example(label="a b")
+def test_malformed_header_stays_unapplied(header, label):
+    text = header.format(label=label) + " is amended by striking ``old rate''."
+    (block,) = parse_bill_amendments(text)
+    assert block.target.startswith("unresolved:101")
+    assert block.operations == []
+    assert block.parse_warnings
+
+
+@settings(deadline=None)
+@given(
+    section=st.integers(1, 999),
+    subdivisions=st.sampled_from(("", "(a)", "(b)(1)")),
+    separator=st.sampled_from((" ", "\n")),
+)
+@example(section=32, subdivisions="", separator=" ")
+def test_codified_editorial_header(section, subdivisions, separator):
+    text = (
+        f"Section {section}{subdivisions}{separator}(relating to the earned income credit) "
+        "of the Internal Revenue Code of 1986 is amended by striking ``old rate''."
+    )
+    (block,) = parse_bill_amendments(text)
+    assert block.target == f"26 USC {section}{subdivisions}"
+    assert [op.target for op in block.operations] == [block.target]
+    assert not block.parse_warnings
 
 
 def test_unterminated_header_subdivision_refuses_code_fallback():
