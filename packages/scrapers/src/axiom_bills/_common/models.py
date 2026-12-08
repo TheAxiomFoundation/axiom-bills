@@ -95,9 +95,6 @@ class BillAction(BaseModel):
     # may observe new times, so these actions go by their text alone and the
     # stored row keeps the first date seen. See db.action_fingerprint.
     undated: bool = False
-    # An alternate instant a previous parser could have assigned to this
-    # source-dated action. Used locally to reconcile existing stored rows.
-    legacy_occurred_at: datetime | None = None
 
 
 class BillVersion(BaseModel):

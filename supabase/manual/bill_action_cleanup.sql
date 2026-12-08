@@ -20,13 +20,14 @@
 --              commits with its place in the ledger, so a stop loses nothing and
 --              a rerun picks up where it stopped.
 --   build      Adds the remaining indexes and the foreign key to the new table,
---              one statement each, then derives the replacement's alias evidence.
+--              one statement each, and collapses Maryland's snapshot actions,
+--              one snapshot time per call.
 --   verify     Reads the old table again and confirms every row has its action
 --              in the new table, checking its date, text and identity scheme.
 --   swap       Checks that the new table matches the old one's columns,
 --              constraints, indexes, policies and grants, then moves the old
 --              table out of the bills schema and the new one in, in one
---              transaction with the replacement's alias evidence.
+--              transaction.
 --   finish     Drops the old table and staging schemas. Only this step can't be
 --              undone from here. Run it once the bill pages look right, about a
 --              week later.
@@ -37,21 +38,18 @@
 -- - chamber, normalized_status, source_url: those of the copy on the last page that
 --   holds one, and within a batch the latest ingest. A later sync updates these
 --   fields when the source values change.
--- - fingerprint: the current scheme's, which the sync computes the same way.
+-- - fingerprint: the current scheme's, which the sync computes the same way. A u1
+--   row that shares its exact time and text with another row takes the dated one.
 --
--- The Maryland parser dates its synthesized status and passage actions with the
--- feed's snapshot time. A valid u1 fingerprint records that undated identity.
--- For a legacy row, use the original feed to confirm that (bill, time, text)
--- came from a synthesized action and has no matching dated milestone. After
--- install and before prepare, register the confirmed original row IDs:
---   insert into bill_action_cleanup.legacy_snapshot_rows (action_id) values (...);
--- For a confirmed legacy row held only in SQLite, register its exact local
--- fingerprint against its remote Maryland bill UUID:
---   select bill_action_evidence.register_sqlite_snapshot(...);
--- Sync can read both kinds of evidence after finish.
--- Proven snapshots collapse by bill and text to the earliest date. If a
--- snapshot shares its exact event with a dated row, keep the dated identity.
--- Unproven legacy rows use the exact action time and text.
+-- Maryland's feed gives its current status and passage by the General Assembly
+-- no date, so the parser dates them with the feed's StatusCurrentAsOf, one time
+-- for the whole file. The fix gives them undated u1 fingerprints; older rows carry
+-- each refresh's time. The feed's milestone fields carry dates or minutes. So
+-- cleanup treats a Maryland row as one of these snapshots when its time has
+-- seconds or fractions of a second and at least 3 Maryland bills hold a row at
+-- that exact time. Copy records those times, build collapses each snapshot by bill
+-- and text to its earliest date, and verify checks against the same times. A row
+-- that fails the test keeps its exact time and text.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
@@ -61,8 +59,8 @@
 --   back with the new actions and metadata changes made since the swap. If the
 --   old event key already represents a new action, its original row receives
 --   the new metadata and retains its identity and first-seen fields. Rebuild
---   the original fingerprint key, then run abort to discard the replacement
---   and resume refreshes.
+--   the original fingerprint key, then run abort to discard the replacement.
+--   Refreshes can resume once the key is back.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
@@ -112,10 +110,13 @@ create table if not exists bill_action_cleanup.verified (
   done_at timestamptz not null default now()
 );
 
+alter table bill_action_cleanup.state add column if not exists snapshots_found_at timestamptz;
+
 -- An earlier install may have copied or verified rows under its old rules.
 do $$
 begin
-  if to_regclass('bill_action_cleanup.undated_bills') is not null
+  if (to_regclass('bill_action_cleanup.undated_bills') is not null
+      or to_regclass('bill_action_cleanup.maryland_times') is null)
      and exists (select from bill_action_cleanup.state) then
     raise exception 'previous cleanup is active: before swap, abort it before reinstalling; after swap, reconcile both tables before continuing';
   end if;
@@ -123,102 +124,20 @@ end
 $$;
 drop table if exists bill_action_cleanup.undated_bills;
 
-create table if not exists bill_action_cleanup.legacy_snapshot_rows (action_id uuid primary key);
-
--- Keep the exact legacy identity from the source-confirmed row. Its hash
--- includes the original SQLite bill ID, time and text, so another SQLite
--- history at the same event time does not inherit this evidence.
-create schema if not exists bill_action_evidence;
-revoke all on schema bill_action_evidence from public;
-create table if not exists bill_action_evidence.snapshots (
-  bill_id uuid not null references bills.bills(id) on delete cascade,
-  legacy_fingerprint text not null,
-  primary key (bill_id, legacy_fingerprint)
-);
-
--- The operator confirms the row against the original source before calling
--- this. SQLite-only registrations affect sync, independently of the copy.
-create or replace function bill_action_evidence.register_sqlite_snapshot(remote_bill_id uuid, fingerprint text)
-returns void
-language plpgsql as $$
-begin
-  if fingerprint is null or fingerprint !~ '^[0-9a-f]{64}$'
-     or not exists (select from bills.bills where id = remote_bill_id and jurisdiction = 'us-md') then
-    raise exception 'SQLite snapshot evidence requires a Maryland bill and a legacy fingerprint';
-  end if;
-  insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
-    values (remote_bill_id, fingerprint)
-    on conflict do nothing;
-end
-$$;
-revoke all on function bill_action_evidence.register_sqlite_snapshot(uuid, text)
-  from public, anon, authenticated, service_role;
-
--- An active cleanup installed before the evidence table may already have
--- committed copy batches. Its frozen source still holds the registered rows.
-do $$
-declare
-  source_table regclass;
-begin
-  if exists (select from bill_action_cleanup.state)
-     and exists (select from bill_action_cleanup.legacy_snapshot_rows) then
-    source_table := coalesce(to_regclass('bill_action_cleanup_old.bill_actions'), 'bills.bill_actions'::regclass);
-    execute format(
-      'insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
-        select a.bill_id, a.fingerprint from %s a
-        join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = a.id
-        on conflict do nothing', source_table);
-  end if;
-end
-$$;
-
-create or replace function bills.bill_action_snapshot_evidence(bill_ids uuid[])
-returns table (bill_id uuid, legacy_fingerprint text)
-language sql stable security definer set search_path = pg_catalog as $$
-  select s.bill_id, s.legacy_fingerprint
-    from bill_action_evidence.snapshots s
-   where s.bill_id = any(bill_ids)
-$$;
-revoke all on function bills.bill_action_snapshot_evidence(uuid[]) from public, anon, authenticated;
-grant execute on function bills.bill_action_snapshot_evidence(uuid[]) to service_role;
-
--- A candidate UTC alias is not proof: an independent source milestone can
--- share the old instant and text. Register only source-confirmed legacy hashes.
--- Anchor remote evidence to the original row ID, which cleanup retains for
--- the copy it keeps, even when it changes that row's fingerprint.
-create table if not exists bill_action_evidence.milestone_aliases (
-  bill_id uuid not null references bills.bills(id) on delete cascade,
-  legacy_fingerprint text not null check (legacy_fingerprint ~ '^[0-9a-f]{64}$'),
-  milestone_fingerprint text not null check (milestone_fingerprint ~ '^a1:[0-9a-f]{64}$'),
-  action_id uuid,
-  primary key (bill_id, legacy_fingerprint)
-);
-
--- Derived evidence belongs to the action table whose copies it describes.
--- Swap this proof table alongside bill_actions, including on rollback.
--- A previous install's milestone_aliases.cleaned_fingerprint could outlive
--- an aborted build. Derive proof from the frozen source rows instead.
-create table if not exists bill_action_evidence.cleaned_milestone_aliases (
+-- Each Maryland bill seen at each time with seconds or fractions, as the copy reads them.
+create table if not exists bill_action_cleanup.maryland_times (
+  occurred_at timestamptz not null,
   bill_id uuid not null,
-  legacy_fingerprint text not null,
-  milestone_fingerprint text not null,
-  action_id uuid not null,
-  cleaned_fingerprint text not null,
-  primary key (bill_id, legacy_fingerprint)
+  primary key (occurred_at, bill_id)
 );
 
-create or replace function bills.bill_action_milestone_evidence(bill_ids uuid[])
-returns table (bill_id uuid, legacy_fingerprint text, milestone_fingerprint text, action_id uuid,
-               cleaned_fingerprint text)
-language sql stable security definer set search_path = pg_catalog as $$
-  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, c.cleaned_fingerprint
-    from bill_action_evidence.milestone_aliases e
-    left join bill_action_evidence.cleaned_milestone_aliases c
-      using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
-   where e.bill_id = any(bill_ids)
-$$;
-revoke all on function bills.bill_action_milestone_evidence(uuid[]) from public, anon, authenticated;
-grant execute on function bills.bill_action_milestone_evidence(uuid[]) to service_role;
+-- The times that date Maryland snapshots, and what build did at each.
+create table if not exists bill_action_cleanup.snapshot_times (
+  occurred_at timestamptz primary key,
+  bills bigint not null,
+  rows_changed bigint,
+  rows_removed bigint
+);
 
 -- db.action_fingerprint in SQL. test_bill_action_cleanup.py holds the two together.
 create or replace function bill_action_cleanup.action_fingerprint(
@@ -242,30 +161,21 @@ returns table (
 language sql stable parallel safe as $$
   select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text,
          a.normalized_status, a.source_url, a.ingested_at, a.ctid,
-         case when case
-           when a.fingerprint like 'u1:%'
-             then a.fingerprint = bill_action_cleanup.action_fingerprint(null, a.action_text, true)
-           when a.fingerprint like 'a1:%' then false
-           when exists (select from bill_action_cleanup.legacy_snapshot_rows)
-             then exists (select from bill_action_cleanup.legacy_snapshot_rows e where e.action_id = a.id)
-           else false
-         end then not exists (
-           -- Only look for competing dated rows when the source has snapshot evidence.
-           select from bills.bill_actions d
-            where d.bill_id = a.bill_id and d.occurred_at = a.occurred_at and d.action_text = a.action_text
-              and d.fingerprint <> bill_action_cleanup.action_fingerprint(null, a.action_text, true)
-              and not exists (select from bill_action_cleanup.legacy_snapshot_rows e where e.action_id = d.id)
-         ) else false end
+         -- An undated row that shares its exact event with another identity
+         -- takes the dated one, so the replacement holds one row per event.
+         (a.fingerprint like 'u1:%'
+            and a.fingerprint = bill_action_cleanup.action_fingerprint(null, a.action_text, true)
+            and not exists (
+              select from bills.bill_actions d
+               where d.bill_id = a.bill_id and d.occurred_at = a.occurred_at
+                 and d.action_text = a.action_text and d.fingerprint <> a.fingerprint))
+         -- Build fills snapshot_times after the copy, so the copy stores
+         -- Maryland snapshots at their exact times and verify reads them as undated.
+         or (exists (select from bill_action_cleanup.snapshot_times t where t.occurred_at = a.occurred_at)
+             and exists (select from bills.bills b where b.id = a.bill_id and b.jurisdiction = 'us-md'))
     from bills.bill_actions a
    where a.ctid >= format('(%s,0)', first_page)::tid
      and a.ctid < format('(%s,0)', next_page)::tid
-$$;
-
-create or replace function bill_action_cleanup.freeze_snapshot_evidence() returns trigger
-language plpgsql as $$
-begin
-  raise exception 'snapshot evidence is frozen after prepare';
-end
 $$;
 
 create or replace function bill_action_cleanup.refuse_write() returns trigger
@@ -327,6 +237,9 @@ language sql stable as $$
     'rows_changed', (select coalesce(sum(rows_changed), 0) from bill_action_cleanup.copied),
     'undated_rows', (select coalesce(sum(undated_rows), 0) from bill_action_cleanup.copied),
     'undated_on_whole_seconds', (select coalesce(sum(undated_on_whole_seconds), 0) from bill_action_cleanup.copied),
+    'snapshot_times', (select count(*) from bill_action_cleanup.snapshot_times),
+    'snapshot_times_done', (select count(rows_changed) from bill_action_cleanup.snapshot_times),
+    'snapshot_rows_removed', (select coalesce(sum(rows_removed), 0) from bill_action_cleanup.snapshot_times),
     'built', (select built_at is not null from bill_action_cleanup.state),
     'verified_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.verified),
     'rows_verified', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.verified),
@@ -350,18 +263,8 @@ begin
   execute 'create trigger bill_actions_frozen_truncate before truncate on bills.bill_actions
            for each statement execute function bill_action_cleanup.refuse_write()';
   alter table bills.bill_actions drop constraint if exists bill_actions_bill_id_fingerprint_key;
-
-  create trigger legacy_snapshot_rows_frozen
-    before insert or update or delete or truncate on bill_action_cleanup.legacy_snapshot_rows
-    for each statement execute function bill_action_cleanup.freeze_snapshot_evidence();
-  if exists (
-    select from bill_action_cleanup.legacy_snapshot_rows e
-      left join bills.bill_actions a on a.id = e.action_id
-      left join bills.bills b on b.id = a.bill_id
-     where b.jurisdiction is distinct from 'us-md' or a.fingerprint !~ '^[0-9a-f]{64}$'
-  ) then
-    raise exception 'snapshot evidence must reference a legacy Maryland action';
-  end if;
+  delete from bill_action_cleanup.maryland_times;
+  delete from bill_action_cleanup.snapshot_times;
 
   create table bill_action_cleanup.bill_actions (
     like bills.bill_actions
@@ -426,12 +329,12 @@ begin
 
   with raw as materialized (
     select * from bill_action_cleanup.action_batch(first_page, next_page)
-  ), snapshots as (
-    insert into bill_action_evidence.snapshots (bill_id, legacy_fingerprint)
-    select r.bill_id, a.fingerprint
+  ), maryland as (
+    insert into bill_action_cleanup.maryland_times (occurred_at, bill_id)
+    select distinct r.occurred_at, r.bill_id
       from raw r
-      join bill_action_cleanup.legacy_snapshot_rows e on e.action_id = r.id
-      join bills.bill_actions a on a.id = r.id
+      join bills.bills b on b.id = r.bill_id
+     where b.jurisdiction = 'us-md' and r.occurred_at <> date_trunc('minute', r.occurred_at)
     on conflict do nothing
   ), identified as (
     select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint
@@ -491,6 +394,53 @@ begin
 end
 $$;
 
+-- Collapses the Maryland snapshots at one snapshot time. Build runs the times
+-- latest first. A row whose action already has an undated row folds into it,
+-- moving its dates earlier and leaving its metadata, which came from a later
+-- snapshot. Any other row at the time becomes that undated row.
+create or replace function bill_action_cleanup.collapse_snapshot(snapshot_time timestamptz)
+returns void
+language plpgsql
+set enable_hashjoin = off
+set enable_mergejoin = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+as $$
+declare
+  removed bigint;
+  changed bigint;
+begin
+  with folded as (
+    delete from bill_action_cleanup.bill_actions n
+     using bill_action_cleanup.maryland_times m
+     where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
+       and n.fingerprint not like 'u1:%'
+       and exists (select from bill_action_cleanup.bill_actions u
+                    where u.bill_id = n.bill_id
+                      and u.fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true))
+    returning n.bill_id, n.action_text, n.occurred_at, n.ingested_at
+  )
+  update bill_action_cleanup.bill_actions u
+     set occurred_at = least(u.occurred_at, f.occurred_at),
+         ingested_at = least(u.ingested_at, f.ingested_at)
+    from folded f
+   where u.bill_id = f.bill_id
+     and u.fingerprint = bill_action_cleanup.action_fingerprint(null, f.action_text, true);
+  get diagnostics removed = row_count;
+
+  update bill_action_cleanup.bill_actions n
+     set fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true)
+    from bill_action_cleanup.maryland_times m
+   where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
+     and n.fingerprint not like 'u1:%';
+  get diagnostics changed = row_count;
+
+  update bill_action_cleanup.snapshot_times
+     set rows_changed = changed, rows_removed = removed
+   where occurred_at = snapshot_time;
+end
+$$;
+
 -- Adds one missing piece to the new table per call. The driver calls it until
 -- it returns null, and a rerun skips pieces already in place.
 create or replace function bill_action_cleanup.build_next() returns text
@@ -498,6 +448,7 @@ language plpgsql as $$
 declare
   through bigint;
   pages bigint;
+  snapshot_time timestamptz;
 begin
   lock table bill_action_cleanup.state in exclusive mode;
   select heap_pages into pages from bill_action_cleanup.state;
@@ -505,11 +456,7 @@ begin
   if pages is null or through < pages then
     raise exception 'the copy reached page % of %', through, pages;
   end if;
-  if exists (
-    select from bill_action_cleanup.state where built_at is not null
-      and (swapped_at is not null or rolled_back_at is not null
-        or to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is not null)
-  ) then
+  if (select built_at from bill_action_cleanup.state) is not null then
     return null;
   end if;
 
@@ -522,6 +469,19 @@ begin
   if to_regclass('bill_action_cleanup.idx_actions_bill_occurred') is null then
     create index idx_actions_bill_occurred on bill_action_cleanup.bill_actions (bill_id, occurred_at desc);
     return 'idx_actions_bill_occurred';
+  end if;
+  if (select snapshots_found_at from bill_action_cleanup.state) is null then
+    insert into bill_action_cleanup.snapshot_times (occurred_at, bills)
+    select m.occurred_at, count(*) from bill_action_cleanup.maryland_times m
+     group by m.occurred_at having count(*) >= 3;
+    update bill_action_cleanup.state set snapshots_found_at = now();
+    return 'snapshot_times';
+  end if;
+  select t.occurred_at into snapshot_time from bill_action_cleanup.snapshot_times t
+   where t.rows_changed is null order by t.occurred_at desc limit 1;
+  if snapshot_time is not null then
+    perform bill_action_cleanup.collapse_snapshot(snapshot_time);
+    return 'snapshot ' || snapshot_time;
   end if;
   if to_regclass('bill_action_cleanup.bill_actions_event_key') is null then
     create unique index bill_actions_event_key on bill_action_cleanup.bill_actions
@@ -536,42 +496,14 @@ begin
     return 'bill_actions_bill_id_fkey';
   end if;
   analyze bill_action_cleanup.bill_actions;
-  -- Stage proof privately. The replacement's survivor represents a corrected
-  -- milestone only when every source copy had evidence of that same milestone.
-  create table bill_action_cleanup.cleaned_milestone_aliases (
-    like bill_action_evidence.cleaned_milestone_aliases including all
-  );
-  insert into bill_action_cleanup.cleaned_milestone_aliases
-    (bill_id, legacy_fingerprint, milestone_fingerprint, action_id, cleaned_fingerprint)
-  select e.bill_id, e.legacy_fingerprint, e.milestone_fingerprint, e.action_id, r.fingerprint
-    from bill_action_evidence.milestone_aliases e
-    join bills.bill_actions o on o.id = e.action_id and o.bill_id = e.bill_id
-    join bill_action_cleanup.bill_actions r on r.id = o.id and r.bill_id = o.bill_id
-      and r.occurred_at = o.occurred_at and r.action_text = o.action_text
-    left join bill_action_evidence.cleaned_milestone_aliases p
-      on p.bill_id = e.bill_id and p.legacy_fingerprint = e.legacy_fingerprint
-     and p.action_id = e.action_id and p.milestone_fingerprint = e.milestone_fingerprint
-   where o.fingerprint in (e.legacy_fingerprint, p.cleaned_fingerprint)
-     and r.fingerprint = bill_action_cleanup.action_fingerprint(o.occurred_at, o.action_text, false)
-     and not exists (
-       select from bills.bill_actions a
-        where a.bill_id = o.bill_id and a.occurred_at = o.occurred_at and a.action_text = o.action_text
-          and not exists (
-            select from bill_action_evidence.milestone_aliases c
-              left join bill_action_evidence.cleaned_milestone_aliases q
-                using (bill_id, legacy_fingerprint, milestone_fingerprint, action_id)
-             where c.bill_id = a.bill_id and c.action_id = a.id
-               and c.milestone_fingerprint = e.milestone_fingerprint
-               and a.fingerprint in (c.legacy_fingerprint, q.cleaned_fingerprint)
-          )
-     );
   update bill_action_cleanup.state set built_at = now();
   return 'statistics';
 end
 $$;
 
--- One batch of the check. The target of a proven snapshot can use an earlier
--- date. A dated source must have a dated target at the exact same instant.
+-- One batch of the check. An undated source, including a Maryland row at a
+-- snapshot time, needs an undated target with the same text and an earlier or
+-- equal date. A dated source needs a dated target at the exact same instant.
 create or replace function bill_action_cleanup.verify_batch(first_page bigint, next_page bigint)
 returns jsonb
 language plpgsql
@@ -630,8 +562,8 @@ begin
   select heap_pages into pages from bill_action_cleanup.state;
   if (select built_at from bill_action_cleanup.state) is null then
     found := found || 'build has not run'::text;
-  elsif to_regclass('bill_action_cleanup.cleaned_milestone_aliases') is null then
-    found := found || 'milestone evidence has not been built; run build again'::text;
+  elsif exists (select from bill_action_cleanup.snapshot_times where rows_changed is null) then
+    found := found || 'build left Maryland snapshot times uncollapsed'::text;
   end if;
   if (select rolled_back_at from bill_action_cleanup.state) is not null then
     found := found || 'swap-back already ran; run abort before preparing again'::text;
@@ -660,8 +592,9 @@ begin
     found := found || 'the copy and verify read different numbers of rows'::text;
   end if;
   if (select coalesce(sum(rows_added), 0) from bill_action_cleanup.copied)
+     - (select coalesce(sum(rows_removed), 0) from bill_action_cleanup.snapshot_times)
      <> (select count(*) from bill_action_cleanup.bill_actions) then
-    found := found || 'the new table holds a different number of rows from the ones the copy added'::text;
+    found := found || 'the new table holds a different number of rows from the ones the copy added and build kept'::text;
   end if;
   if exists (select from bill_action_cleanup.bill_actions
               where fingerprint !~ '^(a1|u1):[0-9a-f]{64}$') then
@@ -816,8 +749,6 @@ begin
   end if;
   alter table bills.bill_actions set schema bill_action_cleanup_old;
   alter table bill_action_cleanup.bill_actions set schema bills;
-  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup_old;
-  alter table bill_action_cleanup.cleaned_milestone_aliases set schema bill_action_evidence;
   create trigger bill_actions_record_post_swap_write after insert or update on bills.bill_actions
     for each row execute function bill_action_cleanup.record_post_swap_write();
   create trigger bill_actions_freeze_destructive before delete or truncate on bills.bill_actions
@@ -888,12 +819,6 @@ begin
     for each statement execute function bill_action_cleanup.refuse_write();
   alter table bills.bill_actions set schema bill_action_cleanup;
   alter table bill_action_cleanup_old.bill_actions set schema bills;
-  alter table bill_action_evidence.cleaned_milestone_aliases set schema bill_action_cleanup;
-  alter table if exists bill_action_cleanup_old.cleaned_milestone_aliases set schema bill_action_evidence;
-  -- A previous runbook could have swapped without retiring any proof.
-  create table if not exists bill_action_evidence.cleaned_milestone_aliases (
-    like bill_action_cleanup.cleaned_milestone_aliases including all
-  );
   update bill_action_cleanup.state set swapped_at = null, rolled_back_at = now();
   notify pgrst, 'reload schema';
   return bill_action_cleanup.status();
@@ -926,11 +851,10 @@ begin
     raise exception 'rebuild the original fingerprint key before abort';
   end if;
   drop table if exists bill_action_cleanup.bill_actions;
-  drop table if exists bill_action_cleanup.cleaned_milestone_aliases;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
-  drop trigger if exists legacy_snapshot_rows_frozen on bill_action_cleanup.legacy_snapshot_rows;
-  delete from bill_action_cleanup.legacy_snapshot_rows;
+  delete from bill_action_cleanup.maryland_times;
+  delete from bill_action_cleanup.snapshot_times;
   delete from bill_action_cleanup.copied;
   delete from bill_action_cleanup.verified;
   delete from bill_action_cleanup.post_swap_writes;
@@ -954,7 +878,6 @@ begin
   lock table bills.bill_actions in share row exclusive mode;
   kept := (select count(*) from bills.bill_actions);
   drop table if exists bill_action_cleanup_old.bill_actions;
-  drop table if exists bill_action_cleanup_old.cleaned_milestone_aliases;
   drop schema if exists bill_action_cleanup_old;
   drop trigger if exists bill_actions_record_post_swap_write on bills.bill_actions;
   drop trigger if exists bill_actions_freeze_destructive on bills.bill_actions;

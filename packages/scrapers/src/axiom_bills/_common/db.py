@@ -307,21 +307,6 @@ def _insert_actions(
 ) -> int:
     if not actions:
         return 0
-    legacy_write = None
-    if any(action.legacy_occurred_at is not None for action in actions):
-        if conn.execute("PRAGMA table_info(bill_action_legacy_times)").fetchone():
-            legacy_write = """
-                INSERT INTO bill_action_legacy_times (bill_id, fingerprint, legacy_occurred_at)
-                VALUES (:bill_id, :fingerprint, :legacy_occurred_at)
-                ON CONFLICT (bill_id, fingerprint) DO NOTHING
-            """
-        elif any(column[1] == "legacy_occurred_at"
-                 for column in conn.execute("PRAGMA table_info(bill_actions)")):
-            # An earlier version of migration 063 stored the candidate on the action.
-            legacy_write = """
-                UPDATE bill_actions SET legacy_occurred_at = :legacy_occurred_at
-                WHERE bill_id = :bill_id AND fingerprint = :fingerprint AND legacy_occurred_at IS NULL
-            """
     inserted = 0
     for action in actions:
         fp = action_fingerprint(action.occurred_at, action.action_text,
@@ -346,12 +331,6 @@ def _insert_actions(
         )
         if cur.rowcount > 0:
             inserted += 1
-        if legacy_write and action.legacy_occurred_at is not None:
-            conn.execute(legacy_write, {
-                "bill_id": bill_id,
-                "fingerprint": fp,
-                "legacy_occurred_at": action.legacy_occurred_at.isoformat(),
-            })
     return inserted
 
 
