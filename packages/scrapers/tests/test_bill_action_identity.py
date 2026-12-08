@@ -48,6 +48,7 @@ from axiom_bills._common.models import (
     NormalizedStatus,
     ScrapeResult,
     Session,
+    STATUS_ORDER,
 )
 from axiom_bills.jurisdictions.us_de.bill.scrape import parse_feed_item
 from axiom_bills.jurisdictions.us_ma.bill.scrape import parse_bill as parse_massachusetts
@@ -331,29 +332,64 @@ def test_a_null_and_the_text_none_pick_the_same_local_row_in_either_order() -> N
     assert [write["source_url"] for write in plans[0]] == ["None"]
 
 
+# Each pair's first status ranks further by STATUS_ORDER, while its spelling,
+# or its place in the enum, would put the second first.
+FURTHER_THEN_EARLIER = [
+    (NormalizedStatus.ENACTED, NormalizedStatus.IN_COMMITTEE),
+    (NormalizedStatus.ENACTED, NormalizedStatus.FAILED),
+    (NormalizedStatus.SIGNED, NormalizedStatus.VETOED),
+    (NormalizedStatus.INTRODUCED, NormalizedStatus.UNKNOWN),
+]
+
+
+@pytest.mark.parametrize("statuses", FURTHER_THEN_EARLIER, ids=lambda pair: "-over-".join(s.value for s in pair))
 @pytest.mark.parametrize("chambers", [(Chamber.LOWER, Chamber.LOWER), (Chamber.LOWER, Chamber.UPPER),
                                       (Chamber.UPPER, Chamber.LOWER)])
-@pytest.mark.parametrize("enacted_first", [True, False])
+@pytest.mark.parametrize("further_first", [True, False])
 @pytest.mark.parametrize("writes", [1, 2])
-def test_a_copy_at_an_earlier_stage_never_moves_the_bill_back(tmp_path, chambers, enacted_first,
+def test_a_copy_at_an_earlier_stage_never_moves_the_bill_back(tmp_path, statuses, chambers, further_first,
                                                              writes) -> None:
     moment = datetime(2026, 4, 1, 12, tzinfo=UTC)
-    enacted, committee = (
+    further, earlier = (
         BillAction(occurred_at=moment, action_text="Chapter 12", chamber=chamber, normalized_status=status)
-        for chamber, status in zip(chambers, (NormalizedStatus.ENACTED, NormalizedStatus.IN_COMMITTEE))
+        for chamber, status in zip(chambers, statuses)
     )
-    copies = [enacted, committee] if enacted_first else [committee, enacted]
+    copies = [further, earlier] if further_first else [earlier, further]
     path = _scrape_db(tmp_path, [_bill(copies if writes == 1 else copies[:1])], "local", "us-zz")
     if writes == 2:
         bills_db.write(ScrapeResult(jurisdiction="us-zz", session=Session(name="2026"),
                                     bills=[_bill(copies[1:])]), db_path=str(path))
 
     with closing(sqlite3.connect(path)) as conn:
-        statuses = conn.execute("SELECT normalized_status, chamber FROM bill_actions").fetchall()
+        stored = conn.execute("SELECT normalized_status, chamber FROM bill_actions").fetchall()
         [(bill_status,)] = conn.execute("SELECT current_status FROM bills").fetchall()
 
-    assert statuses == [("enacted", chambers[0].value)]
-    assert bill_status == "enacted"
+    assert stored == [(statuses[0].value, chambers[0].value)]
+    assert bill_status == statuses[0].value
+
+
+def _furthest(statuses: list[NormalizedStatus | None]) -> str | None:
+    known = [status for status in statuses if status is not None]
+    return max(known, key=STATUS_ORDER.__getitem__).value if known else None
+
+
+def test_copies_keep_the_furthest_status_by_status_order_for_every_pair() -> None:
+    moment = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    for pair in itertools.product([None, *NormalizedStatus], repeat=2):
+        copies = [BillAction(occurred_at=moment, action_text="Chapter 12", normalized_status=status)
+                  for status in pair]
+        rows = [_scraped(moment.isoformat(), "Chapter 12", normalized_status=status and status.value)
+                for status in pair]
+        for writes in ([copies], [copies[:1], copies[1:]]):
+            [(_, _, _, stored, _, _)] = _local_actions(*writes)
+            assert stored == _furthest(list(pair)), pair
+        [write] = supabase_sync._action_changes(rows, [])
+        assert write["normalized_status"] == _furthest(list(pair)), pair
+
+
+def test_a_status_ranks_the_same_as_its_enum_member() -> None:
+    for status in NormalizedStatus:
+        assert bills_db._status_rank(status) == bills_db._status_rank(status.value)
 
 
 def test_the_sync_plan_keeps_the_furthest_status_among_copies() -> None:

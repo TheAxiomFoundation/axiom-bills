@@ -12,7 +12,8 @@ They check that:
   batch size;
 - a Maryland time counts as a snapshot only with seconds or fractions and at
   least 3 Maryland bills, so a milestone on one bill keeps its dated identity,
-  and a row the current parser dated (its a1 fingerprint) never counts or folds;
+  and an event stored under its time and text's valid a1 fingerprint never
+  counts or folds;
 - a stop anywhere loses nothing, and a batch out of order fails;
 - the driver reads each kind of reply the real Management API gives;
 - the old table refuses every write from prepare on, and API roles read it as
@@ -269,7 +270,7 @@ def _parser_dated(copies: list[Copy]) -> set[tuple]:
 
 def _snapshot_times(copies: list[Copy]) -> set[datetime]:
     """Maryland times with seconds or fractions that at least 3 Maryland bills
-    hold, counting only events no parser dated."""
+    hold, counting only events no row holds under their valid a1 fingerprint."""
     dated = _parser_dated(copies)
     bills_at: dict[datetime, set[str]] = {}
     for copy in copies:
@@ -1480,6 +1481,74 @@ def test_swap_back_never_replays_two_writes_onto_one_retired_row(old_table) -> N
     assert {row["id"]: row for row in old_table.actions()} == original
 
 
+def _insert_as_the_api(database: Database, bill: str, moment: datetime, text: str, fingerprint: str,
+                       url: str) -> None:
+    database.run(f"""
+        set role service_role;
+        insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
+        values ('{bill}', '{moment.isoformat()}', {_sql_text(text)}, '{url}', '{fingerprint}')
+    """)
+
+
+def test_an_insert_never_replays_onto_a_retired_row_an_earlier_insert_claimed(old_table) -> None:
+    """The journal check, which takes a retired row whose fingerprint names
+    another text: real fingerprints never get this far."""
+    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
+    _store(old_table.database, [
+        Copy(MARYLAND, DAYS[0], "Amended", hours_in=1, fingerprint=action_fingerprint(DAYS[0], "Amended",
+                                                                                   undated=True)),
+        Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=forged),
+        *(Copy(bill, STAMPS[0], "Status") for bill in (MARYLAND_B, MARYLAND_C)),
+    ])
+    old_table.database.run_file(MIGRATION)
+    original = {row["id"]: row for row in old_table.actions()}
+    retired = next(row_id for row_id, row in original.items() if row["fingerprint"] == forged)
+    old_table.through_verify()
+    old_table.step("swap")
+    assert retired not in {row["id"] for row in old_table.actions()}
+
+    # The forged fingerprint names the retired row's action by its text.
+    _insert_as_the_api(old_table.database, MARYLAND, DAYS[1], "Amended", forged, "https://example.test/first")
+    # The dated action at the retired row's exact event maps there too.
+    with pytest.raises(PsqlError, match="could not keep this action apart"):
+        _insert_as_the_api(old_table.database, MARYLAND, STAMPS[0], "Amended",
+                           action_fingerprint(STAMPS[0], "Amended"), "https://example.test/second")
+    assert old_table.database.run(
+        "select string_agg(retired_event_id::text, ',') from bill_action_cleanup.post_swap_writes") == retired
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    original[retired]["source_url"] = "https://example.test/first"
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
+def test_an_insert_never_replays_onto_a_retired_row_a_live_row_writes_onto_by_event(old_table) -> None:
+    """With the retired event key, swap-back writes a live row's changes onto
+    the retired row at its exact event, so an insert can't map there too."""
+    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
+    [retired] = _store(old_table.database, [Copy(MARYLAND, DAYS[0], "Amended", fingerprint=forged)])
+    old_table.database.run_file(MIGRATION)
+    original = {row["id"]: row for row in old_table.actions()}
+    old_table.through_verify()
+    old_table.step("swap")
+    # The one live row keeps the retired row's ID and exact event.
+    assert [row["id"] for row in old_table.actions()] == [retired]
+
+    with pytest.raises(PsqlError, match="could not keep this action apart"):
+        _insert_as_the_api(old_table.database, MARYLAND, DAYS[1], "Amended", forged, "https://example.test/insert")
+    old_table.database.run(f"""
+        set role service_role;
+        update bills.bill_actions set source_url = 'https://example.test/updated' where id = '{retired}'
+    """)
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    original[retired]["source_url"] = "https://example.test/updated"
+    assert {row["id"]: row for row in old_table.actions()} == original
+
+
 def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
     rows = _rows_exactly(old_table.database)
@@ -1674,6 +1743,60 @@ def test_the_migration_refuses_a_guard_it_cannot_count_past(old_table, guard) ->
     assert "bill_actions_event_key" not in _catalog(old_table.database)["indexes"]
 
 
+KEY = "create unique index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at, md5(action_text))"
+
+
+@pytest.mark.parametrize("setting", [None, "-1", "five million"], ids=["default", "out-of-range", "malformed"])
+def test_a_valid_key_ends_the_migration_before_the_guard_and_size_checks(old_table, setting) -> None:
+    old_table.database.run(KEY)
+    # Synthetic estimate above the guard: a cleaned table can still be large.
+    old_table.database.run("update pg_class set reltuples = 6000000 where oid = 'bills.bill_actions'::regclass")
+    catalog = _catalog(old_table.database)
+    script = MIGRATION.read_text(encoding="utf-8")
+    if setting is not None:
+        script = f"set axiom_bills.event_key_row_guard = '{setting}';\n{script}"
+
+    old_table.database.run(script)
+
+    assert _catalog(old_table.database) == catalog
+
+
+@pytest.mark.parametrize(("extra", "refused"), [(0, False), (1, True)], ids=["at-the-guard", "one-past"])
+def test_the_count_stays_exact_past_two_to_the_24th(old_table, extra, refused) -> None:
+    """A real holds whole numbers exactly only up to 2^24, so put the guard there.
+
+    A view stands in for the table, with no columns and no estimate, inside a
+    transaction that never commits. At the guard the migration reaches the
+    index build, which a view can't take; one row past it, the guard refuses.
+    """
+    guard = 2 ** 24
+    script = f"""
+        begin;
+        alter table bills.bill_actions rename to bill_actions_aside;
+        create view bills.bill_actions as
+          select from generate_series(1, 4096) as a, generate_series(1, 4096) as b
+          union all select from generate_series(1, {extra});
+        do $$ begin
+          if (select reltuples from pg_class where oid = 'bills.bill_actions'::regclass) >= 0 then
+            raise exception 'the stand-in has an estimate';
+          end if;
+        end $$;
+        set local axiom_bills.event_key_row_guard = {guard};
+        {MIGRATION.read_text(encoding='utf-8')}
+        rollback;
+    """
+
+    with pytest.raises(PsqlError) as failure:
+        old_table.database.run(script)
+
+    if refused:
+        assert f"exceeds the size guard of {guard} rows" in str(failure.value)
+    else:
+        assert "size guard" not in str(failure.value)
+        assert "create unique index bill_actions_event_key" in str(failure.value)
+    assert old_table.database.run("select to_regclass('bills.bill_actions_aside')") == ""
+
+
 @pytest.mark.parametrize("index", [
     "create index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at, md5(action_text))",
     "create unique index bill_actions_event_key on bills.bill_actions (bill_id, occurred_at)",
@@ -1756,7 +1879,7 @@ def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
     bill_id = bill_ids["HB1"]
     action = "Favorable"
     # Bare hashes at a time 3 bills share fold into one undated row per bill;
-    # rows the current parser dated keep their times.
+    # rows under their time and text's valid a1 fingerprint keep their times.
     copies = [Copy(bill, stamp, action,
                    fingerprint=None if scheme == "bare" else action_fingerprint(stamp, action))
               for stamp in STAMPS[:2] for bill in bill_ids.values()]

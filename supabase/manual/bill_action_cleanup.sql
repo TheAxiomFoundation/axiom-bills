@@ -54,13 +54,15 @@
 -- that exact time, and no row of its exact event holds the valid a1
 -- fingerprint of that time and text. The rule assumes what this repository's
 -- one-bill fixture can't show: that StatusCurrentAsOf is one time for the
--- whole file, and that milestone times carry only dates or whole minutes. Sync
--- writes an a1 fingerprint only for an action its parser dated, and cleanup
--- writes it for the dated rows it keeps, so an event under one is dated: it
--- neither counts toward the 3 bills nor folds. Copy records the snapshot
--- times, build collapses each snapshot by bill and text to its earliest date,
--- and verify checks against the same times. A dated row that fails the test
--- keeps its exact time and text. A stored u1 row absorbs the snapshots of its
+-- whole file, and that milestone times carry only dates or whole minutes. An
+-- event a stored row holds under the valid a1 fingerprint of its time and text
+-- keeps its time: sync writes that fingerprint only for an action its parser
+-- dated, and cleanup writes it for the dated rows it keeps. Such an event
+-- neither counts toward the 3 bills nor folds. Copy notes each Maryland bill's
+-- times with seconds or fractions, build picks the snapshot times among them
+-- and collapses each snapshot by bill and text to its earliest date, and
+-- verify checks against the same times. A dated row that fails the test keeps
+-- its exact time and text. A stored u1 row absorbs the snapshots of its
 -- text and takes the earliest of their dates.
 --
 -- To reverse:
@@ -100,8 +102,9 @@ alter table bill_action_cleanup.state add column if not exists rolled_back_at ti
 alter table bill_action_cleanup.state add column if not exists rules text;
 
 -- Names the rules copy, build and verify apply. Change it whenever a step would
--- treat a stored row differently, so this file never takes over ledgers an
--- earlier install built under other rules.
+-- treat a stored row differently: install refuses a cleanup prepared under
+-- other rules, or before this stamp existed. Only a file that has the stamp
+-- checks it, so run install from this file again after updating the checkout.
 create or replace function bill_action_cleanup.rules() returns text
 language sql immutable as $$ select 'a1-dated-events-2026-12-08' $$;
 
@@ -111,9 +114,6 @@ create table if not exists bill_action_cleanup.post_swap_writes (
 );
 
 alter table bill_action_cleanup.post_swap_writes add column if not exists retired_event_id uuid;
--- Swap-back writes each mapped insert onto its own retired row.
-create unique index if not exists post_swap_writes_retired_event_id
-  on bill_action_cleanup.post_swap_writes (retired_event_id);
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -151,6 +151,11 @@ begin
 end
 $$;
 drop table if exists bill_action_cleanup.undated_bills;
+
+-- Swap-back writes each mapped insert onto its own retired row. After the
+-- guard, so a journal an earlier install filled reaches the guard's message.
+create unique index if not exists post_swap_writes_retired_event_id
+  on bill_action_cleanup.post_swap_writes (retired_event_id);
 
 -- Each Maryland bill seen at each time with seconds or fractions, as the copy reads them.
 create table if not exists bill_action_cleanup.maryland_times (
@@ -271,9 +276,10 @@ begin
     -- event when the retired table has the event key and such a row exists, and
     -- otherwise onto the retired row with its ID. A retired row that a live row
     -- already writes onto that way, or that another insert claimed, can't take
-    -- this insert's metadata too. Sync never sends such an insert: a stored row
-    -- with an undated action's text counts as present, and a dated action's own
-    -- fingerprint and event are already in the live table.
+    -- this insert's metadata too. Unless a retired row holds an a1 or u1
+    -- fingerprint of another time or text, sync never sends such an insert: a
+    -- stored row with an undated action's text counts as present, and a dated
+    -- action's own fingerprint and event are already in the live table.
     if replay_event_id is not null and (
          exists (select from bill_action_cleanup.post_swap_writes w
                   where w.retired_event_id = replay_event_id)

@@ -6,18 +6,18 @@
 --
 -- The manual cleanup builds this index on the replacement table. An index
 -- already holding the name must be that key, valid and immediate, or the
--- migration fails; when it is, the migration ends there. Only when it has to
--- build the index does the migration check the table's size: it uses the
--- estimated row count, and counts up to the guard when the table has no
--- estimate yet. The setting axiom_bills.event_key_row_guard lowers or raises
--- the guard of 5,000,000 rows. Exact event duplicates would prevent the index
--- from building.
+-- migration fails; when it is, the migration ends there, whatever the guard
+-- setting holds. Only when it has to build the index does the migration check
+-- the table's size: it uses the estimated row count, and when the table has no
+-- estimate yet it counts rows, stopping one past the guard. The setting
+-- axiom_bills.event_key_row_guard lowers or raises the guard of 5,000,000 rows.
+-- Exact event duplicates would prevent the index from building.
 
 do $$
 declare
   existing constant regclass := to_regclass('bills.bill_actions_event_key');
-  guard constant bigint := coalesce(
-    nullif(current_setting('axiom_bills.event_key_row_guard', true), '')::bigint, 5000000);
+  setting constant text := current_setting('axiom_bills.event_key_row_guard', true);
+  guard bigint;
   estimate real;
   too_big boolean;
 begin
@@ -34,6 +34,7 @@ begin
     end if;
     return;
   end if;
+  guard := coalesce(nullif(setting, '')::bigint, 5000000);
   if guard not between 0 and 9223372036854775806 then
     raise exception 'axiom_bills.event_key_row_guard must be between 0 and 9223372036854775806 rows';
   end if;

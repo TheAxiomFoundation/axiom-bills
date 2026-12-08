@@ -3,8 +3,10 @@
 Upserts bills by (jurisdiction, session, chamber, number). Keeps one action
 row per fingerprint, so a re-scrape adds no row for a stored action; it can
 update that row's metadata, and an undated action's date to an earlier one
-seen, as _insert_actions settles the copies. After actions land, refresh
-bill.current_status from the highest-ranked action.
+seen, as _insert_actions settles the copies. In one file that metadata only
+moves up action_rank, so a scraper fix that lowers a status lands through
+`reclassify` or a fresh file, as each CI refresh starts with. After actions
+land, refresh bill.current_status from the highest-ranked action.
 
 The DB path defaults to ~/axiom-bills/db/axiom_bills.sqlite. Override with
 AXIOM_BILLS_DB env var.
@@ -110,6 +112,7 @@ def _value_rank(value: object) -> tuple[bool, str]:
 
 def _status_rank(value: object) -> tuple[bool, int, str]:
     """Legislative progress, as the bill's status roll-up ranks it, then the text."""
+    value = getattr(value, "value", value)
     return (value is not None, -1 if value is None else _STATUS_RANK.get(str(value), -1),
             "" if value is None else str(value))
 

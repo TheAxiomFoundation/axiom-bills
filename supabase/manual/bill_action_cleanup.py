@@ -16,7 +16,12 @@ Before you start:
   retired row holds under that fingerprint. If an insert overlaps a retired
   exact event, or is such an action, swap-back applies its metadata to the
   original row: by fingerprint always, and by exact event when the old table
-  has the event key. Otherwise it puts the insert back as another row.
+  has the event key. Otherwise it puts the insert back as another row. An
+  insert that would land on a retired row another live row or insert already
+  writes onto is refused, so each retired row takes one write.
+- After updating this checkout partway through a cleanup, run install again
+  before the next step, so the installed functions match this file. Install
+  refuses a cleanup prepared under other rules.
 - Check available disk space in Studio's Compute and Disk page.
 - Until the swap, a refresh reads every stored copy of its bills' actions, so
   one for a state with many copies may hit the statement timeout after earlier

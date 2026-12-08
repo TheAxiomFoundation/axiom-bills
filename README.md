@@ -201,9 +201,10 @@ earlier groups have written. Run the cleanup before refreshing such a state.
 
 The event-key migration adds a unique index on bill, instant and action text
 hash. An index already under the key's name must be that key, valid and
-immediate, and then the migration does nothing more. Otherwise it fails on
-exact copies of an event and refuses a table whose estimated row count exceeds
-5 million, so a table holding exact copies, or one over that size, needs the
+immediate, and then the migration does nothing more, whatever its guard
+setting. Otherwise it fails on exact copies of an event and refuses a table of
+more than 5 million rows, by the table's row estimate or, when it has none, by
+counting, so a table holding exact copies, or one over that size, needs the
 cleanup first. Apply the migration after the cleanup's `finish`: a `swap-back`
 before then takes the replacement table's key with it. When an insert hits the
 event key, sync re-reads the bills and replans while each re-read shows a new
