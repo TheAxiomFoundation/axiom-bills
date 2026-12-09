@@ -191,6 +191,9 @@ export type BillDiffSection = {
   // When `current_text` was fetched from the corpus.
   corpus_fetched_at?: string | null;
   scope_review?: string;
+  // Set by readPublishedDiffs when it withholds this section's encoding
+  // from an unverified snapshot, so the section keeps main's tab.
+  rulespec_withheld?: boolean;
 };
 
 export type BillDiffs = { sections: BillDiffSection[]; scope_checked?: boolean };

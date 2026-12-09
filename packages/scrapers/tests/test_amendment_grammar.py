@@ -10,8 +10,21 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from axiom_bills._common.amendment_blocks import _ACT_RE, parse_bill_amendments
+from axiom_bills._common.amendment_blocks import (
+    _ACT_RE,
+    TITLE_CONTEXT_AFTER_NOTE,
+    parse_bill_amendments,
+)
+from axiom_bills._common.citation_scope import is_session_law_note
 from axiom_bills._common.corpus_client import citation_to_path
+
+
+def _no_code_target(blocks):
+    """Every block is review-only: a note target or unresolved, never Code."""
+    return all(
+        block.target.startswith(("unresolved:", "wholeact:")) or is_session_law_note(block.target)
+        for block in blocks
+    ) and all(is_session_law_note(op.target) for block in blocks for op in block.operations)
 
 
 def test_subsection_of_section_header():
@@ -176,13 +189,12 @@ def test_note_does_not_inherit_an_unrelated_chain_title(heading, title, prior_ti
     first, note, chained = parse_bill_amendments(text)
     assert first.target == f"{prior_title} USC 12"
     assert note.target == "26 USC 32 note"
-    if title is None:
-        assert chained.target == "unresolved:33"
-        assert chained.operations == []
-        assert chained.parse_warnings
-    else:
-        assert chained.target == f"{title} USC 33"
-        assert [op.target for op in chained.operations] == [chained.target]
+    # A chain after a note fails closed, whatever title a heading names
+    # (`title`); main's chain read the note's Title 26 here.
+    del title
+    assert chained.target == "unresolved:33"
+    assert chained.operations == []
+    assert TITLE_CONTEXT_AFTER_NOTE in chained.parse_warnings
 
 
 def test_unresolved_note_does_not_preserve_chain_title():
@@ -201,12 +213,27 @@ def test_unresolved_note_does_not_preserve_chain_title():
     assert chained.parse_warnings
 
 
-@pytest.mark.parametrize(("prefix", "spacer"), [
-    ("Section", ""),
-    ("Subsection (a) of Section", ""),
-    ("Subsection (a) of Section", "The demonstration heading establishes the Code context.\n" * 6),
+@pytest.mark.parametrize(("prefix", "spacer", "targets", "operations"), [
+    (
+        "Section", "",
+        ["7 USC 12", "26 USC 32 note", "unresolved:33"],
+        [("7 USC 12", "first"), ("26 USC 32 note", "second")],
+    ),
+    # Main's order puts prefixed headers first, and its proximity
+    # suppression drops a bare header within 300 characters of one.
+    (
+        "Subsection (a) of Section", "",
+        ["26 USC 32 note(a)", "7 USC 12"],
+        [("26 USC 32 note(a)", "second"), ("7 USC 12", "first")],
+    ),
+    (
+        "Subsection (a) of Section",
+        "The demonstration heading establishes the Code context.\n" * 6,
+        ["26 USC 32 note(a)", "7 USC 12", "unresolved:33"],
+        [("26 USC 32 note(a)", "second"), ("7 USC 12", "first")],
+    ),
 ])
-def test_note_headers_clear_the_chain_in_source_order(prefix, spacer):
+def test_note_headers_keep_main_order_and_fail_closed_chains(prefix, spacer, targets, operations):
     text = (
         "Section 12 of title 7, United States Code, is amended by striking ``first''.\n"
         f"{prefix} 101 of the Example Act (26 U.S.C. 32 note) "
@@ -216,25 +243,25 @@ def test_note_headers_clear_the_chain_in_source_order(prefix, spacer):
         + "Section 33 of such title is amended by striking ``third''."
     )
     blocks = parse_bill_amendments(text)
-    assert [block.target for block in blocks] == [
-        "7 USC 12",
-        "26 USC 32 note" + ("(a)" if prefix.startswith("Subsection") else ""),
-        "26 USC 33",
-    ]
-    assert [op.needle for block in blocks for op in block.operations] == [
-        "first", "second", "third"
-    ]
+    assert [block.target for block in blocks] == targets
+    # The note's operation is recorded for review; the chain after it fails closed.
+    assert [(op.target, op.needle) for block in blocks for op in block.operations] == operations
 
 
-def test_overlapping_bare_match_does_not_duplicate_prefixed_header():
+def test_overlapping_note_headers_stay_review_only():
     text = (
         "Section 12 concerns the revision that follows.\n"
         "Subsection (a) of section 101 of the Example Act (26 U.S.C. 32 note) "
         "is amended by striking ``old rate''."
     )
-    (block,) = parse_bill_amendments(text)
-    assert block.raw.startswith("Subsection (a)")
-    assert [op.target for op in block.operations] == ["26 USC 32 note(a)"]
+    # Main finds both the prefixed header and an overlapping bare one;
+    # removing that duplicate is grammar work for the follow-up PR. Both
+    # cite the note, so neither keeps a Code target.
+    prefixed, bare = parse_bill_amendments(text)
+    assert prefixed.raw.startswith("Subsection (a)")
+    assert [op.target for op in prefixed.operations] == ["26 USC 32 note(a)"]
+    assert bare.raw.startswith("Section 12")
+    assert [op.target for op in bare.operations] == ["26 USC 32 note"]
 
 
 @pytest.mark.parametrize("caption", ["relating to the earned income credit", "earned income credit", "bad label"])
@@ -524,7 +551,7 @@ def test_outer_usc_note_keeps_its_target(section, depth):
 @given(section=st.integers(100, 999), separate=st.booleans())
 @example(section=321, separate=False)
 @example(section=321, separate=True)
-def test_outer_codified_target_survives_incidental_note(section, separate):
+def test_incidental_note_citation_keeps_header_review_only(section, separate):
     cross_reference = f"see also (26 U.S.C. {section}(note); editorial reference)"
     separator = "), (" if separate else "; "
     text = (
@@ -532,24 +559,28 @@ def test_outer_codified_target_survives_incidental_note(section, separate):
         f"(26 U.S.C. 32{separator}{cross_reference}) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
+    # Main resolves this to 26 USC {section}, the cross-reference. The
+    # header cites a note, so nothing here keeps a Code target.
     block, = parse_bill_amendments(text)
-    assert block.target == "26 USC 32"
-    assert block.operations[0].target == block.target
+    assert block.target == "unresolved:32"
+    assert block.operations == []
+    assert block.parse_warnings
 
 
 @settings(deadline=None)
 @given(separator=st.sampled_from((";", ",")), section=st.integers(100, 9999))
 @example(separator=",", section=2326)
-def test_editorial_punctuation_preserves_leading_citation(separator, section):
+def test_editorial_note_cross_reference_keeps_header_review_only(separator, section):
     text = (
         "Section 2203 of the Water Infrastructure Improvements for the Nation Act "
         f"(33 U.S.C. {section}{separator} see also (42 U.S.C. 300hh-14 note)) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
-    block, = parse_bill_amendments(text)
-    target = f"33 USC {section}"
-    assert block.target == target
-    assert block.operations[0].target == target
+    # Main targets 42 USC 300hh-14; the leading 33 U.S.C. citation is a
+    # target main never applies. Either way the header cites a note.
+    (block,) = parse_bill_amendments(text)
+    assert _no_code_target([block])
+    assert block.parse_warnings
 
 
 @pytest.mark.parametrize("trailer", [
@@ -652,16 +683,20 @@ def test_statutes_at_large_reference_remains_editorial():
     assert [op.kind for op in block.operations] == ["strike-insert"]
 
 
-def test_nested_editorial_text_does_not_create_whole_act_amendment():
+def test_nested_editorial_text_stays_review_only():
     text = (
         "Section 101 of the Example Act (26 U.S.C. 32 note; editorial text: "
         "The Example Act is amended by adding at the end the following new section:) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
-    (block,) = parse_bill_amendments(text)
-
-    assert block.target == "26 USC 32 note"
-    assert [op.kind for op in block.operations] == ["strike-insert"]
+    # Main also reads a whole-act pseudo-block from the nested text, and its
+    # header for the note ends at that nested "is amended", so the body has
+    # no parseable operation. Masking nested headers is follow-up grammar work.
+    whole_act, note = parse_bill_amendments(text)
+    assert _no_code_target([whole_act, note])
+    assert (whole_act.target, whole_act.operations) == ("wholeact:?", [])
+    assert note.target == "26 USC 32 note"
+    assert note.parse_warnings
 
 
 @settings(deadline=None)
@@ -673,7 +708,7 @@ def test_nested_editorial_text_does_not_create_whole_act_amendment():
 )
 @example(depth=0, keyword="Section", prefixed=False, wording="")
 @example(depth=0, keyword="Section", prefixed=True, wording="")
-def test_nested_section_is_not_an_amendment_header(depth, keyword, prefixed, wording):
+def test_nested_note_section_header_stays_review_only(depth, keyword, prefixed, wording):
     nested = "(" * depth + f"{keyword} 4 (42 U.S.C. 300hh-14 note){wording}" + ")" * depth
     header = "Paragraph (1) of section" if prefixed else "Section"
     subdivision = "(1)" if prefixed else ""
@@ -682,9 +717,12 @@ def test_nested_section_is_not_an_amendment_header(depth, keyword, prefixed, wor
         f"(33 U.S.C. 2326{subdivision}; see {nested}) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
-    block, = parse_bill_amendments(text)
-    assert block.target == f"33 USC 2326{subdivision}"
-    assert block.operations[0].target == block.target
+    # Main's header grammar finds the nested "Section 4" header and targets
+    # 42 USC 300hh-14; 33 USC 2326 is a target main never applies. Masking
+    # nested headers is follow-up grammar work. The note keeps it review-only.
+    blocks = parse_bill_amendments(text)
+    assert blocks
+    assert _no_code_target(blocks)
 
 
 @settings(deadline=None)
@@ -696,7 +734,13 @@ def test_explicit_hyphenated_subdivision_is_preserved(trailer):
         f"(26 U.S.C. 32(a)(b-1){trailer}) "
         "is amended by striking ``X'' and inserting ``Y''."
     )
-    block, = parse_bill_amendments(text)
+    blocks = parse_bill_amendments(text)
+    if trailer:
+        # Main targets the cross-referenced 42 USC 300hh-14. The note keeps
+        # the header review-only.
+        assert _no_code_target(blocks)
+        return
+    (block,) = blocks
     assert block.target == "26 USC 32(a)(b-1)"
     assert block.operations[0].target == block.target
 

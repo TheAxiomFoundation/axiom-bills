@@ -509,6 +509,32 @@ def test_note_rule_lookup_waits_for_matched_atom_proof(conn):
         assert "matched atom" in encoding["warning"]
 
 
+@pytest.mark.parametrize(
+    "stored_citation", [None, "26 USC 32(a)(1)"], ids=["note-citation", "note-file-identity"],
+)
+def test_codified_lookup_withholds_rules_from_a_matched_note_file(conn, stored_citation):
+    """A Code query can reach a nested note file; its rules stay review-only.
+
+    The file is gated by its note citation, or by its note file path when an
+    older index row stored a Code citation for it.
+    """
+    note_path = "statutes/26/32/a/note.yaml"
+    _index_encoding(conn, note_path, citation=stored_citation)
+    conn.execute(
+        "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source) "
+        "VALUES ('r1', 'e1', 'cap', '26 USC 32(a)')"
+    )
+    conn.execute(
+        "INSERT INTO encoded_rule_atoms (id, rule_id, atom_path, corpus_citation_path, text) "
+        "VALUES ('a1', 'r1', 'versions[0].formula', 'us/statute/26/32/a', '10000')"
+    )
+
+    (encoding,) = json.loads(_resolve_rules(conn, None, "26 USC 32(a)"))
+    assert encoding["file_path"] == note_path
+    assert encoding["rules"] == []
+    assert "matched atom" in encoding["warning"]
+
+
 def test_note_review_context_gates_rule_tools_even_for_codified_file(conn):
     file_path = "statutes/26/32.yaml"
     _index_encoding(conn, file_path)

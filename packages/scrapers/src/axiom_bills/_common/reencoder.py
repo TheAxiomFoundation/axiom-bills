@@ -116,6 +116,62 @@ def _classify_op(op: Op) -> Tier:
     return _TIER_BY_OP_KIND.get(op.kind, Tier.STRUCTURAL)
 
 
+def _section_root(citation: str) -> str:
+    """'26 USC 32(b)(2)' → '26 USC 32'."""
+    i = citation.find("(")
+    return (citation[:i] if i != -1 else citation).strip()
+
+
+def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
+    """Scope check: can an op targeting `op_target` change a rule
+    grounded in `rule_source`?
+
+    Only enforced when both citations are within the same section and
+    comparable — a rule sourced at 32(a) is out of reach of an op
+    striking text in 32(b). Sources in another format (or empty) stay
+    permissive: value-matching alone decides, as before.
+    """
+    if not op_target or not rule_source:
+        return True
+    # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
+    # normalize both sides or the scope check silently degrades to
+    # permissive for every dotted-format file.
+    op_target = _main_normalize_citation(op_target)
+    rule_source = _main_normalize_citation(rule_source)
+    if _section_root(op_target) != _section_root(rule_source):
+        return True
+    return (
+        op_target == rule_source
+        or _main_is_ancestor(op_target, rule_source)
+        or _main_is_ancestor(rule_source, op_target)
+    )
+
+
+# Main's citation_scope helpers, kept so _op_reaches_rule decides exactly
+# as it did there. This PR's normalization is broader (it can, e.g., make
+# "26 USC 32 (a)" related to "26 USC 32(a)"), which would let the reach
+# check pass where main's refused.
+_MAIN_USC_DOTTED = re.compile(r"\bU\.\s*S\.\s*C\.")
+_MAIN_CFR_DOTTED = re.compile(r"\bC\.\s*F\.\s*R\.")
+_MAIN_IRC_SECTION = re.compile(r"\bIRC\s+(?:section\s+|§\s*)?(?=\d)")
+
+
+def _main_normalize_citation(citation: str) -> str:
+    if not citation:
+        return citation
+    out = _MAIN_USC_DOTTED.sub("USC", citation)
+    out = _MAIN_CFR_DOTTED.sub("CFR", out)
+    out = _MAIN_IRC_SECTION.sub("26 USC ", out)
+    out = out.replace("§", " ")
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _main_is_ancestor(ancestor: str, descendant: str) -> bool:
+    if not ancestor or not descendant or ancestor == descendant:
+        return False
+    return descendant.startswith(ancestor + "(") or descendant.startswith(ancestor + ".")
+
+
 def _proof_corpus_paths(rule: dict) -> dict[str, set[str]]:
     proof = (rule.get("metadata") or {}).get("proof") or {}
     paths: dict[str, set[str]] = {}
@@ -278,6 +334,10 @@ def reencode_rule_file(
         op_patched = False
         for atom in atoms:
             if atom.text.strip() != n_norm:
+                continue
+            # Main's reach check still applies; the scope checks below
+            # can only refuse more, never patch a rule main would not.
+            if not _op_reaches_rule(op.target, atom.rule_source):
                 continue
             rule = rules_by_name.get(atom.rule_name)
             if rule is None:

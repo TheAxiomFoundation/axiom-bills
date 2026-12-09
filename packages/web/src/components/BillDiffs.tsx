@@ -11,6 +11,7 @@ import {
   opsSummary,
   unappliedListPromise,
 } from "../lib/diff-status";
+import { diffTabCandidates, diffTabTouched } from "../lib/published-diffs";
 import { clean, parseScalarNote } from "../lib/variant-text";
 import { sliceRulesBySource } from "../lib/yaml-slice";
 import { BeforeAfter } from "./BeforeAfter";
@@ -63,19 +64,13 @@ export function BillDiffs({ billId }: { billId: string }) {
   }
 
   // Tabs only for sections where we have *something* to show.
-  const candidates = data.sections.filter(
-    (s) => s.in_corpus || s.encoding || s.unapplied_ops.some((op) => op.note),
-  );
+  const candidates = diffTabCandidates(data.sections);
   // Heuristic: a "touched" section has amendment language we detected
   // (applied or unapplied ops) OR an encoding match. A pure citation
   // with neither is just a reference — most multi-statute bills hit
   // dozens of references, and surfacing each as a tab buries the real
   // edits. Default to amended-only; offer a toggle to see all.
-  const touched = candidates.filter(
-    (s) => s.applied_ops.length > 0
-        || s.unapplied_ops.length > 0
-        || s.encoding != null,
-  );
+  const touched = candidates.filter(diffTabTouched);
   const referenceOnly = candidates.length - touched.length;
   const visible = showAll ? candidates : (touched.length > 0 ? touched : candidates);
 

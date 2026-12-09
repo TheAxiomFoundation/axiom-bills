@@ -72,6 +72,24 @@ def test_op_only_patches_rules_in_its_target_scope():
     assert versions == {"cap_a": 1, "cap_b": 2}
 
 
+@pytest.mark.parametrize("rule_source", ["26 USC 999 (b)", "26 USC 999 (a)"])
+def test_substitution_keeps_main_reach_check_for_unnormalized_sources(rule_source):
+    """Main refuses a same-section source it cannot relate; so does this branch.
+
+    This branch's citation normalization would read "26 USC 999 (b)" as
+    26 USC 999(b), which main's reach check treats as a different scope.
+    """
+    atoms = [Atom(rule_name="cap_b", path="versions[0].formula", kind="amount",
+                  text="10000", rule_source=rule_source)]
+    result = reencode_rule_file(
+        BASELINE,
+        [Op(kind="strike-insert", target="26 USC 999(b)", needle="$10,000", payload="$12,000")],
+        atoms,
+        effective_from=date(2027, 1, 1),
+    )
+    assert result.patched_rules == []
+
+
 def test_section_level_op_patches_all_rules_in_section():
     result = reencode_rule_file(
         BASELINE,

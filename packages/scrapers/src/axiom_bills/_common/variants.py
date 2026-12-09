@@ -9,7 +9,8 @@ Storage is SQLite; the `sync-supabase` step pushes the new rows up. The
 function is idempotent — and *incremental*: each variant row records a
 fingerprint of the inputs it was computed from (the ops plus the
 baseline YAML). Re-running with unchanged inputs preserves LLM-proposed
-patches and still reevaluates automatic patches against the index. When
+patches and withdraws automatic substitutions the index no longer supports
+(it never adds one to an unchanged row). When
 a newer bill text changes the ops (or the baseline moves), the row is
 recomputed and any prior LLM proposal is cleared so
 `propose-llm-variants` re-proposes against the new inputs.
@@ -426,6 +427,10 @@ def _store_legacy_fingerprint(conn: sqlite3.Connection, bill_id: str,
     )
 
 
+def _summary_items(diff_summary: str | None) -> set[str]:
+    return set(diff_summary.split("; ")) if diff_summary else set()
+
+
 def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     file_path: str, *, tier: Tier,
                     patched_rule_names: list[str],
@@ -441,9 +446,10 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     'unchanged'.
 
     Preserve LLM proposals and their effective dates when the inputs
-    match. Recompute automatic results when indexed rule scope changes.
-    Changed inputs replace the row so propose-llm-variants can regenerate
-    a stale proposal.
+    match. When indexed rule scope changes, an automatic result is
+    rewritten only if the new one withdraws substitutions; otherwise the
+    stored row stays, as on main. Changed inputs replace the row so
+    propose-llm-variants can regenerate a stale proposal.
     """
     row = conn.execute(
         """
@@ -464,8 +470,19 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             and row["diff_summary"] == diff_summary
             and (not scope_review or SUPERSEDED_MARKER not in (row["note"] or ""))
         )
+        # On unchanged inputs main keeps the stored row. Rewrite an automatic
+        # row only when the new result withdraws substitutions, never to add
+        # or swap one.
+        names, stored_names = set(patched_rule_names), set(json.loads(row["patched_rule_names"] or "[]"))
+        items, stored_items = _summary_items(diff_summary), _summary_items(row["diff_summary"])
+        withdraws = (
+            names <= stored_names and items <= stored_items
+            and (names < stored_names or items < stored_items
+                 or (patched_yaml is None and row["patched_yaml"] is not None))
+        )
         if row["source_ops_fingerprint"] == ops_fingerprint and (
             (was_llm and not scope_review) or same_result
+            or (not was_llm and not withdraws)
         ):
             _store_legacy_fingerprint(conn, bill_id, file_path,
                                       legacy_fingerprint)

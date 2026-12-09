@@ -179,9 +179,10 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
         # heuristics, else the enclosing section under the unique-match
         # rule. Re-slicing here would duplicate that logic and could
         # disagree with the text the ops were actually applied to.
-        before = prov.body if applied_result.before_text is None else applied_result.before_text
-        after = before if applied_result.after_text is None else applied_result.after_text
+        before = applied_result.before_text or prov.body
+        after = applied_result.after_text or before
         if prov.body is None:
+            # Only a note row can arrive without a body (see above).
             before = after = None
         sections.append(_section_payload(
             target, encoding, prov,
@@ -191,7 +192,7 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
             unapplied=applied_result.unapplied,
             block_warnings=block.parse_warnings + applied_result.notes,
             block_raw=block.raw,
-            sliced=not exact_match and applied_result.block_scope_source in ("corpus", "sliced"),
+            sliced=not exact_match and not note_block,
             exact_match=exact_match,
         ))
 

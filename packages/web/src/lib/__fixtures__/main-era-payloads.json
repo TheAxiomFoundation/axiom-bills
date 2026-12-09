@@ -1,0 +1,400 @@
+{
+  "code_order": {
+    "text": "SEC. 2. FIRST.\nSection 32(a) of the Internal Revenue Code of 1986 is amended by striking \"X\" and inserting \"Y\".\nSEC. 3. SECOND.\nSubsection (b) of section 32 of the Internal Revenue Code of 1986 is amended by striking \"P\" and inserting \"Q\".\n",
+    "payload": {
+      "sections": [
+        {
+          "citation": "26 USC 32(b)",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/32/b",
+          "heading": "Synthetic us/statute/26/32/b",
+          "citation_path": "us/statute/26/32/b",
+          "current_text": "(b) Limit P applies.",
+          "applied_text": "(b) Limit Q applies.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "(b) Limit P applies."
+            },
+            {
+              "kind": "add",
+              "text": "(b) Limit Q applies."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 32(b)",
+              "needle": "P",
+              "payload": "Q",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"P\" and inserting \"Q\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": true,
+          "encoding": {
+            "repo": "rulespec-us",
+            "kind": "statute",
+            "citation": "26 USC 32",
+            "file_path": "statutes/26/32.yaml",
+            "github_url": "https://github.com/TheAxiomFoundation/rulespec-us/blob/main/statutes/26/32.yaml"
+          },
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/32/b",
+          "source_url": "https://example.test/us/statute/26/32/b",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        },
+        {
+          "citation": "26 USC 32(a)",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/32/a",
+          "heading": "Synthetic us/statute/26/32/a",
+          "citation_path": "us/statute/26/32/a",
+          "current_text": "(a) Rate X applies.",
+          "applied_text": "(a) Rate Y applies.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "(a) Rate X applies."
+            },
+            {
+              "kind": "add",
+              "text": "(a) Rate Y applies."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 32(a)",
+              "needle": "X",
+              "payload": "Y",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"X\" and inserting \"Y\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": true,
+          "encoding": {
+            "repo": "rulespec-us",
+            "kind": "statute",
+            "citation": "26 USC 32",
+            "file_path": "statutes/26/32.yaml",
+            "github_url": "https://github.com/TheAxiomFoundation/rulespec-us/blob/main/statutes/26/32.yaml"
+          },
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/32/a",
+          "source_url": "https://example.test/us/statute/26/32/a",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        }
+      ],
+      "source_text_sha256": "ff72068adfd87616972d05e9c85138a7b03302fa3570357cc7bc028042ab942b",
+      "computed_at": "frozen",
+      "statutory_effective_from": null
+    }
+  },
+  "context_after_note": {
+    "text": "SEC. 2. CREDIT.\nSection 24 of the Internal Revenue Code of 1986 is amended by striking \"$1,000\" and inserting \"$2,000\".\nSEC. 3. NOTE.\nSection 101 of Public Law 110-1 (26 U.S.C. 32 note) is amended by striking \"$600\" and inserting \"$750\".\n(c) Coordination with title 38, United States Code.--\nSection 33 of such Code is amended by striking \"$5\" and inserting \"$6\".\n",
+    "payload": {
+      "sections": [
+        {
+          "citation": "26 USC 24",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/24",
+          "heading": "Synthetic us/statute/26/24",
+          "citation_path": "us/statute/26/24",
+          "current_text": "The credit is $1,000.",
+          "applied_text": "The credit is $2,000.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "The credit is $1,000."
+            },
+            {
+              "kind": "add",
+              "text": "The credit is $2,000."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 24",
+              "needle": "$1,000",
+              "payload": "$2,000",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"$1,000\" and inserting \"$2,000\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": false,
+          "encoding": null,
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/24",
+          "source_url": "https://example.test/us/statute/26/24",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        },
+        {
+          "citation": "26 USC 32",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/32",
+          "heading": "Synthetic us/statute/26/32",
+          "citation_path": "us/statute/26/32",
+          "current_text": "The amount is $600.",
+          "applied_text": "The amount is $750.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "The amount is $600."
+            },
+            {
+              "kind": "add",
+              "text": "The amount is $750."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 32",
+              "needle": "$600",
+              "payload": "$750",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"$600\" and inserting \"$750\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": false,
+          "encoding": null,
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/32",
+          "source_url": "https://example.test/us/statute/26/32",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        },
+        {
+          "citation": "26 USC 33",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/33",
+          "heading": "Synthetic us/statute/26/33",
+          "citation_path": "us/statute/26/33",
+          "current_text": "The fee is $5.",
+          "applied_text": "The fee is $6.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "The fee is $5."
+            },
+            {
+              "kind": "add",
+              "text": "The fee is $6."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 33",
+              "needle": "$5",
+              "payload": "$6",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"$5\" and inserting \"$6\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": true,
+          "encoding": {
+            "repo": "rulespec-us",
+            "kind": "statute",
+            "citation": "26 USC 33",
+            "file_path": "statutes/26/33.yaml",
+            "github_url": "https://github.com/TheAxiomFoundation/rulespec-us/blob/main/statutes/26/33.yaml"
+          },
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/33",
+          "source_url": "https://example.test/us/statute/26/33",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        }
+      ],
+      "source_text_sha256": "98461d7d014dcd10dc3c4da89965a4f4cf0662aab4d118d860e52800b4570eb4",
+      "computed_at": "frozen",
+      "statutory_effective_from": null
+    }
+  },
+  "misdirected_note": {
+    "text": "SEC. 1. AMENDMENT OF 1986 CODE.\nExcept as otherwise provided, references are to the Internal Revenue Code of 1986.\nSEC. 2. CREDIT.\nSection 101 of Public Law 110-1 (123 Stat. 45; 26 U.S.C. 32 note) is amended by striking \"$600\" and inserting \"$750\".\n",
+    "payload": {
+      "sections": [
+        {
+          "citation": "26 USC 101",
+          "in_corpus": true,
+          "exact_corpus_match": true,
+          "sliced_subsection": false,
+          "matched_corpus_path": "us/statute/26/101",
+          "heading": "Synthetic us/statute/26/101",
+          "citation_path": "us/statute/26/101",
+          "current_text": "The amount is $600.",
+          "applied_text": "The amount is $750.",
+          "diff": [
+            {
+              "kind": "remove",
+              "text": "The amount is $600."
+            },
+            {
+              "kind": "add",
+              "text": "The amount is $750."
+            }
+          ],
+          "applied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 101",
+              "needle": "$600",
+              "payload": "$750",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "block",
+              "raw": "by striking \"$600\" and inserting \"$750\""
+            }
+          ],
+          "unapplied_ops": [],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": false,
+          "encoding": null,
+          "encoding_backlog": false,
+          "axiom_url": "https://app.axiom-foundation.org/us/statute/26/101",
+          "source_url": "https://example.test/us/statute/26/101",
+          "corpus_fetched_at": "2026-12-01T00:00:00+00:00"
+        }
+      ],
+      "source_text_sha256": "e6208ed0975a4fe4bd6d038685de23ebeae5070cf09c895d019185727be93812",
+      "computed_at": "frozen",
+      "statutory_effective_from": null
+    }
+  },
+  "not_in_corpus": {
+    "text": "SEC. 2. A.\nSection 9001 of the Internal Revenue Code of 1986 is amended by striking \"$1\" and inserting \"$2\".\n",
+    "payload": {
+      "sections": [
+        {
+          "citation": "26 USC 9001",
+          "in_corpus": false,
+          "exact_corpus_match": false,
+          "sliced_subsection": false,
+          "matched_corpus_path": null,
+          "heading": null,
+          "citation_path": null,
+          "current_text": null,
+          "applied_text": null,
+          "diff": [],
+          "applied_ops": [],
+          "unapplied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 9001",
+              "needle": "$1",
+              "payload": "$2",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "",
+              "raw": "by striking \"$1\" and inserting \"$2\""
+            }
+          ],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": false,
+          "encoding": null,
+          "encoding_backlog": false,
+          "axiom_url": null,
+          "source_url": null
+        }
+      ],
+      "source_text_sha256": "742161335a6d56e3f16518d0fca1ad8dad992dc3472e3a9abe8144545fb61d1a",
+      "computed_at": "frozen",
+      "statutory_effective_from": null
+    }
+  },
+  "not_in_corpus_encoded": {
+    "text": "SEC. 2. A.\nSection 9001 of the Internal Revenue Code of 1986 is amended by striking \"$1\" and inserting \"$2\".\n",
+    "payload": {
+      "sections": [
+        {
+          "citation": "26 USC 9001",
+          "in_corpus": false,
+          "exact_corpus_match": false,
+          "sliced_subsection": false,
+          "matched_corpus_path": null,
+          "heading": null,
+          "citation_path": null,
+          "current_text": null,
+          "applied_text": null,
+          "diff": [],
+          "applied_ops": [],
+          "unapplied_ops": [
+            {
+              "kind": "strike-insert",
+              "target": "26 USC 9001",
+              "needle": "$1",
+              "payload": "$2",
+              "anchor": "",
+              "redesignate_to": "",
+              "at_end": false,
+              "scope_source": "",
+              "raw": "by striking \"$1\" and inserting \"$2\""
+            }
+          ],
+          "parse_warnings": [],
+          "block_raw": null,
+          "has_rulespec": true,
+          "encoding": {
+            "repo": "rulespec-us",
+            "kind": "statute",
+            "citation": "26 USC 9001",
+            "file_path": "statutes/26/9001.yaml",
+            "github_url": "https://github.com/TheAxiomFoundation/rulespec-us/blob/main/statutes/26/9001.yaml"
+          },
+          "encoding_backlog": false,
+          "axiom_url": null,
+          "source_url": null
+        }
+      ],
+      "source_text_sha256": "742161335a6d56e3f16518d0fca1ad8dad992dc3472e3a9abe8144545fb61d1a",
+      "computed_at": "frozen",
+      "statutory_effective_from": null
+    }
+  }
+}

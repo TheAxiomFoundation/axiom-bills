@@ -251,6 +251,23 @@ def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
     assert variant["proposed_by"] is None
 
 
+def test_unchanged_inputs_never_gain_an_automatic_substitution(conn):
+    """Main keeps the stored row while the fingerprint holds; so does this branch.
+
+    A later index change that would now allow a patch is not a bill change.
+    The stored no-op stays until the inputs move.
+    """
+    conn.execute(
+        "UPDATE encoded_rule_atoms SET corpus_citation_path='us/session-law/117-2/9621'"
+    )
+    assert compute_for_bill(conn, "b1")["no_op"] == 1
+    before = dict(_variant(conn))
+    conn.execute("UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/a'")
+
+    assert compute_for_bill(conn, "b1")["unchanged"] == 1
+    assert dict(_variant(conn)) == before
+
+
 def test_auto_patch_refreshes_yaml_and_summary_when_codified_atom_leaves_scope(conn, tmp_path):
     baseline_yaml = BASELINE_YAML.replace(
         "The credit is $600.", "The credit is $600 and the maximum is $700."
