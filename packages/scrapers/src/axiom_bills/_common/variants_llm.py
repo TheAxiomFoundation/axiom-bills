@@ -16,9 +16,10 @@ import sqlite3
 import sys
 from datetime import date, datetime
 
-from .citation_scope import op_affects_encoding
+from .citation_scope import op_affects_indexed_encoding
 from .db import DEFAULT_DB
-from .section_preservation import read_stored_payload
+from .reencoder import RULE_ATOM_SCOPE_REVIEW
+from .section_preservation import read_stored_payload, variant_scope_needs_review
 from .reencoder_llm import (
     ProposalRejected,
     propose_via_anthropic,
@@ -41,8 +42,6 @@ def _bill_op_text_for_section(diffs: dict, section_citation: str) -> str:
     for section in diffs.get("sections", []):
         if section.get("citation") != section_citation:
             continue
-        if reason := section.get("scope_review"):
-            chunks.append(reason)
         if section.get("block_raw"):
             chunks.append(section["block_raw"])
         for op in (section.get("applied_ops") or []) + (section.get("unapplied_ops") or []):
@@ -88,7 +87,8 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
         return counts
 
     for v in variant_rows:
-        if v["patched_yaml"]:
+        if (v["patched_yaml"] or RULE_ATOM_SCOPE_REVIEW in (v["note"] or "")
+                or variant_scope_needs_review(diffs, v["encoding_citation"], v["file_path"])):
             counts["skipped"] += 1
             continue
         # A prior run's validator rejected this variant; the inputs
@@ -116,7 +116,7 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
                 target_section = s
                 break
             if v["encoding_citation"] and any(
-                op_affects_encoding(
+                op_affects_indexed_encoding(
                     v["encoding_citation"],
                     op.get("target") or s.get("citation", ""),
                     op.get("kind", ""),
@@ -125,7 +125,10 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             ):
                 target_section = s
                 break
-        if target_section is None:
+        if target_section is None or any(
+            s.get("scope_review") and s.get("citation") == target_section["citation"]
+            for s in diffs.get("sections", [])
+        ):
             counts["skipped"] += 1
             continue
 
@@ -138,13 +141,10 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
 
         print(f"  → {bill_number}  {v['file_path']}  @  {target_section['citation']}",
               file=sys.stderr, flush=True)
-        citation = target_section["citation"]
-        if target_section.get("scope_review"):
-            citation = f"{citation} (stored citation with unverified amendment scope)"
         try:
             proposal = propose_via_anthropic(
                 baseline_yaml=v["baseline_yaml"],
-                citation=citation,
+                citation=target_section["citation"],
                 bill_number=bill_number,
                 bill_op_text=bill_op_text,
                 effective_from=_eff_from(v),

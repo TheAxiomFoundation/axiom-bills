@@ -13,7 +13,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from axiom_bills._common import encode_queue, reconcile_llm, supabase_sync, variants_llm
-from axiom_bills._common.section_preservation import preserve_stored_sections
+from axiom_bills._common.section_preservation import (
+    preserve_stored_sections, verify_stored_section_scope,
+)
 from axiom_bills._common.variants import FINGERPRINT_SCHEME, compute_for_bill
 
 from .test_hydrate_reconciliations import _patch_remote as patch_reconcile_remote
@@ -304,10 +306,21 @@ def test_main_payload_scope_across_consumers(
 
             monkeypatch.setattr(variants_llm, "propose_via_anthropic", propose)
             assert (
-                variants_llm.propose_for_bill(conn, "b1", dry_run=True)["proposed"] == 1
+                variants_llm.propose_for_bill(conn, "b1", dry_run=True)["proposed"]
+                == int(not note)
             )
-            assert ("note edits are review-only" in requests[0]["bill_op_text"]) is note
-            assert ("26 U.S.C. 32 note" in requests[0]["bill_op_text"]) is note
+            if note:
+                assert not requests
+                checked = verify_stored_section_scope(
+                    payload, bill_text_for_sha=lambda sha: text,
+                )
+                (op,) = checked["sections"][0]["unapplied_ops"]
+                assert "note edits are review-only" in op["note"]
+                assert "26 U.S.C. 32 note" in checked["sections"][0]["block_raw"]
+            else:
+                assert len(requests) == 1
+                assert "note edits are review-only" not in requests[0]["bill_op_text"]
+                assert "26 U.S.C. 32 note" not in requests[0]["bill_op_text"]
         else:
             conn.execute("ALTER TABLE bills ADD COLUMN needs_new_encoding INTEGER")
             conn.execute("ALTER TABLE bills ADD COLUMN touches_rulespec INTEGER")

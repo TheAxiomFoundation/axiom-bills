@@ -38,7 +38,11 @@ from typing import Iterable
 import yaml
 
 from .amendment_blocks import is_note_edit_target
+from .citation_scope import is_indexed_ancestor, normalize_indexed_citation
 from .encodings import is_session_law_rule_source, rule_scope_matches
+
+
+RULE_ATOM_SCOPE_REVIEW = "RuleSpec source or proof for a matched atom requires review."
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -93,6 +97,7 @@ class ReencodeResult:
     patched_rules: list[str]
     diff_summary: str = ""
     note: str = ""
+    scope_review: str | None = None
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -136,40 +141,15 @@ def _op_reaches_rule(op_target: str, rule_source: str) -> bool:
     # Rule sources drift in format ('20 U.S.C. 1070a' vs '20 USC 1070a');
     # normalize both sides or the scope check silently degrades to
     # permissive for every dotted-format file.
-    op_target = _main_normalize_citation(op_target)
-    rule_source = _main_normalize_citation(rule_source)
+    op_target = normalize_indexed_citation(op_target)
+    rule_source = normalize_indexed_citation(rule_source)
     if _section_root(op_target) != _section_root(rule_source):
         return True
     return (
         op_target == rule_source
-        or _main_is_ancestor(op_target, rule_source)
-        or _main_is_ancestor(rule_source, op_target)
+        or is_indexed_ancestor(op_target, rule_source)
+        or is_indexed_ancestor(rule_source, op_target)
     )
-
-
-# Main's citation_scope helpers, kept so _op_reaches_rule decides exactly
-# as it did there. This PR's normalization is broader (it can, e.g., make
-# "26 USC 32 (a)" related to "26 USC 32(a)"), which would let the reach
-# check pass where main's refused.
-_MAIN_USC_DOTTED = re.compile(r"\bU\.\s*S\.\s*C\.")
-_MAIN_CFR_DOTTED = re.compile(r"\bC\.\s*F\.\s*R\.")
-_MAIN_IRC_SECTION = re.compile(r"\bIRC\s+(?:section\s+|§\s*)?(?=\d)")
-
-
-def _main_normalize_citation(citation: str) -> str:
-    if not citation:
-        return citation
-    out = _MAIN_USC_DOTTED.sub("USC", citation)
-    out = _MAIN_CFR_DOTTED.sub("CFR", out)
-    out = _MAIN_IRC_SECTION.sub("26 USC ", out)
-    out = out.replace("§", " ")
-    return re.sub(r"\s+", " ", out).strip()
-
-
-def _main_is_ancestor(ancestor: str, descendant: str) -> bool:
-    if not ancestor or not descendant or ancestor == descendant:
-        return False
-    return descendant.startswith(ancestor + "(") or descendant.startswith(ancestor + ".")
 
 
 def _proof_corpus_paths(rule: dict) -> dict[str, set[str]]:
@@ -302,6 +282,7 @@ def reencode_rule_file(
             paths_by_rule[atom.rule_name].add(atom.corpus_citation_path)
 
     rules_were_patched: set[str] = set()
+    scope_refused = False
 
     for op in operations:
         needle_scalar = _parse_scalar(op.needle)
@@ -348,12 +329,14 @@ def reencode_rule_file(
                 source = yaml_source
             rule_paths = paths_by_rule[atom.rule_name] or [module_path]
             if not rule_scope_matches(op.target, source, rule_paths):
+                scope_refused = True
                 continue
             atom_paths = (
                 [atom.corpus_citation_path] if atom.corpus_citation_path
                 else proof_by_rule[atom.rule_name].get(atom.path)
             )
             if atom_paths and not rule_scope_matches(op.target, source, atom_paths):
+                scope_refused = True
                 continue
             _append_patched_version(rule, atom.path, p_norm,
                                     effective_from=effective_from)
@@ -369,6 +352,13 @@ def reencode_rule_file(
             if isinstance(summary, str) and op.needle in summary:
                 data["module"]["summary"] = summary.replace(op.needle, op.payload)
             diff_lines.append(f"{op.needle} → {op.payload}")
+
+    if scope_refused:
+        # A partially patched file would differ from main's whole-file patch.
+        return ReencodeResult(
+            tier=Tier.NO_OP, patched_yaml=yaml_text, patched_rules=[],
+            scope_review=RULE_ATOM_SCOPE_REVIEW,
+        )
 
     if not rules_were_patched:
         # Ops parse cleanly as scalars, but no rule's atom matched the

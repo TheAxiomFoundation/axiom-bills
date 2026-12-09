@@ -27,17 +27,25 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - name: Install scraper dependencies
+        working-directory: packages/scrapers
+        run: uv sync --extra dev
+      - name: Run reviewed-main differential tests
+        working-directory: packages/scrapers
+        run: |
+          uv run python -c 'from tests.main_reference import main_ref; assert main_ref(), "reviewed main commit is missing"'
+          uv run python -m pytest -q -rA tests/test_main_differential.py
       - name: Run scraper tests
+        working-directory: packages/scrapers
         env:
           AXIOM_BILLS_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: |
-          cd packages/scrapers
-          uv sync --extra dev
-          uv run python -m pytest -q
+        run: uv run python -m pytest -q --ignore=tests/test_main_differential.py
 
   web:
     runs-on: ubuntu-latest

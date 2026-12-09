@@ -14,8 +14,7 @@ from axiom_bills._common.citation_scope import (
     op_affects_encoding,
 )
 from axiom_bills._common.corpus_client import citation_to_path
-from axiom_bills._common.diff_precompute import _related_encodings_exist
-from axiom_bills._common.variants import _encodings_for_section
+from axiom_bills._common.encodings import find_related_encodings
 
 CODE_SPELLINGS = {
     "USC": ("USC", "U.S.C.", "U. S. C.", "u.s.c."),
@@ -220,8 +219,7 @@ def assert_sql_matches_python(first, second, *, related=None):
                     or is_ancestor(encoding, target)
                     or is_ancestor(target, encoding)
                 )
-            assert bool(_encodings_for_section(conn, target)) is expected
-            assert _related_encodings_exist(conn, target) is expected
+            assert bool(find_related_encodings(conn, target)) is expected
 
 
 @given(citation_parts(), SUBDIVISIONS)

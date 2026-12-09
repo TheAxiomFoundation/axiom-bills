@@ -25,7 +25,9 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from .citation_scope import is_session_law_note, op_affects_encoding
+from .citation_scope import (
+    NOTE_EDIT_REVIEW_REASON, is_session_law_note, op_affects_encoding, op_affects_indexed_encoding,
+)
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings
 from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
@@ -120,20 +122,42 @@ def _load_atoms(conn: sqlite3.Connection, encoding_id: str) -> list[Atom]:
 
 
 def _encodings_for_section(conn: sqlite3.Connection, citation: str) -> list[sqlite3.Row]:
-    return find_related_encodings(conn, citation)
+    return conn.execute(
+        """
+        SELECT id, repo, file_path, citation
+          FROM axiom_encodings
+         WHERE citation = ?
+            OR ? LIKE citation || '(%'
+            OR ? LIKE citation || '.%'
+            OR citation LIKE ? || '(%'
+            OR citation LIKE ? || '.%'
+        """,
+        (citation, citation, citation, citation, citation),
+    ).fetchall()
 
 
-def _iso_date(raw: str | None) -> date | None:
-    try:
-        return date.fromisoformat(raw) if raw else None
-    except (TypeError, ValueError):
-        return None
+def _effective_from_for_bill(row: sqlite3.Row,
+                             payload: dict | None = None) -> date:
+    """Pick the effective date the variant should claim.
 
-
-def _fallback_effective_date(row: sqlite3.Row) -> date:
+    Best: the statutory effective date extracted from the bill text
+    ("shall apply to taxable years beginning after..."), stored in the
+    diffs payload by precompute-diffs. Fallback: the bill's most recent
+    status change; then today. Rulespec just needs *some* date and this
+    is a proposed variant, not law yet — but when the bill states its
+    date, the patched version must carry it.
+    """
+    statutory = (payload or {}).get("statutory_effective_from")
+    if statutory:
+        try:
+            return date.fromisoformat(statutory)
+        except ValueError:
+            pass
     raw = row["current_status_at"]
+    if not raw:
+        return date.today()
     try:
-        return datetime.fromisoformat(raw.split(" ")[0]).date() if raw else date.today()
+        return datetime.fromisoformat(raw.split(" ")[0]).date()
     except ValueError:
         return date.today()
 
@@ -224,8 +248,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
         return counts
     payload = read_stored_payload(conn, bill_id, diffs)
     text_sha = payload.get("source_text_sha256")
-    statutory_date = _iso_date(payload.get("statutory_effective_from"))
-    fallback_date = _fallback_effective_date(bill_row)
+    eff_from = _effective_from_for_bill(bill_row, payload)
 
     # Group all bill ops by their target encoded file. A single rule
     # YAML may encode multiple sections; we want every op against any of
@@ -248,7 +271,15 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
         if not section_ops:
             continue
         target_citation = section["citation"]
-        for enc in _encodings_for_section(conn, target_citation):
+        candidates = {enc["id"]: (enc, None) for enc in _encodings_for_section(conn, target_citation)}
+        note = section.get("review_target")
+        if is_session_law_note(target_citation):
+            for enc in find_related_encodings(conn, target_citation):
+                candidates[enc["id"]] = (enc, None)
+        elif note:
+            for enc in find_related_encodings(conn, note):
+                candidates.setdefault(enc["id"], (enc, note))
+        for enc, review_target in candidates.values():
             for raw_op, was_applied in section_ops:
                 op_kind = raw_op["kind"]
                 op_target = raw_op.get("target") or target_citation
@@ -256,7 +287,14 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 # ops that can actually *affect* this one (an add-end
                 # against §2015 can't change what
                 # statutes/7/2015/d/2/B.yaml encodes).
-                if not op_affects_encoding(enc["citation"], op_target, op_kind):
+                affects = (
+                    op_affects_encoding(enc["citation"], review_target, op_kind)
+                    if review_target
+                    else op_affects_indexed_encoding(enc["citation"], op_target, op_kind)
+                    or (is_session_law_note(target_citation)
+                        and op_affects_encoding(enc["citation"], op_target, op_kind))
+                )
+                if not affects:
                     continue
                 if review_reason := section.get("scope_review"):
                     scope_review_by_enc[enc["id"]] = review_reason
@@ -292,28 +330,22 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
         baseline_path = repo_root / file_path
         baseline_yaml = baseline_path.read_text() if baseline_path.exists() else None
         fingerprint = _ops_fingerprint(fingerprint_ops, baseline_yaml, block_raws)
-        eff_from = statutory_date or fallback_date
-        if statutory_date is None:
-            previous = conn.execute(
-                """SELECT effective_from FROM rule_variants
-                   WHERE bill_id=? AND file_path=? AND source_ops_fingerprint=?""",
-                (bill_id, file_path, fingerprint),
-            ).fetchone()
-            if previous:
-                eff_from = _iso_date(previous["effective_from"]) or eff_from
-
         scope_note = scope_review_by_enc.get(encoding_id, "")
-        scope_review = bool(scope_note) or is_session_law_note(enc["citation"])
+        if not scope_note and is_session_law_note(enc["citation"]):
+            scope_note = NOTE_EDIT_REVIEW_REASON
+        scope_review = bool(scope_note)
         if baseline_yaml is None:
             # Repo not checked out; record a no-op variant so the bill
             # page can show "no baseline available" rather than silently
             # dropping it.
+            tier = _needs_review_tier(applied_ops + unapplied_ops) if scope_review else Tier.NO_OP
             outcome = _upsert_variant(
                 conn, bill_id, encoding_id, file_path,
-                tier=Tier.NO_OP, patched_rule_names=[],
+                tier=tier, patched_rule_names=[],
                 baseline_yaml=None, patched_yaml=None,
                 diff_summary=None,
-                note=f"Baseline YAML not on disk at {baseline_path}. {scope_note}".rstrip(),
+                note=(f"Baseline YAML not on disk at {baseline_path}"
+                      + (f". {scope_note}" if scope_note else "")),
                 effective_from=eff_from,
                 ops_fingerprint=fingerprint,
                 legacy_fingerprint=_legacy_ops_fingerprint(
@@ -322,21 +354,20 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 proposed_by=None,
                 scope_review=scope_review,
             )
-            counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
+            counts["unchanged" if outcome == "unchanged" else tier.value] += 1
             continue
-        if any(is_session_law_note(op.target) for op in applied_ops + unapplied_ops):
-            # Even corpus-proven note edits need separate matched-atom
-            # proof before an automatic RuleSpec substitution is safe.
-            # Do not feed persisted note instructions into the auto-patcher.
+        if scope_review:
             tier = _needs_review_tier(applied_ops + unapplied_ops)
             patched_rules = []
             patched_yaml = None
             diff_summary = None
-            note = ("Automatic RuleSpec substitution for note amendments requires "
-                    "proof for the matched atom — needs review.")
-            if unapplied_ops:
-                note += (f" {len(unapplied_ops)} instruction(s) have no verified "
-                         "applied corpus edit.")
+            note = (
+                f"{len(applied_ops + unapplied_ops)} instruction(s) could not be "
+                "auto-applied to RuleSpec — needs review."
+            )
+            if not applied_ops:
+                note += " No verified applied corpus edit."
+
         elif applied_ops:
             atoms = _load_atoms(conn, encoding_id)
             result = reencode_rule_file(
@@ -347,6 +378,10 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             patched_yaml = result.patched_yaml if tier == Tier.SUBSTITUTION else None
             diff_summary = result.diff_summary or None
             note = result.note or None
+            if result.scope_review:
+                scope_review = True
+                scope_note = result.scope_review
+                tier = _needs_review_tier(applied_ops + unapplied_ops)
             if unapplied_ops:
                 extra = (f"{len(unapplied_ops)} additional instruction(s) "
                          "could not be auto-applied to corpus text — "
@@ -427,10 +462,6 @@ def _store_legacy_fingerprint(conn: sqlite3.Connection, bill_id: str,
     )
 
 
-def _summary_items(diff_summary: str | None) -> set[str]:
-    return set(diff_summary.split("; ")) if diff_summary else set()
-
-
 def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     file_path: str, *, tier: Tier,
                     patched_rule_names: list[str],
@@ -445,16 +476,14 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
     """Insert/update one variant row. Returns 'inserted' | 'updated' |
     'unchanged'.
 
-    Preserve LLM proposals and their effective dates when the inputs
-    match. When indexed rule scope changes, an automatic result is
-    rewritten only if the new one withdraws substitutions; otherwise the
-    stored row stays, as on main. Changed inputs replace the row so
-    propose-llm-variants can regenerate a stale proposal.
+    Keep main's unchanged-input behavior, unless a review gate requires
+    withdrawing a patch. A gate can change application status without a
+    change in bill text or baseline.
     """
     row = conn.execute(
         """
         SELECT id, source_ops_fingerprint, proposed_by, proposed_model, tier,
-               patched_rule_names, patched_yaml, diff_summary, note
+               patched_rule_names, patched_yaml, diff_summary, note, effective_from
           FROM rule_variants WHERE bill_id=? AND file_path=?
         """,
         (bill_id, file_path),
@@ -468,25 +497,14 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             and row["patched_rule_names"] == rule_names
             and row["patched_yaml"] == patched_yaml
             and row["diff_summary"] == diff_summary
-            and (not scope_review or SUPERSEDED_MARKER not in (row["note"] or ""))
+            and (not scope_review or row["note"] == note)
         )
-        # On unchanged inputs main keeps the stored row. Rewrite an automatic
-        # row only when the new result withdraws substitutions, never to add
-        # or swap one.
-        names, stored_names = set(patched_rule_names), set(json.loads(row["patched_rule_names"] or "[]"))
-        items, stored_items = _summary_items(diff_summary), _summary_items(row["diff_summary"])
-        withdraws = (
-            names <= stored_names and items <= stored_items
-            and (names < stored_names or items < stored_items
-                 or (patched_yaml is None and row["patched_yaml"] is not None))
-        )
-        if row["source_ops_fingerprint"] == ops_fingerprint and (
-            (was_llm and not scope_review) or same_result
-            or (not was_llm and not withdraws)
-        ):
-            _store_legacy_fingerprint(conn, bill_id, file_path,
-                                      legacy_fingerprint)
-            return "unchanged"
+        stored_effective_from = effective_from.isoformat()
+        if row["source_ops_fingerprint"] == ops_fingerprint:
+            if not scope_review or same_result:
+                _store_legacy_fingerprint(conn, bill_id, file_path, legacy_fingerprint)
+                return "unchanged"
+            stored_effective_from = row["effective_from"] or stored_effective_from
         # A fingerprint from an older scheme is compared under its own
         # definition, so a definition change alone does not claim the
         # bill changed.
@@ -512,7 +530,7 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             """,
             (encoding_id, tier.value, rule_names,
              baseline_yaml, patched_yaml, diff_summary, note,
-             effective_from.isoformat(), ops_fingerprint, text_sha256,
+             stored_effective_from, ops_fingerprint, text_sha256,
              proposed_by, row["id"]),
         )
         _store_legacy_fingerprint(conn, bill_id, file_path, legacy_fingerprint)

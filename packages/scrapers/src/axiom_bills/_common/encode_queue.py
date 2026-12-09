@@ -47,7 +47,9 @@ from collections import deque
 from pathlib import Path
 
 from .db import DEFAULT_DB
-from .section_preservation import read_stored_payload, variant_scope_needs_review
+from .section_preservation import (
+    read_stored_payload, section_rulespec_needs_review, variant_scope_needs_review,
+)
 from .variants import SUPERSEDED_MARKER
 
 
@@ -107,8 +109,8 @@ def _candidates_needs_new_encoding(
     ).fetchall():
         seen: set[str] = set()
         payload = read_stored_payload(conn, bill["id"], bill["diffs"])
-        for section in payload.get("sections", []):
-            if section.get("scope_review"):
+        for section in (payload or {}).get("sections", []):
+            if section_rulespec_needs_review(payload, section):
                 continue
             if not section.get("encoding_backlog"):
                 continue
@@ -171,8 +173,8 @@ def _candidates_enacted_touches(
     ).fetchall():
         seen: set[str] = set()
         payload = read_stored_payload(conn, bill["id"], bill["diffs"])
-        for section in payload.get("sections", []):
-            if section.get("scope_review"):
+        for section in (payload or {}).get("sections", []):
+            if section_rulespec_needs_review(payload, section):
                 continue
             encoding = section.get("encoding")
             has_ops = bool(

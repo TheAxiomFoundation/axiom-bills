@@ -208,7 +208,7 @@ def test_op_dict_serializes_at_end():
     assert _op_dict(SimpleNamespace(kind="strike"))["at_end"] is False
 
 
-def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatch):
+def test_session_law_note_amendment_never_uses_unrelated_codified_section(monkeypatch):
     bill_id = "hr1-119"
     codified_citation = "42 USC 1396u–1"
     bill_text = (
@@ -246,9 +246,12 @@ def test_session_law_note_amendment_leaves_codified_section_unmatched(monkeypatc
     assert section["has_rulespec"] is False
     assert section["current_text"] is None
     assert section["applied_text"] is None
-    assert section["citation"] == f"{codified_citation} note"
+    assert section["citation"] == "unscoped:4"
+    assert section["review_target"] == f"{codified_citation} note"
+    assert "review_corpus" not in section
     (op,) = section["unapplied_ops"]
     assert op["target"] == section["citation"]
+    assert op["note"] == _NOTE_REVIEW_REASON
 
 
 def _compute_note(monkeypatch, bill_text, fetch):
@@ -272,6 +275,15 @@ _NOTE_STRIKE = (
 )
 
 _NOTE_REVIEW_REASON = "note edits are review-only until note scope is grammar-proven"
+
+
+def _assert_note_review(section, target):
+    assert section["review_target"] == target
+    assert section["scope_review"] == _NOTE_REVIEW_REASON
+    assert section["current_text"] == section["applied_text"]
+    assert section["applied_ops"] == section["diff"] == []
+    assert section["unapplied_ops"]
+    assert all(op["note"] == _NOTE_REVIEW_REASON for op in section["unapplied_ops"])
 
 
 @pytest.mark.parametrize(
@@ -319,9 +331,11 @@ def test_review_note_edits_do_not_change_corpus_text(monkeypatch, header, amendm
         monkeypatch, f"{header} is amended{amendment}", lambda citation, **_: rows.get(citation),
     )
 
-    assert section["current_text"] == section["applied_text"] == normalize_legal_text(body)
-    assert section["applied_ops"] == section["diff"] == []
-    assert section["unapplied_ops"][0]["note"] == _NOTE_REVIEW_REASON
+    assert section["citation"] == "26 USC 32"
+    assert section["current_text"] is None
+    _assert_note_review(section, root.citation)
+    assert section["review_corpus"]["current_text"] == normalize_legal_text(body)
+    assert section["review_corpus"]["matched_corpus_path"] == root.citation_path
 
 
 @given(
@@ -380,6 +394,8 @@ def test_generated_note_amendments_are_review_only(
 
     def fetch_note(citation, **_):
         resolved.append(citation)
+        if citation == block.target:
+            return None
         if citation == note_root + "(a)" and child:
             return child
         return root
@@ -392,15 +408,27 @@ def test_generated_note_amendments_are_review_only(
     with pytest.MonkeyPatch.context() as patch:
         result = _compute_note(patch, bill, fetch_note)
 
-    expected = row if child and block.target == child.citation else corpus if root else None
-    if expected is not None:
-        expected = normalize_legal_text(expected)
-    assert result["current_text"] == result["applied_text"] == expected
-    assert result["applied_ops"] == result["diff"] == []
+    expected = child if child and block.review_target == child.citation else root
+    assert result["citation"] == block.target
+    assert result["current_text"] is None
+    _assert_note_review(result, block.review_target)
+    if expected is None:
+        assert "review_corpus" not in result
+    else:
+        assert result["review_corpus"]["current_text"] == normalize_legal_text(expected.body)
+        assert result["review_corpus"]["matched_corpus_path"] == expected.citation_path
     assert result["sliced_subsection"] is False
-    assert len(result["unapplied_ops"]) == len(block.operations)
-    assert all(op["note"] == _NOTE_REVIEW_REASON for op in result["unapplied_ops"])
-    assert resolved == [block.target]
+    assert [(op["target"], op["kind"], op["raw"]) for op in result["unapplied_ops"]] == [
+        (op.target, op.kind, op.raw) for op in block.operations
+    ]
+    assert resolved == [block.target, block.review_target]
+
+
+def _compute_note_strike(monkeypatch, provision):
+    return _compute_note(
+        monkeypatch, _NOTE_STRIKE,
+        lambda citation, **_: provision if citation == "26 USC 32 note(a)" else None,
+    )
 
 
 @pytest.mark.parametrize("marker", ["note", "NOTE", "NoTe"])
@@ -409,18 +437,20 @@ def test_exact_note_block_records_verified_corpus_facts(monkeypatch, marker):
     provision = _provision(
         citation_path=path, citation="26 USC 32 note(a)", body="The old rate applies.",
     )
-    section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
+    section = _compute_note_strike(monkeypatch, provision)
 
-    assert section["current_text"] == section["applied_text"] == provision.body
-    assert section["exact_corpus_match"] is True
-    assert section["matched_corpus_path"] == path
+    assert section["citation"] == "unscoped:101"
+    assert section["current_text"] is None
+    _assert_note_review(section, provision.citation)
+    review = section["review_corpus"]
+    assert review["current_text"] == provision.body
+    assert review["exact_corpus_match"] is True
+    assert review["matched_corpus_path"] == path
     assert section["sliced_subsection"] is False
-    assert section["corpus_fetched_at"] == provision.fetched_at
-    assert section["applied_ops"] == section["diff"] == []
+    assert review["corpus_fetched_at"] == provision.fetched_at
     (op,) = section["unapplied_ops"]
     assert op["scope_source"] == ""
     assert op["scope_path"] is None
-    assert op["note"] == _NOTE_REVIEW_REASON
 
 
 @pytest.mark.parametrize("body", [None, ""], ids=["absent", "empty"])
@@ -429,14 +459,14 @@ def test_note_review_keeps_corpus_facts_even_if_the_row_has_no_text(monkeypatch,
         citation_path="us/statute/26/32/note/a", citation="26 USC 32 note(a)", body=body,
         fetched_at="2026-12-01T00:00:00+00:00",
     )
-    section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
+    section = _compute_note_strike(monkeypatch, provision)
 
-    assert section["in_corpus"] and section["exact_corpus_match"]
-    assert section["matched_corpus_path"] == provision.citation_path
-    assert section["corpus_fetched_at"] == provision.fetched_at
-    assert section["current_text"] == section["applied_text"] == body
-    assert section["applied_ops"] == section["diff"] == []
-    assert section["unapplied_ops"][0]["note"] == _NOTE_REVIEW_REASON
+    _assert_note_review(section, provision.citation)
+    review = section["review_corpus"]
+    assert review["exact_corpus_match"]
+    assert review["matched_corpus_path"] == provision.citation_path
+    assert review["corpus_fetched_at"] == provision.fetched_at
+    assert review["current_text"] == body
 
 
 @pytest.mark.parametrize("wrong_path", [
@@ -449,13 +479,11 @@ def test_wrong_exact_returned_note_path_cannot_authorize_block_edit(monkeypatch,
     provision = _provision(
         citation_path=wrong_path, citation="26 USC 32 note(a)", body="The old rate applies.",
     )
-    section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
+    section = _compute_note_strike(monkeypatch, provision)
 
-    assert section["exact_corpus_match"] is False
-    assert section["applied_ops"] == []
-    assert section["unapplied_ops"][0]["note"]
+    _assert_note_review(section, provision.citation)
+    assert "review_corpus" not in section
     assert section["parse_warnings"]
-    assert not section["diff"]
     assert section["current_text"] is None
 
 
@@ -468,13 +496,14 @@ def test_exact_note_edit_requires_compatible_path_and_exact_flag(monkeypatch, pa
         citation_path=path, citation="26 USC 32 note(a)", body="The old rate applies.",
         is_exact_match=claimed_exact,
     )
-    section = _compute_note(monkeypatch, _NOTE_STRIKE, lambda citation, *, db_path: provision)
+    section = _compute_note_strike(monkeypatch, provision)
 
-    assert section["exact_corpus_match"] is False
-    assert section["applied_ops"] == []
-    assert section["unapplied_ops"][0]["note"]
+    _assert_note_review(section, provision.citation)
+    review = section["review_corpus"]
+    assert review["exact_corpus_match"] is False
     assert section["parse_warnings"]
-    assert section["current_text"] == section["applied_text"] == "The old rate applies."
+    assert review["current_text"] == "The old rate applies."
+    assert review["matched_corpus_path"] == path
     assert section["sliced_subsection"] is False
 
 
@@ -494,15 +523,14 @@ def test_child_text_in_wrong_sibling(monkeypatch):
     )
     rows = {parent.citation: parent, child.citation: child}
 
-    section = _compute_note(monkeypatch, bill, lambda target, *, db_path: rows[target])
+    section = _compute_note(monkeypatch, bill, lambda target, **_: rows.get(target))
 
-    assert section["current_text"] == section["applied_text"] == parent.body
-    assert not section["applied_ops"]
-    assert not section["diff"]
+    _assert_note_review(section, parent.citation)
+    assert section["review_corpus"]["current_text"] == parent.body
+    assert section["review_corpus"]["corpus_fetched_at"] == parent.fetched_at
     (op,) = section["unapplied_ops"]
-    assert op["target"] == child.citation
+    assert (section["citation"], op["target"]) == ("26 USC 32", "26 USC 32(a)")
     assert op["scope_path"] is None
-    assert op["note"] == _NOTE_REVIEW_REASON
     assert section["parse_warnings"]
 
 

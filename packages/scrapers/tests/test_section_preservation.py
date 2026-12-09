@@ -190,8 +190,10 @@ def test_stored_unscoped_note_edit_preserves_only_corpus_text():
     assert section["applied_text"] == section["current_text"]
     assert section["diff"] == []
     assert section["applied_ops"] == []
+    assert section["scope_review"] == NOTE_EDIT_REVIEW_REASON
     assert section["unapplied_ops"] == [
-        {**op, "scope_source": "", "note": NOTE_EDIT_REVIEW_REASON}
+        {**op, "scope_source": "", "note": NOTE_EDIT_REVIEW_REASON,
+         "scope_review": NOTE_EDIT_REVIEW_REASON}
     ]
     assert section["corpus_diff_dropped"] is True
 
@@ -219,7 +221,10 @@ def test_stored_note_strike_with_unverified_slice_drops_diff(citation, scope, cu
     assert section["applied_text"] == stored["current_text"]
     assert section["diff"] == []
     assert section["applied_ops"] == []
-    assert section["unapplied_ops"] == [{**op, "note": NOTE_EDIT_REVIEW_REASON}]
+    assert section["scope_review"] == NOTE_EDIT_REVIEW_REASON
+    assert section["unapplied_ops"] == [
+        {**op, "note": NOTE_EDIT_REVIEW_REASON, "scope_review": NOTE_EDIT_REVIEW_REASON}
+    ]
     assert section["corpus_diff_dropped"] is True
 
 

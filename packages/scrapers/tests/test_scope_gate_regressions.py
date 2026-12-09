@@ -1,7 +1,7 @@
 """Regression tests for the round-3 review of the exact-scope PR (#119).
 
 Each test reproduces a review finding with synthetic text. The parser is
-main's; three gates only remove operations (see amendment_blocks.py,
+main's and three gates mark operations for review (see amendment_blocks.py,
 "Scope gates over main's parse"). Payloads written by main's
 ``compute_one_bill`` are frozen in the web fixture so the web tests and
 the stored-payload checks here read main's real output; when the
@@ -14,7 +14,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from axiom_bills._common import (
     amendment_blocks,
     corpus_client,
@@ -283,13 +282,13 @@ NOTE_HEADER = 'Section 101 of Public Law 110-1 (26 U.S.C. 32 note) is amended by
 @pytest.mark.parametrize(
     ("text", "chained", "code_targets"),
     [
-        (SCENARIOS["context_after_note"]["text"], "unresolved:33", ["26 USC 24"]),
+        (SCENARIOS["context_after_note"]["text"], "26 USC 33", ["26 USC 24"]),
         (
             'Section 24 of the Internal Revenue Code of 1986 is amended by striking "$1,000" and '
             'inserting "$2,000".\nSEC. 3. NOTE.\n'
             + NOTE_HEADER
             + 'SEC. 4. OTHER.\nSection 33 of such Code is amended by striking "$5" and inserting "$6".\n',
-            "unresolved:33",
+            "26 USC 33",
             ["26 USC 24"],
         ),
         (
@@ -297,7 +296,7 @@ NOTE_HEADER = 'Section 101 of Public Law 110-1 (26 U.S.C. 32 note) is amended by
             + "SEC. 3. NOTE.\n"
             + NOTE_HEADER
             + 'SEC. 4. OTHER.\nSection 24 of such Code is amended by striking "$5" and inserting "$6".\n',
-            "unresolved:24",
+            "26 USC 24",
             [],
         ),
         (
@@ -305,7 +304,7 @@ NOTE_HEADER = 'Section 101 of Public Law 110-1 (26 U.S.C. 32 note) is amended by
             + "SEC. 3. NOTE.\n"
             + NOTE_HEADER
             + 'SEC. 4. OTHER.\nSection 24 is amended by striking "$5" and inserting "$6".\n',
-            "unresolved:24",
+            "26 USC 24",
             [],
         ),
     ],
@@ -318,15 +317,14 @@ NOTE_HEADER = 'Section 101 of Public Law 110-1 (26 U.S.C. 32 note) is amended by
 )
 def test_title_context_after_a_note_header_fails_closed(text, chained, code_targets):
     blocks = parse_bill_amendments(text)
-    (block,) = [b for b in blocks if b.target == chained]
-    assert block.operations == []
-    assert TITLE_CONTEXT_AFTER_NOTE in block.parse_warnings
-    # Only a header that names its own title keeps a Code operation.
+    (block,) = [b for b in blocks if b.scope_review == TITLE_CONTEXT_AFTER_NOTE]
+    assert block.target == chained
+    assert [(op.target, op.needle, op.payload) for op in block.operations] == [
+        (chained, "$5", "$6"),
+    ]
+    # Only a header that names its own title remains eligible to apply.
     assert [
-        op.target
-        for b in blocks
-        for op in b.operations
-        if not is_session_law_note(op.target)
+        op.target for b in blocks if not b.scope_review for op in b.operations
     ] == code_targets
 
 
@@ -339,8 +337,12 @@ def test_chain_read_from_a_note_in_main_processing_order_fails_closed():
         'amended by striking "$600" and inserting "$750".\n'
     )
     blocks = parse_bill_amendments(text)
-    assert [block.target for block in blocks] == ["26 USC 32 note(a)", "unresolved:33"]
-    assert TITLE_CONTEXT_AFTER_NOTE in blocks[1].parse_warnings
+    assert [block.target for block in blocks] == ["26 USC 32", "26 USC 33"]
+    assert blocks[0].review_target == "26 USC 32 note(a)"
+    assert [(op.target, op.needle) for op in blocks[1].operations] == [
+        ("26 USC 33", "$5")
+    ]
+    assert blocks[1].scope_review == TITLE_CONTEXT_AFTER_NOTE
 
 
 def test_named_title_after_a_note_keeps_main_target():
@@ -368,16 +370,20 @@ def test_named_title_after_a_note_keeps_main_target():
     ],
 )
 @pytest.mark.parametrize("act", ["Public Law 110-1", "the Example Act"])
-def test_note_citation_anywhere_in_the_header_is_review_only(parenthetical, act):
+def test_note_citation_anywhere_in_the_header_is_review_only(main, parenthetical, act):
     text = (
         IRC_CONTEXT
         + f"SEC. 2. CREDIT.\nSection 101 of {act} {parenthetical} is amended by "
         'striking "$600" and inserting "$750".\n'
     )
     (block,) = parse_bill_amendments(text)
-    assert block.target.startswith("unresolved:") or is_session_law_note(block.target)
-    assert all(is_session_law_note(op.target) for op in block.operations)
-    assert block.parse_warnings
+    (original,) = main.amendment_blocks.parse_bill_amendments(text)
+    assert NOTE_EDIT_REVIEW_REASON in block.scope_review
+    assert not block.review_target or is_session_law_note(block.review_target)
+    assert block.target == original.target
+    assert [(op.target, op.needle, op.payload) for op in block.operations] == [
+        (op.target, op.needle, op.payload) for op in original.operations
+    ]
 
 
 def test_misdirected_note_amendment_is_never_applied(monkeypatch):
@@ -389,10 +395,10 @@ def test_misdirected_note_amendment_is_never_applied(monkeypatch):
         op for section in payload["sections"] for op in section["applied_ops"]
     ] == []
     (section,) = payload["sections"]
-    assert section["citation"] == "unresolved:101"
-    assert any(
-        NOTE_EDIT_REVIEW_REASON in warning for warning in section["parse_warnings"]
-    )
+    assert section["citation"] == "26 USC 101"
+    (op,) = section["unapplied_ops"]
+    assert (op["target"], op["needle"], op["payload"]) == ("26 USC 101", "$600", "$750")
+    assert NOTE_EDIT_REVIEW_REASON in op["note"]
 
 
 def test_main_era_misdirected_payload_is_review_only(main_era):
@@ -470,17 +476,29 @@ def test_code_header_amended_by_a_note_is_review_only():
         'and inserting "$750".\n'
     )
     (block,) = parse_bill_amendments(text)
-    assert block.target == "26 USC 32 note"
-    assert all(is_session_law_note(op.target) for op in block.operations)
+    assert block.target == "26 USC 32"
+    assert [op.target for op in block.operations] == [block.target]
+    assert block.review_target == "26 USC 32 note"
+    assert block.scope_review == NOTE_EDIT_REVIEW_REASON
 
 
-@pytest.mark.parametrize("qualifier", [" (a b)", " ()", " (unfinished", "(IV 2A)"])
-def test_malformed_subdivision_is_refused_not_widened(qualifier):
+@pytest.mark.parametrize(
+    ("qualifier", "target"),
+    [
+        (" (a b)", "26 USC 32"),
+        (" ()", "26 USC 32"),
+        (" (unfinished", "26 USC 32"),
+        ("(IV 2A)", "26 USC 32(IV 2A)"),
+    ],
+)
+def test_malformed_subdivision_is_marked_for_review(qualifier, target):
     text = f'Section 32{qualifier} of the Internal Revenue Code of 1986 is amended by striking "$1".'
     (block,) = parse_bill_amendments(text)
-    assert block.target.startswith("unresolved:32")
-    assert block.operations == []
-    assert MALFORMED_SUBDIVISION in block.parse_warnings
+    assert block.target == target
+    assert [(op.target, op.kind, op.needle) for op in block.operations] == [
+        (target, "strike", "$1")
+    ]
+    assert block.scope_review == MALFORMED_SUBDIVISION
 
 
 @pytest.mark.parametrize(

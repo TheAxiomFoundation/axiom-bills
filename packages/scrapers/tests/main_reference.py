@@ -86,8 +86,13 @@ def load_main_common(scratch: Path) -> SimpleNamespace | None:
                 "amendment_blocks",
                 "corpus_client",
                 "diff_precompute",
+                "encode_queue",
+                "reconcile_llm",
                 "reencoder",
+                "section_preservation",
+                "supabase_sync",
                 "variants",
+                "variants_llm",
             )
         }
     finally:

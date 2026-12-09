@@ -65,7 +65,7 @@ def test_lookup_provision_misses_in_sparse_cache(conn, path, citation):
     assert result.startswith('No provision matching "26 USC 32"')
 
 
-def test_lookup_provision_prefers_exact_canonical_path(conn):
+def test_codified_lookup_keeps_main_path_fallback(conn):
     _cache_provision(
         conn, "us/statute/26/32", "Section 32 of the IRC", "Requested section"
     )
@@ -73,22 +73,22 @@ def test_lookup_provision_prefers_exact_canonical_path(conn):
     result = _execute_lookup(
         conn, None, "lookup_provision", {"citation": "26 U.S.C. 32"}
     )
-    assert "Requested section" in result
+    assert result.startswith("No provision matching")
     result = _execute_lookup(
         conn, None, "lookup_provision", {"citation": "26 U.S.C. 32(b)"}
     )
     assert "Requested section" in result
 
 
-def test_resolve_provision_prefers_closest_path_over_display_alias(conn):
+def test_codified_lookup_keeps_main_display_match_precedence(conn):
     _cache_provision(conn, "us/statute/26/32", "26 USC 32(a)(1)", "Whole section body")
     _cache_provision(
         conn, "us/statute/26/32/a", "26 USC 32(a)", "Closer subsection body"
     )
-    assert "Closer subsection body" in _resolve_provision(conn, "26 USC 32(a)(1)")
+    assert "Whole section body" in _resolve_provision(conn, "26 USC 32(a)(1)")
 
     _cache_provision(conn, "us/statute/26/32/a/1", "Clause 1", "Exact clause body")
-    assert "Exact clause body" in _resolve_provision(conn, "26 USC 32(a)(1)")
+    assert "Whole section body" in _resolve_provision(conn, "26 USC 32(a)(1)")
 
 
 def test_resolve_provision_refuses_wrong_path_with_matching_display_citation(conn):
@@ -97,6 +97,8 @@ def test_resolve_provision_refuses_wrong_path_with_matching_display_citation(con
     assert _resolve_provision(conn, query).startswith("No provision matching")
 
     _cache_provision(conn, "us/statute/26/32", "26 USC 32", "Containing provision")
+    assert _resolve_provision(conn, query).startswith("No provision matching")
+    conn.execute("DELETE FROM corpus_provisions WHERE citation_path='us/statute/26/32/b'")
     assert "Containing provision" in _resolve_provision(conn, query)
 
 
@@ -429,9 +431,13 @@ def test_resolve_provision_finds_uppercase_note_path_and_preserves_subdivision_c
 def test_lookup_rules_accepts_hyphenated_section_citation(conn):
     _index_encoding(conn, "statutes/42/300hh-14/b.yaml")
     result = _execute_lookup(
-        conn, None, "lookup_rules", {"citation": "42 U.S.C. § 300hh-14 (b)"}
+        conn, None, "lookup_rules", {"citation": "42 U.S.C. § 300hh-14(b)"}
     )
     assert [entry["citation"] for entry in json.loads(result)] == ["42 USC 300hh-14(b)"]
+    result = _execute_lookup(
+        conn, None, "lookup_rules", {"citation": "42 U.S.C. § 300hh-14 (b)"}
+    )
+    assert result.startswith("No encoded RuleSpec file matching")
 
 
 @pytest.mark.parametrize(

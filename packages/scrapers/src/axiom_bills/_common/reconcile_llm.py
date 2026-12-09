@@ -41,6 +41,7 @@ from .citation_scope import (
     has_invalid_subdivisions,
     is_session_law_note,
     normalize_citation,
+    normalize_indexed_citation,
 )
 from .corpus_client import (
     _parent_paths,
@@ -51,8 +52,11 @@ from .corpus_client import (
 )
 from .db import DEFAULT_DB
 from .encodings import find_related_encodings, parse_citation_from_path
+from .reencoder import RULE_ATOM_SCOPE_REVIEW
 from .reencoder_llm import DEFAULT_MODEL
-from .section_preservation import read_stored_payload, variant_scope_needs_review
+from .section_preservation import (
+    read_stored_payload, section_rulespec_needs_review, variant_scope_needs_review,
+)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -281,6 +285,42 @@ def _cached_provision_citation(row: sqlite3.Row) -> str:
     return f"{title} USC {section}" + "".join(f"({label})" for label in subsections)
 
 
+def _indexed_provision(conn: sqlite3.Connection, c: str) -> sqlite3.Row | None:
+    """Use main's codified cache selection before checking scope."""
+    row = conn.execute(
+        """
+        SELECT citation, citation_path, jurisdiction, doc_type, heading, body
+          FROM corpus_provisions
+         WHERE citation = ? OR citation_path = ?
+        """, (c, c),
+    ).fetchone()
+    if row is None:
+        row = conn.execute(
+            """
+            SELECT citation, citation_path, jurisdiction, doc_type, heading, body
+              FROM corpus_provisions
+             WHERE ? LIKE citation || '%' OR citation LIKE ? || '%'
+             ORDER BY length(citation) DESC LIMIT 1
+            """, (c, c),
+        ).fetchone()
+    if row is None:
+        # corpus_client-style parent fallback on citation_path: the
+        # corpus often stores body text at section granularity, and the
+        # path form sidesteps any residual citation-string drift.
+        path = citation_to_path(c)
+        for try_path in ([path, *_parent_paths(path)] if path else []):
+            row = conn.execute(
+                """
+                SELECT citation, citation_path, jurisdiction, doc_type, heading, body
+                  FROM corpus_provisions
+                 WHERE citation_path = ?
+                """, (try_path,),
+            ).fetchone()
+            if row is not None:
+                break
+    return row
+
+
 def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     # Stored citations are normalized at ingestion; the LLM's aren't
     # ('26 U.S.C. 32', 'IRC section 32') — un-normalized comparisons
@@ -288,15 +328,25 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     raw = (citation or "").strip()
     if not raw:
         return "No citation given."
-    # A path is an opaque corpus key. For legal citations, validate the
-    # raw labels before normalization can erase e.g. the section sign in
-    # note(b§), turning an invalid target into a different, valid one.
-    explicit_path = raw.startswith("us/")
-    if not explicit_path and has_invalid_subdivisions(raw):
+    note_query = is_session_law_note(raw)
+    if not note_query and not is_corpus_note_path(raw):
+        citation = normalize_indexed_citation(raw)
+        row = _indexed_provision(conn, citation)
+        if row is not None:
+            path = citation_to_path(citation)
+            matched = row["citation_path"]
+            display = _cached_provision_citation(row)
+            if (not is_corpus_note_path(matched) and not is_session_law_note(display)
+                    and (not path or matched in (path, *_parent_paths(path)))):
+                return f"{display} — {row['heading'] or ''}:\n{_truncate(row['body'] or '')}"
+        return (f'No provision matching "{normalize_citation(raw)}" is in the local corpus cache. '
+                "Treat as a limitation; do not guess its content.")
+
+    # For a note citation, validate raw labels before normalization.
+    if note_query and has_invalid_subdivisions(raw):
         return (f'No provision matching "{raw}" is in the local corpus cache. '
                 "Invalid subdivision; do not guess its content.")
-    c = raw if explicit_path else normalize_citation(raw)
-    note_query = is_session_law_note(c)
+    c = normalize_citation(raw) if note_query else raw
     note_base, _, note_tail = c.partition(" note")
     path = citation_to_path(c)
     paths = [
@@ -330,24 +380,13 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     for row in rows:
         cached_citation = row["citation"]
         cached_path = row["citation_path"]
-        if explicit_path and cached_path != c:
-            continue
         if note_query:
             if not corpus_path_matches_note(c, cached_path):
                 continue
             if cached_path not in paths and normalize_citation(cached_citation) != c:
                 continue
-        elif is_corpus_note_path(cached_path):
-            if cached_path != c:
-                continue
-        else:
-            # A display label cannot make a different corpus namespace or
-            # a sibling path into proof of a known, mappable legal citation.
-            if path and cached_path not in paths:
-                continue
-            cached_citation = _cached_provision_citation(row)
-            if is_session_law_note(cached_citation):
-                continue
+        elif cached_path != c:
+            continue
         heading = row["heading"] or ""
         return f"{cached_citation} — {heading}:\n{_truncate(row['body'] or '')}"
     return (
@@ -414,7 +453,8 @@ def _encoding_payload(
                     and "no such column" not in str(exc)):
                 raise
             v = None
-        if v is not None and not _variant_evidence_needs_review(conn, bill_id, enc):
+        if (v is not None and RULE_ATOM_SCOPE_REVIEW not in (v["note"] or "")
+                and not _variant_evidence_needs_review(conn, bill_id, enc)):
             payload["bill_variant"] = {
                 "tier": v["tier"], "note": v["note"],
                 "proposed_by": v["proposed_by"],
@@ -446,12 +486,11 @@ def _resolve_rules(conn: sqlite3.Connection, bill_id: str | None,
     raw = (citation or "").strip()
     if not raw:
         return "No citation given."
-    explicit_path = raw.endswith(".yaml")
-    if not explicit_path and has_invalid_subdivisions(raw):
+    review_only = is_session_law_note(raw)
+    if review_only and has_invalid_subdivisions(raw):
         return (f'No encoded RuleSpec file matching "{raw}" is indexed. '
                 "Invalid subdivision; treat as not encoded rather than guessing.")
-    c = raw if explicit_path else normalize_citation(raw)
-    review_only = is_session_law_note(c)
+    c = normalize_citation(raw) if review_only else normalize_indexed_citation(raw)
     # Recognize note file identities (including legacy aliases) for review.
     # Code and CFR lookups keep the original whole-file query and payload.
     enc_rows = find_related_encodings(conn, c) if review_only else conn.execute(
@@ -746,10 +785,15 @@ def candidate_sections(diffs: dict | None) -> list[dict]:
     """
     merged: dict[str, dict] = {}
     order: list[str] = []
-    for section in (diffs or {}).get("sections", []):
+    sections = (diffs or {}).get("sections", [])
+    review_citations = {
+        s.get("citation") for s in sections if section_rulespec_needs_review(diffs, s)
+    }
+    for section in sections:
         applied = section.get("applied_ops") or []
         unapplied = section.get("unapplied_ops") or []
-        if not (section.get("encoding") and (applied or unapplied)):
+        if (not (section.get("encoding") and (applied or unapplied))
+                or section.get("citation") in review_citations):
             continue
         citation = section["citation"]
         base = merged.get(citation)
@@ -760,8 +804,6 @@ def candidate_sections(diffs: dict | None) -> list[dict]:
             merged[citation] = base
             order.append(citation)
             continue
-        if reason := section.get("scope_review"):
-            base["scope_review"] = reason
         for op in applied:
             moved = dict(op)
             moved.setdefault(
@@ -880,7 +922,6 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
     for section in candidate_sections(diffs):
         counts["sections"] += 1
         citation = section["citation"]
-        review_only = bool(section.get("scope_review") or is_session_law_note(citation))
         fingerprint = section_fingerprint(section)
         existing = conn.execute(
             """
@@ -910,9 +951,7 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             ).fetchone()
             encoded_model_json = (
                 _truncate(json.dumps(
-                    _encoding_payload(
-                        conn, enc, bill_id, review_only=review_only,
-                    ), indent=2), 8000)
+                    _encoding_payload(conn, enc, bill_id), indent=2), 8000)
                 if enc is not None else
                 f"(rules for {file_path} are not indexed locally — use "
                 "lookup_rules for related files)"
@@ -922,14 +961,14 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
                 client, conn, bill_id,
                 system=_bill_analyst_system(),
                 user=_bill_analyst_user(bill_number, section),
-                model=used_model, review_only=review_only,
+                model=used_model,
             )
             model_verdict = _run_analyst(
                 client, conn, bill_id,
                 system=_model_analyst_system(),
                 user=_model_analyst_user(bill_number, section,
                                          encoded_model_json),
-                model=used_model, review_only=review_only,
+                model=used_model,
             ) if bill_verdict is not None else None
 
             if bill_verdict is None or model_verdict is None:

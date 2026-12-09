@@ -647,6 +647,7 @@ def bill_diffs(bill_id: str) -> dict:
         is_note_edit_target,
         parse_bill_amendments,
     )
+    from axiom_bills._common.diff_precompute import _add_review_metadata
 
     def _encoding_for(citation: str) -> dict | None:
         rows = query(
@@ -697,11 +698,14 @@ def bill_diffs(bill_id: str) -> dict:
         note_block = is_note_edit_target(target)
         if (prov is None or not is_compatible_provision(target, prov)
                 or (not note_block and not prov.body)):
-            sections.append(_unmatched_section(
+            section = _unmatched_section(
                 target, encoding,
                 parse_warnings=block.parse_warnings,
                 operations=block.operations,
                 block_raw=block.raw,
+            )
+            sections.append(_add_review_metadata(
+                section, block, db_path=DB_PATH, fetch=fetch_corpus,
             ))
             continue
 
@@ -726,11 +730,11 @@ def bill_diffs(bill_id: str) -> dict:
         after_norm = normalize_legal_text(after) if prov.body is not None else None
         diff = unified_diff(before_norm, after_norm) if applied_result.applied else []
 
-        sections.append({
+        section = {
             "citation": target,
             "in_corpus": True,
             "exact_corpus_match": exact_match,
-            "sliced_subsection": not exact_match and not note_block,
+            "sliced_subsection": not exact_match and not note_block and not block.scope_review,
             "matched_corpus_path": prov.citation_path,
             "heading": prov.heading,
             "citation_path": prov.citation_path,
@@ -746,7 +750,10 @@ def bill_diffs(bill_id: str) -> dict:
             "encoding":      encoding,
             "axiom_url":     f"{AXIOM_APP_URL}/{prov.citation_path}",
             "source_url":    prov.source_url,
-        })
+        }
+        sections.append(_add_review_metadata(
+            section, block, db_path=DB_PATH, fetch=fetch_corpus,
+        ))
 
     # Tail: citations that aren't tied to any amendment block. These
     # are typically cross-references in the bill's prose. We show them
@@ -792,6 +799,16 @@ def _unmatched_section(citation: str, encoding: dict | None, *,
     from axiom_bills._common.citation_scope import NOTE_EDIT_REVIEW_REASON
 
     note_block = is_note_edit_target(citation)
+    unapplied = []
+    for operation in operations or []:
+        op = _op_dict(operation)
+        reason = op.get("scope_review")
+        if note_block or is_note_edit_target(operation.target):
+            reason = reason or NOTE_EDIT_REVIEW_REASON
+        if reason:
+            op.update(scope_review=reason, note=reason)
+        unapplied.append(op)
+
     return {
         "citation": citation,
         "in_corpus": False,
@@ -804,11 +821,7 @@ def _unmatched_section(citation: str, encoding: dict | None, *,
         "applied_text": None,
         "diff": [],
         "applied_ops": [],
-        "unapplied_ops": [
-            {**_op_dict(o), "note": NOTE_EDIT_REVIEW_REASON}
-            if note_block or is_note_edit_target(o.target) else _op_dict(o)
-            for o in (operations or [])
-        ],
+        "unapplied_ops": unapplied,
         "parse_warnings": parse_warnings or [],
         "block_raw": block_raw[:1200] if block_raw else None,
         "has_rulespec": bool(encoding),
@@ -819,7 +832,7 @@ def _unmatched_section(citation: str, encoding: dict | None, *,
 
 
 def _op_dict(op) -> dict:
-    return {
+    data = {
         "kind":   getattr(op, "kind", ""),
         "target": getattr(op, "target", ""),
         "needle": getattr(op, "needle", ""),
@@ -829,6 +842,9 @@ def _op_dict(op) -> dict:
         "scope_source": getattr(op, "scope_source", ""),
         "raw":    getattr(op, "raw", ""),
     }
+    if reason := getattr(op, "scope_review", None):
+        data["scope_review"] = reason
+    return data
 
 
 @app.get("/bills/{bill_id}/affected-encodings")

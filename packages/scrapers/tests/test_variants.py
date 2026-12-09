@@ -243,7 +243,7 @@ def test_current_auto_patch_is_refreshed_when_indexed_scope_changes(conn):
         "UPDATE encoded_rule_atoms SET corpus_citation_path='us/session-law/117-2/9621'"
     )
 
-    assert compute_for_bill(conn, "b1")["no_op"] == 1
+    assert compute_for_bill(conn, "b1")["structural"] == 1
 
     variant = _variant(conn)
     assert variant["source_ops_fingerprint"] == before["source_ops_fingerprint"]
@@ -255,12 +255,12 @@ def test_unchanged_inputs_never_gain_an_automatic_substitution(conn):
     """Main keeps the stored row while the fingerprint holds; so does this branch.
 
     A later index change that would now allow a patch is not a bill change.
-    The stored no-op stays until the inputs move.
+    The stored review row stays until the inputs move.
     """
     conn.execute(
         "UPDATE encoded_rule_atoms SET corpus_citation_path='us/session-law/117-2/9621'"
     )
-    assert compute_for_bill(conn, "b1")["no_op"] == 1
+    assert compute_for_bill(conn, "b1")["structural"] == 1
     before = dict(_variant(conn))
     conn.execute("UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/a'")
 
@@ -268,7 +268,7 @@ def test_unchanged_inputs_never_gain_an_automatic_substitution(conn):
     assert dict(_variant(conn)) == before
 
 
-def test_auto_patch_refreshes_yaml_and_summary_when_codified_atom_leaves_scope(conn, tmp_path):
+def test_whole_file_patch_is_withdrawn_when_codified_atom_leaves_scope(conn, tmp_path):
     baseline_yaml = BASELINE_YAML.replace(
         "The credit is $600.", "The credit is $600 and the maximum is $700."
     )
@@ -295,20 +295,22 @@ def test_auto_patch_refreshes_yaml_and_summary_when_codified_atom_leaves_scope(c
         "UPDATE encoded_rule_atoms SET corpus_citation_path='us/statute/26/32/b' WHERE id='a2'"
     )
     conn.execute("UPDATE bills SET current_status_at='2027-01-01' WHERE id='b1'")
-    assert compute_for_bill(conn, "b1")["substitution"] == 1
+    assert compute_for_bill(conn, "b1")["structural"] == 1
     updated = _variant(conn)
     assert updated["id"] == before["id"]
     assert updated["source_ops_fingerprint"] == before["source_ops_fingerprint"]
     assert updated["effective_from"] == before["effective_from"]
-    assert updated["patched_rule_names"] == before["patched_rule_names"]
-    assert updated["diff_summary"] == "$600 → $750"
-    assert "850" not in updated["patched_yaml"]
+    assert updated["patched_rule_names"] == "[]"
+    assert updated["diff_summary"] is None
+    assert updated["patched_yaml"] is None
+    assert updated["proposed_by"] is None
+    assert "proof for a matched atom requires review" in updated["note"]
     assert compute_for_bill(conn, "b1")["unchanged"] == 1
 
     conn.execute("DELETE FROM rule_variants")
     conn.execute("UPDATE bills SET current_status_at='2026-06-01' WHERE id='b1'")
-    assert compute_for_bill(conn, "b1")["substitution"] == 1
-    assert updated["patched_yaml"] == _variant(conn)["patched_yaml"]
+    assert compute_for_bill(conn, "b1")["structural"] == 1
+    assert _variant(conn)["patched_yaml"] is None
 
 
 def _set_note_encoding(conn, tmp_path):
@@ -375,7 +377,7 @@ def test_direct_historical_note_strike_is_not_verified_applied_input(conn, tmp_p
     v = _variant(conn)
     assert v["tier"] == "structural"
     assert v["patched_yaml"] is None
-    assert "no verified applied corpus edit" in v["note"]
+    assert "no verified applied corpus edit" in v["note"].lower()
 
     # The legacy applied flag did not confer proof: the proposal sees the
     # same inputs as an explicitly unapplied instruction.

@@ -16,6 +16,7 @@ from axiom_bills._common.amendment_blocks import (
     parse_bill_amendments,
 )
 from axiom_bills._common.amendments import slice_subsection
+from axiom_bills._common.citation_scope import NOTE_EDIT_REVIEW_REASON
 
 
 SECTION_213 = (
@@ -52,33 +53,41 @@ def test_apply_strike_insert_to_subsection():
 
 
 @pytest.mark.parametrize(
-    "bill, body_is_exact",
+    "bill, body_is_exact, target, review_target",
     [
         (
             "Paragraph (1) of section 101 of the Example Act (26 U.S.C. 32 note) "
             "is amended by striking ``old rate''.",
             False,
+            "26 USC 32",
+            "26 USC 32 note(1)",
         ),
         (
             "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
             "    (1) in paragraph (1), by striking ``old rate''.",
             True,
+            "26 USC 32(1)",
+            "26 USC 32 note",
         ),
     ],
     ids=("ancestor-block", "nested-operation"),
 )
-def test_note_level_strike_does_not_apply_to_paragraphs_under_subsections(bill, body_is_exact):
+def test_note_level_strike_does_not_apply_to_paragraphs_under_subsections(
+    bill, body_is_exact, target, review_target,
+):
     body = (
         "(a) First subsection.—(1) The old rate applies.\n\n"
         "(b) Second subsection.—(1) The old rate applies."
     )
     (block,) = parse_bill_amendments(bill)
-    assert [op.target for op in block.operations] == ["26 USC 32 note(1)"]
+    (op,) = block.operations
+    assert op.target == target
+    assert block.review_target == review_target
 
     result = apply_block(block, body, _slice, body_is_exact=body_is_exact)
 
     assert result.applied == []
-    assert len(result.unapplied) == 1
+    assert result.unapplied == [(op, NOTE_EDIT_REVIEW_REASON)]
     assert result.before_text == result.after_text == body
 
 
@@ -91,14 +100,15 @@ def test_child_note_strike_without_located_scope_leaves_sibling_intact(verb):
     )
     body = "(a) This is the first subsection.\n\n(b) Existing amount is $600."
     (block,) = parse_bill_amendments(bill)
-    assert [op.target for op in block.operations] == ["26 USC 32 note(a)(1)"]
+    (op,) = block.operations
+    assert op.target == "26 USC 32(a)(1)"
+    assert block.review_target == "26 USC 32 note"
 
     result = apply_block(block, body, _slice)
 
     assert result.applied == []
-    assert len(result.unapplied) == 1
-    assert "note edits are review-only" in result.unapplied[0][1]
-    assert result.after_text == body
+    assert result.unapplied == [(op, NOTE_EDIT_REVIEW_REASON)]
+    assert result.before_text == result.after_text == body
 
 
 @pytest.mark.parametrize("sibling", ["b-1", "aa", "2A"])
@@ -113,14 +123,18 @@ def test_note_marker_fallback_is_disabled_for_sibling_boundaries(monkeypatch, si
             "Section 101 of the Example Act (26 U.S.C. 32 note(a)(1)) "
             "is amended by striking ``old rate''."
         )
+        target, review_target = "unscoped:101", "26 USC 32 note(a)(1)"
     else:
         bill = (
             "Section 101 of the Example Act (26 U.S.C. 32 note) is amended--\n"
             "    (1) in subsection (a)--\n"
             "        (A) in paragraph (1), by striking ``old rate''."
         )
+        target, review_target = "26 USC 32(a)(1)", "26 USC 32 note"
     (block,) = parse_bill_amendments(bill)
-    assert [op.target for op in block.operations] == ["26 USC 32 note(a)(1)"]
+    (op,) = block.operations
+    assert op.target == target
+    assert block.review_target == review_target
 
     calls = []
 
@@ -132,13 +146,18 @@ def test_note_marker_fallback_is_disabled_for_sibling_boundaries(monkeypatch, si
         sliced, offsets = spy(body, citation)
         return (sliced, offsets) if sliced and offsets else None
 
+    def resolve(citation):
+        calls.append(citation)
+        return "The old rate applies."
+
     monkeypatch.setattr(amendment_blocks, "_slice_for", spy_op)
-    result = apply_block(block, body, spy, body_is_exact=route == "nested-operation")
+    result = apply_block(
+        block, body, spy, resolve_scope=resolve, body_is_exact=route == "nested-operation",
+    )
 
     assert result.applied == []
     assert result.before_text == result.after_text == body
-    assert len(result.unapplied) == 1
-    assert result.unapplied[0][1]
+    assert result.unapplied == [(op, NOTE_EDIT_REVIEW_REASON)]
     assert result.notes
     assert not calls
 

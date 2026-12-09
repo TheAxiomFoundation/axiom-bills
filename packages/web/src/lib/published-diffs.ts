@@ -49,12 +49,10 @@ export function readPublishedDiffs(diffs: BillDiffs | null | undefined): BillDif
   };
 }
 
-// Tabs only for sections where we have *something* to show: corpus text,
-// an encoding (shown or withheld), or a review reason the sync verifier
-// recorded. Unchecked snapshots never carry a review reason, so they get
-// exactly main's tabs, without applied deltas or RuleSpec links.
+// Keep the original tab eligibility: corpus text or an encoding match.
+// The publication gate can withhold the encoding while retaining its tab.
 export function diffTabCandidates(sections: BillDiffSection[]): BillDiffSection[] {
-  return sections.filter((s) => s.in_corpus || s.encoding || s.rulespec_withheld || s.scope_review);
+  return sections.filter((s) => s.in_corpus || s.encoding || s.rulespec_withheld);
 }
 
 // A "touched" section has amendment language we detected (applied or

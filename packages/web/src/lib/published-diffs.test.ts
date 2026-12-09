@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import mainEraJson from "./__fixtures__/main-era-payloads.json";
+import reviewedMalformed from "./__fixtures__/reviewed-malformed-amendment.json";
 import type { BillDiffSection, BillDiffs } from "./api";
+import { diffTabStatus } from "./diff-status";
 import {
   canReadPublishedVariants,
   diffTabCandidates,
@@ -97,6 +99,46 @@ describe("readPublishedDiffs", () => {
     expect(result.unapplied_ops[0].note).toBe(reason);
     expect(canReadPublishedVariants({ ...checked, sections: [...checked.sections, section] }))
       .toBe(false);
+  });
+
+  it("shows the refused instruction and withholds variants after a malformed amendment", () => {
+    // Case 11's instruction and tab fields from the checked sync publication.
+    const published = readPublishedDiffs({
+      ...reviewedMalformed,
+      sections: reviewedMalformed.sections.map((fields) => ({
+        ...section,
+        ...fields,
+      })) as BillDiffSection[],
+    });
+
+    expect(tabs(published.sections).shown).toEqual(["26 USC 32(a)", "26 USC 32"]);
+    expect(canReadPublishedVariants(published)).toBe(false);
+    const [, refused] = published.sections;
+    expect(diffTabStatus(refused)).toEqual({ tone: "unapplied", label: "not applied" });
+    expect(refused.applied_ops).toEqual([]);
+    expect(refused.unapplied_ops).toEqual([{
+      kind: "strike-insert",
+      target: "26 USC 32",
+      needle: "Reserved",
+      payload: "Kept",
+      raw: 'by striking "Reserved" and inserting "Kept"',
+      note: "malformed subdivision in amendment header",
+    }]);
+  });
+
+  it("keeps main's tab eligibility for reviewed sections without corpus text", () => {
+    const withoutCorpus = {
+      ...section,
+      in_corpus: false,
+      scope_review: "malformed subdivision in amendment header",
+    };
+    const [withoutMatch, withheldEncoding] = readPublishedDiffs({
+      scope_checked: true,
+      sections: [withoutCorpus, { ...withoutCorpus, rulespec_withheld: true }],
+    }).sections;
+
+    expect(diffTabCandidates([withoutMatch])).toEqual([]);
+    expect(diffTabCandidates([withheldEncoding])).toEqual([withheldEncoding]);
   });
 });
 

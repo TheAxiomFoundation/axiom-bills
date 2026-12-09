@@ -31,12 +31,18 @@ def test_cfr_path_has_no_dotted_segment():
 @pytest.mark.parametrize("citation", [
     "26 USC 33 note(b/1)",
     "26 USC 33(b/1) note",
-    "26 USC 33(b/1)",
-    "7 CFR 273.3(b/1)",
     "26 USC 33 note(b§)",
 ])
-def test_corpus_path_rejects_invalid_subdivision(citation):
+def test_note_path_rejects_invalid_subdivision(citation):
     assert citation_to_path(citation) is None
+
+
+@pytest.mark.parametrize(("citation", "path"), [
+    ("26 USC 33(b/1)", "us/statute/26/33/b/1"),
+    ("7 CFR 273.3(b/1)", "us/regulation/7/273/3/b/1"),
+])
+def test_codified_path_keeps_main_mapping(citation, path):
+    assert citation_to_path(citation) == path
 
 
 def test_corpus_path_preserves_valid_subdivision_labels():

@@ -82,6 +82,7 @@ class Op:
     # 'sliced' so a heuristic scope is never mistaken for a verified one.
     scope_source: str = ""
     scope_path: str | None = None
+    scope_review: str | None = None
 
 
 @dataclass
@@ -90,6 +91,8 @@ class AmendmentBlock:
     operations: list[Op] = field(default_factory=list)
     raw: str = ""
     parse_warnings: list[str] = field(default_factory=list)
+    scope_review: str | None = None
+    review_target: str | None = None
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -1299,17 +1302,15 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
 #
 # Header finding, block order and bounds, label parsing, and title,
 # chain, "such title" and "such Code" resolution above are main's.
-# The passes below only take operations away from what main applies:
+# The passes below retain every target and instruction in main's order.
 #
-# 1. A header that cites a session-law note anywhere keeps its
-#    operations only under the cited note, where apply_op records them
-#    for review, or else it is left unresolved. It never keeps a Code,
-#    chain or context target.
+# 1. A header that cites a session-law note marks its instructions for
+#    review. When the header identifies the note, record it separately.
 # 2. A header that names no title or Code itself (it reads a chain,
 #    "such title", "such Code" or the bill's context) and follows a
-#    note header is left unresolved: its context may come from the note.
-# 3. A subdivision-shaped parenthetical that main could not attach to
-#    the section number is refused rather than widened to the section.
+#    note header is marked for review: its context may come from the note.
+# 3. An empty, unterminated or multi-label parenthetical immediately
+#    after the section number marks the instructions for review.
 
 NOTE_HEADER_UNRESOLVED = (
     "note citation in amendment header has no resolvable note target; "
@@ -1553,10 +1554,17 @@ def _note_target_for_header(bill_text: str, m: re.Match[str], warnings: list[str
     return target if target and is_session_law_note(target) else None
 
 
-def _retarget(op: Op, old: str, new: str) -> Op:
-    """Move an operation main parsed under `old` to the same place under `new`."""
-    rest = op.target[len(old):] if op.target.startswith(old) else ""
-    return replace(op, target=new + rest if rest.startswith("(") or not rest else new)
+def _mark_for_review(
+    block: AmendmentBlock, reason: str, *, review_target: str | None = None,
+    warnings: list[str] | None = None,
+) -> AmendmentBlock:
+    return replace(
+        block,
+        operations=[replace(op, scope_review=reason) for op in block.operations],
+        parse_warnings=[*(block.parse_warnings if warnings is None else warnings), reason],
+        scope_review=reason,
+        review_target=review_target,
+    )
 
 
 def _gate_main_blocks(
@@ -1569,22 +1577,12 @@ def _gate_main_blocks(
         if not (_NOTE_PHRASE_RE.search(m.group("header")) or is_note_edit_target(block.target)):
             continue
         note_headers.append((m.start(), index))
-        if sect.startswith("wholeact"):
-            continue
         warnings = list(block.parse_warnings)
-        note = _note_target_for_header(bill_text, m, warnings)
-        if note is None:
-            gated[index] = AmendmentBlock(
-                target=f"unresolved:{sect}", raw=block.raw,
-                parse_warnings=[*warnings, NOTE_HEADER_UNRESOLVED],
-            )
-        else:
-            gated[index] = AmendmentBlock(
-                target=note,
-                operations=[_retarget(op, block.target, note) for op in block.operations],
-                raw=block.raw,
-                parse_warnings=[*warnings, NOTE_EDIT_REVIEW_REASON],
-            )
+        note = None if sect.startswith("wholeact") else _note_target_for_header(bill_text, m, warnings)
+        gated[index] = _mark_for_review(
+            block, NOTE_EDIT_REVIEW_REASON if note else NOTE_HEADER_UNRESOLVED,
+            review_target=note, warnings=warnings,
+        )
 
     first_start = min((start for start, _ in note_headers), default=None)
     first_index = min((index for _, index in note_headers), default=None)
@@ -1600,10 +1598,7 @@ def _gate_main_blocks(
             reason = MALFORMED_SUBDIVISION
         else:
             continue
-        gated[index] = AmendmentBlock(
-            target=f"unresolved:{sect}", raw=block.raw,
-            parse_warnings=[*block.parse_warnings, reason],
-        )
+        gated[index] = _mark_for_review(block, reason)
     return gated
 
 
@@ -1724,9 +1719,12 @@ def apply_op(op: Op, body: str, block_target: str, *,
     prior_scope_path = op.scope_path
     op.scope_source = ""
     op.scope_path = None
+    if op.scope_review:
+        return body, False, op.scope_review
     if (is_note_edit_target(op.target) or is_note_edit_target(block_target)
             or is_corpus_note_path(body_scope_path or "")
             or is_corpus_note_path(prior_scope_path or "")):
+        op.scope_review = NOTE_EDIT_REVIEW_REASON
         return body, False, NOTE_EDIT_REVIEW_REASON
 
     sub_offsets: tuple[int, int] | None = None
@@ -1855,7 +1853,7 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
     note_block = is_note_edit_target(block.target) or is_corpus_note_path(body_scope_path or "")
     block_scope_source = "block" if body_is_exact else "ancestor"
     block_scope_path = (body_scope_path or block_path) if body_is_exact else None
-    if body_is_exact or note_block:
+    if body_is_exact or note_block or block.scope_review:
         block_slice = corpus_body
     else:
         span = _corpus_span(block.target, corpus_body, resolve_scope)
@@ -1889,7 +1887,6 @@ def apply_block(block: AmendmentBlock, corpus_body: str,
         new_current, ok, note = apply_op(
             op, current, block.target,
             resolve_scope=resolve_scope, body_is_exact=block_scope_source != "ancestor",
-            block_scope_source=block_scope_source,
             body_scope_path=body_scope_path if note_block else block_scope_path,
         )
         if ok:

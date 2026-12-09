@@ -31,6 +31,7 @@ from .citation_scope import (
     RELATED_CITATIONS_SQL,
     is_session_law_note,
     normalize_citation,
+    normalize_indexed_citation,
     related_citations,
 )
 from .citations import NUMBERED_SECTION_PATTERN
@@ -214,7 +215,10 @@ def _index_rules(conn, encoding_id: str, yaml_doc: dict,
         # ('20 U.S.C. 1070a' vs '20 USC 1070a'), and a raw source in the
         # DB silently fails every downstream prefix comparison.
         raw_source = rule.get("source") or ""
-        source = normalize_citation(raw_source)
+        source = (
+            normalize_citation(raw_source) if is_session_law_note(raw_source)
+            else normalize_indexed_citation(raw_source)
+        )
         # Only statute/regulation files must cite statutorily — policy
         # files legitimately cite agency documents (Rev. Proc., guides).
         if source and file_kind in ("statute", "regulation") \

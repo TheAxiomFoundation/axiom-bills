@@ -36,7 +36,7 @@ from .citation_scope import (
     NOTE_EDIT_REVIEW_REASON,
     is_session_law_note,
     normalize_citation,
-    op_affects_encoding,
+    op_affects_indexed_encoding,
 )
 from .corpus_client import (
     citation_to_path, corpus_path_aliases, corpus_path_matches_note, is_corpus_note_path,
@@ -81,8 +81,9 @@ def touch_flags(sections: list[dict]) -> tuple[bool, bool, bool]:
     every redesignate) — excluding them made such bills silently
     invisible to the re-encode trigger.
     """
+    payload = {"sections": sections}
     touches_rulespec = any(
-        s.get("encoding") and (s.get("applied_ops") or s.get("unapplied_ops"))
+        s.get("encoding") and _all_ops(s) and not section_rulespec_needs_review(payload, s)
         for s in sections
     )
     touches_corpus = any(
@@ -92,7 +93,9 @@ def touch_flags(sections: list[dict]) -> tuple[bool, bool, bool]:
     )
     # Amends inside an encoded program area but no existing rule file
     # is affected → new provision → encoder backlog.
-    needs_new_encoding = any(s.get("encoding_backlog") for s in sections)
+    needs_new_encoding = any(
+        s.get("encoding_backlog") and not s.get("scope_review") for s in sections
+    )
     return bool(touches_corpus), bool(touches_rulespec), bool(needs_new_encoding)
 
 
@@ -107,9 +110,13 @@ def _all_ops(section: dict) -> list[dict]:
     return (section.get("applied_ops") or []) + (section.get("unapplied_ops") or [])
 
 
+def _preservation_citation(citation: str) -> str:
+    return normalize_citation(citation) if is_session_law_note(citation) else citation
+
+
 def _op_keys(section: dict) -> list[tuple[str, ...]]:
     return sorted(
-        (normalize_citation(op.get("target") or ""),
+        (_preservation_citation(str(op.get("target") or "").strip()),
          *(str(op.get(field) or "").strip() for field in _OP_PARSE_FIELDS))
         for op in _all_ops(section)
     )
@@ -133,7 +140,7 @@ def _same_instruction(fresh: dict, stored: dict, *, same_bill_text: bool) -> boo
 
 
 def _instruction_scope(section: str, op: dict) -> tuple[str, str]:
-    return normalize_citation(section), normalize_citation(op.get("target") or section)
+    return _preservation_citation(section), _preservation_citation(op.get("target") or section)
 
 
 def _instruction_key(op: dict) -> tuple:
@@ -180,6 +187,42 @@ def bill_text_at_sha(conn: sqlite3.Connection, bill_id: str, sha: str | None) ->
     return row[0] if row else None
 
 
+def _restore_gated_instruction(section: dict, block) -> dict:
+    """Recover instructions from a snapshot written by the earlier gates."""
+    citation = section.get("citation") or ""
+    if (not block.scope_review or citation == block.target
+            or block.scope_review not in (section.get("parse_warnings") or [])
+            or not (citation.startswith("unresolved:") or citation == block.review_target)):
+        return section
+    recovered = {
+        **section,
+        "citation": block.target,
+        "block_raw": block.raw[:1200],
+        "scope_review": block.scope_review,
+        "applied_ops": [],
+        "unapplied_ops": [
+            {**vars(op), "note": block.scope_review} for op in block.operations
+        ],
+    }
+    if block.review_target:
+        recovered["review_target"] = block.review_target
+        if section.get("in_corpus"):
+            recovered["review_corpus"] = {
+                name: section.get(name) for name in (
+                    "exact_corpus_match", "matched_corpus_path", "heading", "current_text",
+                    "source_url", "corpus_fetched_at",
+                )
+            }
+    # The previous citation's corpus and encoding cannot describe this target.
+    recovered.update(
+        in_corpus=False, exact_corpus_match=False, sliced_subsection=False,
+        matched_corpus_path=None, citation_path=None, heading=None, source_url=None,
+        corpus_fetched_at=None, current_text=None, applied_text=None, diff=[],
+        has_rulespec=False, encoding=None, encoding_backlog=False, axiom_url=None,
+    )
+    return recovered
+
+
 def verify_stored_section_scope(
     payload: dict | None, *, bill_text_for_sha: Callable[[str], str | None] | None = None,
     mark_checked: bool = False,
@@ -196,15 +239,21 @@ def verify_stored_section_scope(
     sections = payload.get("sections") or []
     sha = payload.get("source_text_sha256")
     text = bill_text_for_sha(sha) if sha and bill_text_for_sha else None
-    parsed: dict[tuple, dict[tuple[str, str], list[str]]] = defaultdict(lambda: defaultdict(list))
+    parsed = defaultdict(lambda: defaultdict(list))
     stored_counts = Counter()
     if text is not None:
-        for block in parse_bill_amendments(text):
+        blocks = parse_bill_amendments(text)
+        if len(sections) == len(blocks):
+            sections = [
+                _restore_gated_instruction(section, block)
+                for section, block in zip(sections, blocks, strict=True)
+            ]
+        for block in blocks:
             for op in block.operations:
                 instruction = vars(op)
                 key = _instruction_key(instruction)
                 scope = _instruction_scope(block.target, instruction)
-                parsed[key][scope].append(block.raw)
+                parsed[key][scope].append(block)
         stored_counts.update(
             (_instruction_key(op), _instruction_scope(section.get("citation") or "", op))
             for section in sections
@@ -215,6 +264,7 @@ def verify_stored_section_scope(
     for section in sections:
         reason = section.get("scope_review")
         raw = section.get("block_raw")
+        review_target = section.get("review_target")
         applied_ops = section.get("applied_ops") or []
         if _note_scope(section):
             reason = NOTE_EDIT_REVIEW_REASON
@@ -224,36 +274,39 @@ def verify_stored_section_scope(
             (op, False) for op in section.get("unapplied_ops") or []
         ]
         for op, was_applied in operations:
-            if reason == NOTE_EDIT_REVIEW_REASON:
+            if reason and review_target:
                 break
             scope = _instruction_scope(section.get("citation") or "", op)
             instruction = _instruction_key(op)
             current = _current_codified_scope(op, scope[1], applied=was_applied)
             scopes = parsed.get(instruction, {})
-            note_headers = {
-                block_raw for candidate, block_raws in scopes.items()
-                if any(is_note_edit_target(citation) for citation in candidate)
-                for block_raw in block_raws
-            }
-            if text is None:
-                verified = current
-            else:
-                verified = (
-                    len(scopes.get(scope, ())) == stored_counts[instruction, scope]
-                    and (current or not note_headers)
-                )
-            if not verified and note_headers:
-                reason = NOTE_EDIT_REVIEW_REASON
-                if len(note_headers) == 1:
-                    raw = next(iter(note_headers))[:1200]
-            elif not verified:
+            matching_blocks = scopes.get(scope, ())
+            by_raw = [block for block in matching_blocks if block.raw[:1200] == raw]
+            gated = [block for block in (by_raw or matching_blocks) if block.scope_review]
+            if not gated and len(matching_blocks) != stored_counts[instruction, scope]:
+                # Older payloads could store the same note instruction under a
+                # different citation. A proven exact match takes precedence.
+                gated = [
+                    block for blocks in scopes.values() for block in blocks
+                    if block.scope_review == NOTE_EDIT_REVIEW_REASON
+                ]
+            if gated:
+                reason = reason or gated[0].scope_review
+                if len(gated) == 1:
+                    raw = gated[0].raw[:1200]
+                    review_target = gated[0].review_target
+            elif not (current if text is None else
+                      len(matching_blocks) == stored_counts[instruction, scope]):
                 reason = reason or UNVERIFIED_SCOPE
+            reason = reason or op.get("scope_review")
         if reason:
             section = _review_only(section, section, reason, raw=raw)
+            if review_target:
+                section["review_target"] = review_target
         checked.append(section)
     if mark_checked:
         return {**payload, "sections": checked, "scope_checked": True}
-    return {**payload, "sections": checked} if checked != sections else payload
+    return {**payload, "sections": checked} if checked != (payload.get("sections") or []) else payload
 
 
 def read_stored_payload(conn: sqlite3.Connection, bill_id: str, raw) -> dict | None:
@@ -274,13 +327,23 @@ def variant_scope_needs_review(
         and (
             (section.get("encoding") or {}).get("file_path") == file_path
             or any(
-                op_affects_encoding(citation, op.get("target") or section.get("citation") or "",
-                                    op.get("kind") or "")
+                op_affects_indexed_encoding(
+                    citation, op.get("target") or section.get("citation") or "",
+                    op.get("kind") or "",
+                )
                 for op in _all_ops(section)
             )
         )
         for section in (payload or {}).get("sections") or []
     )
+
+
+def section_rulespec_needs_review(payload: dict | None, section: dict) -> bool:
+    """Include review instructions from every section that touches this file."""
+    encoding = section.get("encoding") or {}
+    return bool(section.get("scope_review")) or bool(encoding and variant_scope_needs_review(
+        payload, encoding.get("citation") or section.get("citation"), encoding.get("file_path"),
+    ))
 
 
 def _text_only(fresh: dict, stored: dict, *, operation_note: str = NOT_REAPPLIED_NOTE) -> dict:
@@ -320,6 +383,7 @@ def _review_only(fresh: dict, stored: dict, reason: str, *, raw: str | None) -> 
         kept.pop("corpus_diff_dropped")
     kept["scope_review"] = reason
     for op in kept["unapplied_ops"]:
+        op["scope_review"] = reason
         if "scope_source" in op:
             op["scope_source"] = ""
         if "scope_path" in op:
@@ -385,8 +449,8 @@ def preserve_stored_sections(
 
     stored_by_citation: dict[str, list[dict]] = defaultdict(list)
     for section in stored_sections:
-        stored_by_citation[normalize_citation(section.get("citation") or "")].append(section)
-    fresh_citations = [normalize_citation(s.get("citation") or "") for s in fresh_sections]
+        stored_by_citation[_preservation_citation(section.get("citation") or "")].append(section)
+    fresh_citations = [_preservation_citation(s.get("citation") or "") for s in fresh_sections]
     fresh_counts = Counter(fresh_citations)
 
     merged: list[dict] = []

@@ -24,11 +24,14 @@ from typing import Any, Callable, Iterable
 
 import httpx
 
+from .amendment_blocks import is_note_edit_target
+from .reencoder import RULE_ATOM_SCOPE_REVIEW
 from .section_preservation import (
     bill_text_at_sha,
     has_corpus_miss,
     preserve_stored_sections,
     read_stored_payload,
+    section_rulespec_needs_review,
     touch_flags,
     variant_scope_needs_review,
     verify_stored_section_scope,
@@ -418,8 +421,11 @@ def _publish_checked_diffs(row: dict) -> None:
     if not payload:
         return
     sections = [
-        {**section, "encoding": None, "has_rulespec": False, "encoding_backlog": False}
-        if section.get("scope_review") else section
+        {
+            **section,
+            **({"rulespec_withheld": True} if section.get("encoding") else {}),
+            "encoding": None, "has_rulespec": False, "encoding_backlog": False,
+        } if section_rulespec_needs_review(payload, section) else section
         for section in payload.get("sections") or []
     ]
     if sections != payload.get("sections"):
@@ -427,15 +433,19 @@ def _publish_checked_diffs(row: dict) -> None:
     _refresh_row_touch_flags(row)
 
 
-def _gate_variant_publication(row: dict, payload: dict | None, citation: str | None) -> None:
+def _gate_variant_publication(row: dict, payload: dict | None, citation: str | None) -> bool:
     """Apply the verified scope even when sync ran without variant recompute."""
-    if not variant_scope_needs_review(payload, citation, row["file_path"]):
-        return
+    if (RULE_ATOM_SCOPE_REVIEW not in (row.get("note") or "")
+            and not variant_scope_needs_review(payload, citation, row["file_path"])):
+        return True
     row.update(
         tier="structural", patched_rule_names=[], patched_yaml=None, diff_summary=None,
         proposed_by=None, proposed_model=None,
         note="RuleSpec amendments are review-only until amendment scope can be verified.",
     )
+    # Note-only review rows belong to the local review output. With a
+    # checked snapshot the remote variant set is replaced authoritatively.
+    return payload is None or not is_note_edit_target(citation or "")
 
 
 def sync(db_path: str) -> dict[str, int]:
@@ -786,11 +796,11 @@ def sync(db_path: str) -> dict[str, int]:
                             "source_text_sha256": r["source_text_sha256"],
                         } if has_fingerprint else {}),
                     }
-                    _gate_variant_publication(
+                    if _gate_variant_publication(
                         row, checked_by_bill.get(r["bill_id"]),
                         citation_by_encoding.get(r["encoding_id"]),
-                    )
-                    rows.append(row)
+                    ):
+                        rows.append(row)
                 # When this run recomputed diffs, the local variant set is
                 # authoritative for every synced bill — including bills
                 # whose diffs no longer touch any encoding. Fetch remote
@@ -1143,9 +1153,9 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
             bill_id = row["bill_id"]
             if bill_id not in checked_by_bill:
                 checked_by_bill[bill_id] = read_stored_payload(local, bill_id, row["diffs"])
-            if variant_scope_needs_review(
+            if (RULE_ATOM_SCOPE_REVIEW in (row["note"] or "") or variant_scope_needs_review(
                 checked_by_bill[bill_id], row["citation"], row["file_path"],
-            ):
+            )):
                 if SUPERSEDED_MARKER in (row["note"] or ""):
                     local.execute("UPDATE rule_variants SET note=NULL WHERE id=?", (row["id"],))
                 counts["older_scheme"] += 1

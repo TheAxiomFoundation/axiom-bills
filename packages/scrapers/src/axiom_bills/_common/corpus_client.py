@@ -24,7 +24,6 @@ from itertools import product
 import httpx
 
 from .citation_scope import has_invalid_subdivisions, is_session_law_note, normalize_citation
-from .citations import NUMBERED_SECTION_PATTERN, SUBDIVISION_LABEL_PATTERN, USC_SECTION_PATTERN
 from .db import DEFAULT_DB, connect
 
 
@@ -72,18 +71,25 @@ class CorpusProvision:
 # 'us/statute/26/213(a)(1)' is the canonical Axiom citation_path. Our
 # extracted citation is '26 USC 213(a)(1)'. Map back and forth.
 USC_CITATION_RE = re.compile(
-    r"(?P<title>\d+)\s+USC\s+"
-    rf"(?P<section>{USC_SECTION_PATTERN})"
-    rf"(?P<sub>(?:\({SUBDIVISION_LABEL_PATTERN}\))*)"
+    # Section identifier allows lowercase or uppercase letters (up to 3)
+    # and an optional hyphenated suffix — corpus stores rows for
+    # `2 USC 168a`, `42 USC 300hh-14`, etc. The amendment-block
+    # parser produces these forms; the path normalizer must match.
+    r"^(?P<title>\d+)\s+USC\s+"
+    # Corpus renders the suffix separator as an en dash in places
+    # ("1396u\u20131"), so accept the whole hyphen/dash family — a citation
+    # we cannot parse here never reaches corpus at all.
+    r"(?P<section>\d+[a-zA-Z]{0,3}(?:[-\u2010-\u2015]\d+[a-zA-Z]{0,3})?)"
+    r"(?P<sub>(?:\([^)]+\))*)$"
 )
 CFR_CITATION_RE = re.compile(
-    rf"(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>{NUMBERED_SECTION_PATTERN})"
-    rf"(?P<sub>(?:\({SUBDIVISION_LABEL_PATTERN}\))*)"
+    r"^(?P<title>\d+)\s+CFR\s+(?P<part>\d+)\.(?P<section>\d+[a-zA-Z]{0,3})"
+    r"(?P<sub>(?:\([^)]+\))*)$"
 )
 
 
 def citation_to_path(citation: str) -> str | None:
-    """Map a legal citation to its Axiom path, or return None if unmappable.
+    """Normalized citation → Axiom citation_path. Returns None if unmappable.
 
     Axiom corpus stores nested levels as separate path segments — each
     `(X)` in the citation becomes `/X` in the path. So
@@ -95,22 +101,19 @@ def citation_to_path(citation: str) -> str | None:
     The corpus also splits a CFR part and section into two segments: no
     US regulation row carries a dotted 'part.section' segment.
     """
-    # Citation normalization strips section signs. Inside a label a section
-    # sign is invalid, even where stripping it would leave a valid label.
-    if has_invalid_subdivisions(citation):
-        return None
-    citation = normalize_citation(citation)
     if is_session_law_note(citation):
-        # Notes have their own document boundary at the /note segment.
-        citation = re.sub(r" note\s*(?=\(|$)", "(note)", citation, count=1)
-    m = USC_CITATION_RE.fullmatch(citation)
+        # Only note paths use the stricter label grammar and marker aliases.
+        if has_invalid_subdivisions(citation):
+            return None
+        citation = re.sub(r" note\s*(?=\(|$)", "(note)", normalize_citation(citation), count=1)
+    m = USC_CITATION_RE.match(citation)
     if m:
         title = m.group("title")
         section = m.group("section")
         subs = re.findall(r"\(([^)]+)\)", m.group("sub") or "")
         parts = [title, section, *subs]
         return "us/statute/" + "/".join(parts)
-    m = CFR_CITATION_RE.fullmatch(citation)
+    m = CFR_CITATION_RE.match(citation)
     if m:
         title = m.group("title")
         part = m.group("part")
@@ -212,7 +215,9 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
     rows = response.json()
     if not rows:
         return None
-    row = min(rows, key=lambda r: (r["citation_path"] != citation_path, r["citation_path"]))
+    row = rows[0] if len(aliases) == 1 else min(
+        rows, key=lambda r: (r["citation_path"] != citation_path, r["citation_path"])
+    )
     return CorpusProvision(
         citation_path=row["citation_path"],
         citation="",   # filled in by caller before caching
@@ -280,14 +285,18 @@ def _parent_paths(path: str) -> list[str]:
 
 
 def is_exact_provision(citation: str, provision: CorpusProvision) -> bool:
-    """Verify both the returned path and the corpus exactness flag."""
+    """Require path-level proof for note rows."""
+    if not is_session_law_note(citation):
+        return provision.is_exact_match and not is_corpus_note_path(provision.citation_path)
     path = citation_to_path(citation)
     return bool(path and provision.is_exact_match
                 and provision.citation_path in corpus_path_aliases(path))
 
 
 def is_compatible_provision(citation: str, provision: CorpusProvision) -> bool:
-    """Verify the returned path is the requested scope or a bounded ancestor."""
+    """Keep a note row within its requested document boundary."""
+    if not is_session_law_note(citation):
+        return not is_corpus_note_path(provision.citation_path)
     path = citation_to_path(citation)
     return bool(path and any(
         provision.citation_path in corpus_path_aliases(candidate)
@@ -348,7 +357,8 @@ def fetch(citation: str, *, force: bool = False,
         if fresh is None:
             _MISS_CACHE.add(try_path)
             continue
-        if fresh.citation_path not in corpus_path_aliases(try_path):
+        if (is_corpus_note_path(try_path) or is_corpus_note_path(fresh.citation_path)
+                ) and fresh.citation_path not in corpus_path_aliases(try_path):
             raise CorpusUnavailable(f"corpus returned an unrelated path for {try_path}")
         fresh.citation = citation
         fresh.is_exact_match = is_exact

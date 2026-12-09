@@ -18,11 +18,10 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from .citation_scope import NOTE_EDIT_REVIEW_REASON, is_ancestor, normalize_citation, op_affects_encoding
+from .citation_scope import NOTE_EDIT_REVIEW_REASON, is_indexed_ancestor, op_affects_indexed_encoding
 from .corpus_client import fetch as fetch_corpus
 from .corpus_client import is_compatible_provision, is_exact_provision
 from .effective_date import extract_effective_date
-from .encodings import find_related_encodings
 from .section_preservation import touch_flags
 from .version_rank import stage_rank
 from .amendments import (
@@ -66,8 +65,9 @@ def _op_dict(op) -> dict:
         # occurrence of the needle, never the first.
         "at_end": bool(getattr(op, "at_end", False)),
         "scope_source": getattr(op, "scope_source", ""),
-        "scope_path": getattr(op, "scope_path", None),
         "raw":    getattr(op, "raw", ""),
+        **({"scope_review": reason, "scope_path": None}
+           if (reason := getattr(op, "scope_review", None)) else {}),
     }
 
 
@@ -75,40 +75,63 @@ def _encoding_for(conn: sqlite3.Connection, citation: str,
                   ops: list | None = None) -> dict | None:
     """Pick the encoded file that represents this section, if any.
 
-    A file is eligible if at least one of the section's ops can affect
-    it (an add-end against §2015 can't touch a nested
+    Candidates are found by bidirectional prefix match; the pick is
+    op-aware: a file is only eligible if at least one of the section's
+    ops can affect it (an add-end against §2015 can't touch a nested
     statutes/7/2015/d/2/B.yaml). Preference order: exact citation, then
     nearest ancestor (the file that *contains* the target), then the
     deepest affected descendant.
     """
-    citation = normalize_citation(citation)
+    rows = conn.execute(
+        """
+        SELECT jurisdiction, repo, kind, citation, file_path
+        FROM axiom_encodings
+        WHERE citation = ?
+           OR ? LIKE citation || '(%'
+           OR ? LIKE citation || '.%'
+           OR citation LIKE ? || '(%'
+           OR citation LIKE ? || '.%'
+        """,
+        (citation, citation, citation, citation, citation),
+    ).fetchall()
+    if not rows:
+        return None
+
     op_list = [
         (getattr(op, "target", "") or citation, getattr(op, "kind", ""))
         for op in (ops or [])
     ]
 
-    def scope_order(row: sqlite3.Row) -> tuple[int, int]:
-        source = normalize_citation(row["citation"])
-        if source == citation:
-            return 0, 0
-        return (1 if is_ancestor(source, citation) else 2), -len(source)
+    def eligible(row) -> bool:
+        if not op_list:
+            # No parsed ops: only exact/ancestor files may represent the
+            # section — a child file can't stand in for its parent.
+            return row["citation"] == citation or \
+                is_indexed_ancestor(row["citation"], citation)
+        return any(
+            op_affects_indexed_encoding(row["citation"], target, kind)
+            for target, kind in op_list
+        )
 
-    for row in sorted(find_related_encodings(conn, citation), key=scope_order):
-        if op_list:
-            eligible = any(
-                op_affects_encoding(row["citation"], target, kind) for target, kind in op_list
-            )
-        else:
-            # Without a parsed operation, the encoding must contain the target.
-            eligible = scope_order(row)[0] < 2
-        if eligible:
-            return {
-                "repo": row["repo"],
-                "kind": row["kind"],
-                "citation": row["citation"],
-                "file_path": row["file_path"],
-                "github_url": f"https://github.com/TheAxiomFoundation/{row['repo']}/blob/main/{row['file_path']}",
-            }
+    exact = [r for r in rows if r["citation"] == citation]
+    ancestors = sorted(
+        (r for r in rows if is_indexed_ancestor(r["citation"], citation)),
+        key=lambda r: -len(r["citation"]),
+    )
+    descendants = sorted(
+        (r for r in rows if is_indexed_ancestor(citation, r["citation"])),
+        key=lambda r: -len(r["citation"]),
+    )
+    for pool in (exact, ancestors, descendants):
+        for row in pool:
+            if eligible(row):
+                return {
+                    "repo": row["repo"],
+                    "kind": row["kind"],
+                    "citation": row["citation"],
+                    "file_path": row["file_path"],
+                    "github_url": f"https://github.com/TheAxiomFoundation/{row['repo']}/blob/main/{row['file_path']}",
+                }
     return None
 
 
@@ -119,7 +142,18 @@ def _related_encodings_exist(conn: sqlite3.Connection, citation: str) -> bool:
     exist, the bill is adding provisions inside an encoded program area
     — an encoder-backlog signal, distinct from 'unencoded territory'.
     """
-    return bool(find_related_encodings(conn, citation))
+    return conn.execute(
+        """
+        SELECT 1 FROM axiom_encodings
+        WHERE citation = ?
+           OR ? LIKE citation || '(%'
+           OR ? LIKE citation || '.%'
+           OR citation LIKE ? || '(%'
+           OR citation LIKE ? || '.%'
+        LIMIT 1
+        """,
+        (citation, citation, citation, citation, citation),
+    ).fetchone() is not None
 
 
 def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
@@ -160,10 +194,9 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
             warnings = list(block.parse_warnings)
             if note_block:
                 warnings.append(f"no compatible corpus text for {target}")
-            sections.append(_unmatched(target, encoding,
-                                       encoding_backlog=encoding_backlog,
-                                       parse_warnings=warnings,
-                                       operations=block.operations))
+            section = _unmatched(target, encoding, encoding_backlog=encoding_backlog,
+                                 parse_warnings=warnings, operations=block.operations)
+            sections.append(_add_review_metadata(section, block, db_path=db_path))
             continue
 
         exact_match = is_exact_provision(target, prov)
@@ -184,7 +217,7 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
         if prov.body is None:
             # Only a note row can arrive without a body (see above).
             before = after = None
-        sections.append(_section_payload(
+        section = _section_payload(
             target, encoding, prov,
             encoding_backlog=encoding_backlog,
             before=before, after=after,
@@ -192,9 +225,10 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
             unapplied=applied_result.unapplied,
             block_warnings=block.parse_warnings + applied_result.notes,
             block_raw=block.raw,
-            sliced=not exact_match and not note_block,
+            sliced=not exact_match and not note_block and not block.scope_review,
             exact_match=exact_match,
-        ))
+        )
+        sections.append(_add_review_metadata(section, block, db_path=db_path))
 
     # NOTE: we used to render encoded-citation-only sections here as
     # "context" for every encoding the bill cited (without amending). But
@@ -214,6 +248,32 @@ def compute_one_bill(conn: sqlite3.Connection, bill_id: str,
             statutory_date.isoformat() if statutory_date else None
         ),
     }
+
+
+def _add_review_metadata(section: dict, block, *, db_path: str, fetch=None) -> dict:
+    reason = block.scope_review or next((
+        op.scope_review for op in block.operations if op.scope_review
+    ), None)
+    if not reason:
+        return section
+    section.update(scope_review=reason, block_raw=block.raw[:1200])
+    note = block.review_target
+    if note:
+        section["review_target"] = note
+    if note and note != block.target:
+        provision = (fetch or fetch_corpus)(note, db_path=db_path)
+        if provision is not None and is_compatible_provision(note, provision):
+            section["review_corpus"] = {
+                "exact_corpus_match": is_exact_provision(note, provision),
+                "matched_corpus_path": provision.citation_path,
+                "heading": provision.heading,
+                "current_text": (
+                    normalize_legal_text(provision.body) if provision.body is not None else None
+                ),
+                "source_url": provision.source_url,
+                "corpus_fetched_at": getattr(provision, "fetched_at", None),
+            }
+    return section
 
 
 def _section_payload(target: str, encoding: dict | None, prov, *,
@@ -271,8 +331,8 @@ def _unmatched(citation: str, encoding: dict | None, *,
         "diff": [],
         "applied_ops": [],
         "unapplied_ops": [
-            {**_op_dict(o), "note": NOTE_EDIT_REVIEW_REASON}
-            if note_block or is_note_edit_target(o.target) else _op_dict(o)
+            {**_op_dict(o), "note": o.scope_review or NOTE_EDIT_REVIEW_REASON}
+            if o.scope_review or note_block or is_note_edit_target(o.target) else _op_dict(o)
             for o in (operations or [])
         ],
         "parse_warnings": parse_warnings or [],

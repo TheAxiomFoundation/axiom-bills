@@ -1,0 +1,35 @@
+{
+  "scope_checked": true,
+  "sections": [
+    {
+      "citation": "26 USC 32(a)",
+      "in_corpus": true,
+      "applied_ops": [
+        {
+          "kind": "strike-insert",
+          "target": "26 USC 32(a)",
+          "needle": "$100",
+          "payload": "$500",
+          "raw": "by striking \"$100\" and inserting \"$500\""
+        }
+      ],
+      "unapplied_ops": []
+    },
+    {
+      "citation": "26 USC 32",
+      "in_corpus": true,
+      "scope_review": "malformed subdivision in amendment header",
+      "applied_ops": [],
+      "unapplied_ops": [
+        {
+          "kind": "strike-insert",
+          "target": "26 USC 32",
+          "needle": "Reserved",
+          "payload": "Kept",
+          "raw": "by striking \"Reserved\" and inserting \"Kept\"",
+          "note": "malformed subdivision in amendment header"
+        }
+      ]
+    }
+  ]
+}
