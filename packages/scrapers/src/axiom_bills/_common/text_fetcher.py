@@ -19,7 +19,7 @@ import uuid
 
 from selectolax.parser import HTMLParser
 
-from .db import connect, DEFAULT_DB
+from .db import DEFAULT_DB, connect
 from .http import RateLimitedClient
 from .version_rank import stage_rank
 
@@ -29,7 +29,7 @@ def _to_text(format_: str, body: bytes) -> str | None:
     if fmt in ("html", "xml"):
         try:
             tree = HTMLParser(body.decode("utf-8", errors="replace"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - A parser failure makes the edition unusable.
             return None
         text = tree.text(separator=" ").strip()
         return text or None
@@ -40,7 +40,7 @@ def _to_text(format_: str, body: bytes) -> str | None:
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(body))
             pages = [page.extract_text() or "" for page in reader.pages]
-        except Exception:
+        except Exception:  # noqa: BLE001
             # Encrypted/corrupt/scanned-image PDFs — nothing to extract.
             return None
         text = "\n".join(pages).strip()
@@ -89,30 +89,32 @@ def fetch_for_jurisdiction(
                 # alphabetically — which text the whole diff/variant
                 # pipeline ran on was label-spelling luck.
                 fmt_pref = {fmt: i for i, fmt in enumerate(prefer_format)}
-                fetchable = [
-                    v for v in versions
-                    if v["format"].lower() in fmt_pref
-                ]
-                if not fetchable:
-                    counts["skipped"] += 1
-                    continue
-                chosen = min(
-                    fetchable,
-                    key=lambda v: (-stage_rank(v["label"]),
-                                   fmt_pref[v["format"].lower()]),
+                candidates = sorted(
+                    (v for v in versions if v["format"].lower() in fmt_pref),
+                    key=lambda v: (
+                        -stage_rank(v["label"], jurisdiction=jurisdiction),
+                        fmt_pref[v["format"].lower()],
+                    ),
                 )
-
-                try:
-                    response = http.get(chosen["source_url"])
-                except Exception:
-                    counts["skipped"] += 1
-                    continue
-                if response.status_code != 200:
-                    counts["skipped"] += 1
-                    continue
-
-                text = _to_text(chosen["format"], response.content)
-                if not text:
+                # Only federal bills try a lower-ranked edition on failure.
+                if jurisdiction != "us":
+                    candidates = candidates[:1]
+                for chosen in candidates:
+                    try:
+                        response = http.get(chosen["source_url"])
+                    except Exception:  # noqa: BLE001, S112 - Download failures are counted per bill.
+                        continue
+                    try:
+                        if response.status_code != 200:
+                            continue
+                        text = _to_text(chosen["format"], response.content)
+                    except Exception:
+                        if jurisdiction != "us":
+                            raise
+                        continue
+                    if text:
+                        break
+                else:
                     counts["skipped"] += 1
                     continue
 

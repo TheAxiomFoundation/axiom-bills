@@ -14,8 +14,11 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from axiom_bills._common import supabase_sync
@@ -25,7 +28,6 @@ from axiom_bills._common.section_preservation import (
     preserve_stored_sections,
     touch_flags,
 )
-
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
 SCHEMA_MIGRATIONS = [
@@ -665,6 +667,223 @@ def test_hydrate_tolerates_a_db_without_diffs(tmp_path, monkeypatch):
         "sections_text_only": 0}
 
 
+def test_hydrate_state_only_legacy_schema_runs_only_the_main_query(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "old-state.sqlite"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript((MIGRATIONS / "001_init.sql").read_text())
+        conn.execute("ALTER TABLE bills ADD COLUMN diffs TEXT")
+        conn.execute(
+            "INSERT OR IGNORE INTO jurisdictions (code, name, level, source_url)"
+            " VALUES ('us-ny', 'New York', 'state', 'https://example.invalid')"
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, jurisdiction, name) VALUES ('s1', 'us-ny', '2027')"
+        )
+        conn.execute(
+            "INSERT INTO bills (id, jurisdiction, session_id, chamber, number,"
+            " source_url, diffs) VALUES"
+            " ('b1', 'us-ny', 's1', 'lower', 'A1', 'https://example.invalid', ?)",
+            (json.dumps(_payload()),),
+        )
+
+    queries = []
+    open_local = supabase_sync._local
+
+    def trace_sql(db_path):
+        conn = open_local(db_path)
+        conn.set_trace_callback(lambda sql: queries.append(" ".join(sql.split())))
+        return conn
+
+    def reject_remote():
+        pytest.fail("The legacy state database has no corpus misses")
+
+    monkeypatch.setattr(supabase_sync, "_local", trace_sql)
+    monkeypatch.setattr(supabase_sync, "_client", reject_remote)
+
+    # Recorded from archived main at f136d678, with no bill_texts table.
+    assert supabase_sync.hydrate_stored_sections(str(path)) == {
+        "candidates": 0,
+        "bills_hydrated": 0,
+        "sections_preserved": 0,
+        "sections_text_only": 0,
+    }
+    expected_query = (
+        "SELECT id, jurisdiction, session_id, chamber, number, diffs"
+        " FROM bills WHERE diffs IS NOT NULL"
+    )
+    assert queries == [expected_query]
+
+
+STORED_AS_OF = "2026-07-02T13:58:48+00:00"
+
+
+def _mixed_hydration_db(tmp_path, jurisdiction, federal, state, *, cache_state=False):
+    db_path = _make_db(tmp_path, federal)
+    cached_bill_ids = ("b1", "b2") if cache_state else ("b1",)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO jurisdictions (code, name, level, source_url)"
+            " VALUES (?, ?, 'state', 'https://example.invalid')",
+            (jurisdiction, jurisdiction),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, jurisdiction, name) VALUES ('s2', ?, '2027')",
+            (jurisdiction,),
+        )
+        conn.execute(
+            "INSERT INTO bills (id, jurisdiction, session_id, chamber, number,"
+            " source_url, diffs) VALUES"
+            " ('b2', ?, 's2', 'lower', 'A1', 'https://example.invalid', ?)",
+            (jurisdiction, json.dumps(state)),
+        )
+        conn.executemany(
+            "INSERT INTO bill_texts (id, bill_id, version_label, source_url, format,"
+            " text, text_sha256) VALUES (?, ?, 'enrolled-html',"
+            " 'https://example.invalid', 'html', 'enrolled text', 'sha-1')",
+            [(bill_id, bill_id) for bill_id in cached_bill_ids],
+        )
+    return db_path
+
+
+def _mock_mixed_hydration_remote(
+    monkeypatch, jurisdiction, matched_federal, matched_state, *, text_status=200
+):
+    requests = []
+    sessions = [
+        {"id": "remote-s1", "jurisdiction": "us", "name": "119"},
+        {"id": "remote-s2", "jurisdiction": jurisdiction, "name": "2027"},
+    ]
+    bills = [
+        {
+            "id": f"remote-b{i}",
+            "jurisdiction": bill_jurisdiction,
+            "session_id": f"remote-s{i}",
+            "chamber": "lower",
+            "number": number,
+            "diffs": diffs,
+            "last_scraped_at": STORED_AS_OF,
+        }
+        for i, (bill_jurisdiction, number, diffs) in enumerate(
+            [("us", "HR1", matched_federal), (jurisdiction, "A1", matched_state)], 1
+        )
+    ]
+
+    def respond(request):
+        assert request.method == "GET"
+        route, params = request.url.path, request.url.params
+        ((column, query),) = [
+            (k, v) for k, v in params.multi_items() if k not in {"select", "order"}
+        ]
+        assert query.startswith("in.(") and query.endswith(")")
+        values = tuple(query[4:-1].split(","))
+        requests.append((route, column, values))
+        if route == "/bill_texts":
+            status = text_status if "remote-b1" in values else 200
+            return httpx.Response(status, json=[])
+        rows = {"/sessions": sessions, "/bills": bills}[route]
+        columns = params["select"].split(",")
+        return httpx.Response(200, json=[
+            {key: row[key] for key in columns} for row in rows if row[column] in values
+        ])
+
+    monkeypatch.setattr(supabase_sync, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(
+        supabase_sync, "_client",
+        lambda: httpx.Client(
+            base_url="https://supabase.example.invalid",
+            transport=httpx.MockTransport(respond),
+        ),
+    )
+    return requests
+
+
+def _hydrated_rows(db_path):
+    with closing(sqlite3.connect(db_path)) as conn:
+        return {
+            bill_id: (json.loads(diffs), (corpus, rulespec, backlog))
+            for bill_id, diffs, corpus, rulespec, backlog in conn.execute(
+                "SELECT id, diffs, touches_corpus, touches_rulespec, needs_new_encoding"
+                " FROM bills"
+            )
+        }
+
+
+@pytest.mark.parametrize(
+    ("jurisdiction", "federal_miss"), [("us-dc", False), ("us-ny", True)]
+)
+def test_hydrate_commits_main_rows_before_federal_text_outage(
+    tmp_path, monkeypatch, jurisdiction, federal_miss
+):
+    citation = {"us-dc": "D.C. Code § 1-101", "us-ny": "N.Y. Tax Law § 601"}[jurisdiction]
+    state_op = {**OP, "target": citation}
+    state = _payload(_missed(citation, unapplied_ops=[state_op]))
+    matched_state = _payload(_matched(
+        citation,
+        applied_ops=[state_op],
+        citation_path=f"{jurisdiction}/statute/example",
+        matched_corpus_path=f"{jurisdiction}/statute/example",
+        source_url=f"https://example.invalid/{jurisdiction}",
+    ))
+    federal = _payload(_missed()) if federal_miss else _payload()
+    matched_federal = _payload(_matched())
+    db_path = _mixed_hydration_db(tmp_path, jurisdiction, federal, state)
+    requests = _mock_mixed_hydration_remote(
+        monkeypatch, jurisdiction, matched_federal, matched_state, text_status=503
+    )
+
+    with pytest.raises(RuntimeError, match=r"Supabase read from bill_texts failed \(503\)"):
+        supabase_sync.hydrate_stored_sections(db_path)
+
+    # Recorded from archived main at f136d678 before the federal text read.
+    stale = {
+        "corpus_stale": True,
+        "corpus_text_as_of": "2026-07-02T13:58:48+00:00",
+        "corpus_text_as_of_exact": False,
+        "axiom_url": None,
+    }
+    expected_federal = (
+        (_payload({**matched_federal["sections"][0], **stale}), (1, 0, 0))
+        if federal_miss else (_payload(), (0, 0, 0))
+    )
+    expected_state = (_payload({**matched_state["sections"][0], **stale}), (1, 0, 0))
+    assert _hydrated_rows(db_path) == {"b1": expected_federal, "b2": expected_state}
+    legacy_bill_jurisdictions = ("us", "us-ny") if federal_miss else ("us-dc",)
+    legacy_bill_ids = ("remote-b1", "remote-b2") if federal_miss else ("remote-b2",)
+    assert requests == [
+        ("/sessions", "jurisdiction", ("us", jurisdiction)),
+        ("/bills", "jurisdiction", legacy_bill_jurisdictions),
+        ("/bills", "id", legacy_bill_ids),
+        ("/sessions", "jurisdiction", ("us",)),
+        ("/bills", "jurisdiction", ("us",)),
+        *[("/bill_texts", "bill_id", ("remote-b1",))] * 4,
+    ]
+
+
+@pytest.mark.parametrize("cache_state", [False, True], ids=["missing-hash", "cached-text"])
+def test_hydrate_mixed_recovery_only_looks_up_federal_bills(
+    tmp_path, monkeypatch, cache_state
+):
+    federal = _payload()
+    state = _payload(sha="sha-1" if cache_state else None)
+    db_path = _mixed_hydration_db(tmp_path, "us-dc", federal, state, cache_state=cache_state)
+    requests = _mock_mixed_hydration_remote(monkeypatch, "us-dc", None, None)
+
+    supabase_sync.hydrate_stored_sections(db_path)
+
+    # Archived main at f136d678 left both no-miss payloads and their flags intact.
+    assert _hydrated_rows(db_path) == {
+        "b1": (_payload(), (0, 0, 0)),
+        "b2": (_payload(sha="sha-1" if cache_state else None), (0, 0, 0)),
+    }
+    assert requests == [
+        ("/sessions", "jurisdiction", ("us",)),
+        ("/bills", "jurisdiction", ("us",)),
+        ("/bill_texts", "bill_id", ("remote-b1",)),
+    ]
+
+
 # ------------------------------------------------------ sync-supabase backstop
 
 
@@ -788,7 +1007,9 @@ def test_merged_candidate_sees_a_text_only_section_behind_a_whole_one():
     second text-only with a changed instruction: the candidate's
     fingerprint has to move all the same."""
     from axiom_bills._common.reconcile_llm import (
-        candidate_sections, section_fingerprint)
+        candidate_sections,
+        section_fingerprint,
+    )
 
     encoding = {"repo": "rulespec-us", "kind": "statute", "citation": OSHA,
                 "file_path": "statutes/29/655/b.yaml", "github_url": "u"}
