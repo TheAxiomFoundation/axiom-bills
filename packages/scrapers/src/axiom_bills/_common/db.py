@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Iterator
 from datetime import datetime
 
+from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
+
 from .models import Bill, BillAction, NormalizedStatus, ScrapeResult, Session, STATUS_ORDER
 
 
@@ -90,7 +92,7 @@ def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bi
             if is_new:
                 counts["bills_new"] += 1
             counts["actions_new"] += _insert_actions(conn, bill_id, bill.actions)
-            _upsert_versions(conn, bill_id, bill.versions)
+            _upsert_versions(conn, bill_id, bill)
             _refresh_current_status(conn, bill_id)
             counts["bills_seen"] += 1
             # Periodically flush running totals onto scrape_runs so an
@@ -157,7 +159,7 @@ def write(result: ScrapeResult, db_path: str = DEFAULT_DB) -> dict[str, int]:
             if is_new:
                 counts["bills_new"] += 1
             counts["actions_new"] += _insert_actions(conn, bill_id, bill.actions)
-            _upsert_versions(conn, bill_id, bill.versions)
+            _upsert_versions(conn, bill_id, bill)
             _refresh_current_status(conn, bill_id)
 
         conn.execute(
@@ -300,7 +302,10 @@ def _insert_actions(
     return inserted
 
 
-def _upsert_versions(conn: sqlite3.Connection, bill_id: str, versions) -> None:
+def _upsert_versions(conn: sqlite3.Connection, bill_id: str, bill: Bill) -> None:
+    versions = bill.versions
+    if bill.jurisdiction == "us-dc":
+        versions = dc_documents.record_versions(conn, bill_id, versions)
     for v in versions:
         existing = conn.execute(
             "SELECT id FROM bill_versions WHERE bill_id = ? AND label = ?",

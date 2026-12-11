@@ -19,6 +19,8 @@ import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
+from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
+
 from .amendment_blocks import apply_block, parse_bill_amendments
 from .amendments import (
     normalize_legal_text,
@@ -171,21 +173,24 @@ def compute_one_bill(
         # enrolled one whenever their fetch times interleaved.
         text_rows = conn.execute(
             """
-            SELECT version_label, text, text_sha256, fetched_at,
+            SELECT source_url, version_label, text, text_sha256, fetched_at,
                    (SELECT jurisdiction FROM bills WHERE id = ?) AS jurisdiction
               FROM bill_texts
              WHERE bill_id = ?
             """,
             (bill_id, bill_id),
         ).fetchall()
-        text_row = max(
-            text_rows,
-            key=lambda r: (
-                stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
-                r["fetched_at"] or "",
-            ),
-            default=None,
-        )
+        if text_rows and text_rows[0]["jurisdiction"] == "us-dc":
+            text_row = dc_documents.best_cached_text(conn, bill_id, text_rows)
+        else:
+            text_row = max(
+                text_rows,
+                key=lambda r: (
+                    stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
+                    r["fetched_at"] or "",
+                ),
+                default=None,
+            )
     bill_text = text_row["text"] if text_row else ""
     text_sha = text_row["text_sha256"] if text_row else None
 
