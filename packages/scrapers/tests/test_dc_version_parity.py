@@ -76,7 +76,7 @@ class _FixedDatetime(datetime):
         return cls(2027, 1, 1, tzinfo=tz)
 
 
-def _replay(path, scrapes, monkeypatch):
+def _replay(path, scrapes, monkeypatch, to_text, fetch_options):
     from axiom_bills._common import db, diff_precompute, models, text_fetcher
     from axiom_bills.jurisdictions.us_dc.bill import scrape
 
@@ -90,7 +90,7 @@ def _replay(path, scrapes, monkeypatch):
         "fetch_corpus",
         Mock(side_effect=AssertionError("Date-only text must not query the corpus")),
     )
-    monkeypatch.setattr(text_fetcher, "_to_text", lambda format_, body: body.decode())
+    monkeypatch.setattr(text_fetcher, "_to_text", to_text or (lambda format_, body: body.decode()))
 
     session = scrape.session_for_period(26)
     observations = []
@@ -140,7 +140,7 @@ def _replay(path, scrapes, monkeypatch):
         monkeypatch.setattr(
             text_fetcher, "RateLimitedClient", lambda http=http, **_: http
         )
-        counts = text_fetcher.fetch_for_jurisdiction("us-dc", db_path=path)
+        counts = text_fetcher.fetch_for_jurisdiction("us-dc", db_path=path, **fetch_options)
         precompute_counts = diff_precompute.precompute_all(
             db_path=path, jurisdiction="us-dc"
         )
@@ -219,9 +219,9 @@ def _stub_parser_if_missing(monkeypatch):
 def observe(tmp_path, monkeypatch):
     _stub_parser_if_missing(monkeypatch)
 
-    def run(*steps):
+    def run(*steps, to_text=None, **fetch_options):
         with _isolated_axiom_imports(), monkeypatch.context() as working_tree:
-            return _replay(str(tmp_path / "bills.sqlite"), steps, working_tree)
+            return _replay(str(tmp_path / "bills.sqlite"), steps, working_tree, to_text, fetch_options)
 
     return run
 

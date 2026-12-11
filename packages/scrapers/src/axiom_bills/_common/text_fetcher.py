@@ -94,7 +94,8 @@ def fetch_for_jurisdiction(
 
                 roles = dc_documents.source_roles(conn, bill_id) if is_dc else {}
                 if is_dc:
-                    candidates = dc_documents.fetch_candidates(versions, roles, fmt_pref)
+                    current_urls = dc_documents.current_version_urls(conn, bill_id)
+                    candidates = dc_documents.fetch_candidates(versions, roles, fmt_pref, current_urls)
                 else:
                     candidates = sorted(
                         (v for v in versions if v["format"].lower() in fmt_pref),
@@ -107,8 +108,10 @@ def fetch_for_jurisdiction(
                     candidates = candidates[:1]
                 for chosen in candidates:
                     source_url = chosen["source_url"]
+                    source_format = chosen["format"]
                     if is_dc:
                         source_url = dc_documents.effective_source_url(source_url)
+                        source_format = dc_documents.effective_source_format(source_url, source_format)
                     try:
                         response = http.get(source_url)
                     except Exception:  # noqa: BLE001, S112 - Download failures are counted per bill.
@@ -116,7 +119,7 @@ def fetch_for_jurisdiction(
                     try:
                         if response.status_code != 200:
                             continue
-                        text = _to_text(chosen["format"], response.content)
+                        text = _to_text(source_format, response.content)
                     except Exception:
                         if not try_fallbacks:
                             raise
@@ -140,7 +143,7 @@ def fetch_for_jurisdiction(
                     text_id = existing["id"]
                     source_changed = is_dc and (
                         existing["source_url"] != source_url
-                        or existing["format"] != chosen["format"]
+                        or existing["format"] != source_format
                     )
                     if existing["text_sha256"] != sha or source_changed:
                         conn.execute(
@@ -151,7 +154,7 @@ def fetch_for_jurisdiction(
                              WHERE id = ?
                             """,
                             (
-                                source_url, chosen["format"],
+                                source_url, source_format,
                                 text, sha, text_id,
                             ),
                         )
@@ -166,11 +169,11 @@ def fetch_for_jurisdiction(
                         """,
                         (
                             text_id, bill_id, chosen["label"],
-                            source_url, chosen["format"], text, sha,
+                            source_url, source_format, text, sha,
                         ),
                     )
                 if is_dc:
-                    dc_documents.store_cached_role(conn, text_id, chosen, roles.get(source_url))
+                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles.get(source_url))
     finally:
         http.close()
 
