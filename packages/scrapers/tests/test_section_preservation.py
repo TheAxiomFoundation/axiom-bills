@@ -748,7 +748,8 @@ def _mixed_hydration_db(tmp_path, jurisdiction, federal, state, *, cache_state=F
 
 
 def _mock_mixed_hydration_remote(
-    monkeypatch, jurisdiction, matched_federal, matched_state, *, text_status=200
+    monkeypatch, jurisdiction, matched_federal, matched_state, *, text_status=200,
+    federal_text=None, later_federal_diff=None,
 ):
     requests = []
     sessions = [
@@ -781,10 +782,14 @@ def _mock_mixed_hydration_remote(
         requests.append((route, column, values))
         if route == "/bill_texts":
             status = text_status if "remote-b1" in values else 200
-            return httpx.Response(status, json=[])
-        rows = {"/sessions": sessions, "/bills": bills}[route]
+            rows = [federal_text] if federal_text else []
+            if column == "id" and later_federal_diff is not None:
+                bills[0]["diffs"] = later_federal_diff
+        else:
+            status = 200
+            rows = {"/sessions": sessions, "/bills": bills}[route]
         columns = params["select"].split(",")
-        return httpx.Response(200, json=[
+        return httpx.Response(status, json=[
             {key: row[key] for key in columns} for row in rows if row[column] in values
         ])
 
@@ -881,6 +886,59 @@ def test_hydrate_mixed_recovery_only_looks_up_federal_bills(
         ("/sessions", "jurisdiction", ("us",)),
         ("/bills", "jurisdiction", ("us",)),
         ("/bill_texts", "bill_id", ("remote-b1",)),
+    ]
+
+
+def test_hydrate_reuses_first_federal_diff_when_remote_changes(tmp_path, monkeypatch):
+    from axiom_bills._common import diff_precompute
+
+    federal_citation = "26 USC 213"
+    federal_op = {**OP, "target": federal_citation}
+    state_citation = "N.Y. Tax Law § 601"
+    state_op = {**OP, "target": state_citation}
+    db_path = _mixed_hydration_db(
+        tmp_path, "us-ny",
+        _payload(_missed(federal_citation, unapplied_ops=[federal_op])),
+        _payload(_missed(state_citation, unapplied_ops=[state_op])),
+    )
+    matched_federal = _matched(
+        federal_citation, applied_ops=[federal_op],
+        citation_path="us/statute/26/213", matched_corpus_path="us/statute/26/213",
+    )
+    requests = _mock_mixed_hydration_remote(
+        monkeypatch, "us-ny", _payload(matched_federal),
+        _payload(_matched(state_citation, applied_ops=[state_op])),
+        federal_text={
+            "id": "remote-public-law", "bill_id": "remote-b1",
+            "version_label": "public-law-html", "fetched_at": STORED_AS_OF,
+            "text": (
+                "Section 213 of the Internal Revenue Code (26 U.S.C. 213) "
+                "is amended by striking ``30 days'' and inserting ``90 days''."
+            ),
+            "text_sha256": "public-law-sha",
+        },
+        later_federal_diff=_payload(),
+    )
+    monkeypatch.setattr(diff_precompute, "fetch_corpus", lambda *args, **kwargs: None)
+
+    counts = supabase_sync.hydrate_stored_sections(db_path)
+
+    rows = _hydrated_rows(db_path)
+    federal, federal_flags = rows["b1"]
+    assert federal_flags == rows["b2"][1] == (1, 0, 0)
+    assert federal["source_text_sha256"] == "public-law-sha"
+    (section,) = federal["sections"]
+    assert section["citation"] == federal_citation
+    assert section["current_text"] == matched_federal["current_text"]
+    assert section["corpus_stale"] is True
+    assert section["corpus_text_as_of"] == STORED_AS_OF
+    assert section["corpus_diff_dropped"] is True
+    assert section["unapplied_ops"][0]["payload"] == "90 days"
+    assert counts == {"candidates": 2, "bills_hydrated": 2,
+                      "sections_preserved": 2, "sections_text_only": 1}
+    assert [(route, values) for route, column, values in requests
+            if route == "/bills" and column == "id"] == [
+        ("/bills", ("remote-b1", "remote-b2")),
     ]
 
 

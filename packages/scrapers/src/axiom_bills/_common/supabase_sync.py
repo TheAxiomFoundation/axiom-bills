@@ -976,12 +976,14 @@ def hydrate_stored_sections(db_path: str) -> dict[str, int]:
     try:
         pending = _diff_rows(local)
         corpus_misses = [r for r in pending if has_corpus_miss(r["diffs"])]
-        hydrated = _hydrate_corpus_misses(local, corpus_misses)
+        hydrated, first_pass_diffs = _hydrate_corpus_misses(local, corpus_misses)
         fallback_ranks = {}
         if any(r["jurisdiction"] == "us" for r in pending):
             fallback_ranks = _federal_fallback_ranks(local, pending)
             hydrated.update(
-                _recover_higher_federal_editions(local, db_path, pending, fallback_ranks)
+                _recover_higher_federal_editions(
+                    local, db_path, pending, fallback_ranks, first_pass_diffs
+                )
             )
         return {
             "candidates": len({r["id"] for r in corpus_misses} | fallback_ranks.keys()),
@@ -1016,9 +1018,9 @@ def _diff_rows(local: sqlite3.Connection) -> list[dict]:
 
 def _hydrate_corpus_misses(
     local: sqlite3.Connection, pending: list[dict],
-) -> dict[str, tuple[dict, int]]:
+) -> tuple[dict[str, tuple[dict, int]], dict[str, dict]]:
     if not pending:
-        return {}
+        return {}, {}
 
     has_flags = _has_column(local, "bills", "touches_rulespec")
     has_backlog = _has_column(local, "bills", "needs_new_encoding")
@@ -1050,7 +1052,7 @@ def _hydrate_corpus_misses(
                             has_flags=has_flags, has_backlog=has_backlog)
         hydrated[row["id"]] = merged, kept
     local.commit()
-    return hydrated
+    return hydrated, stored
 
 
 def _recover_higher_federal_editions(
@@ -1058,6 +1060,7 @@ def _recover_higher_federal_editions(
     db_path: str,
     pending: list[dict],
     fallback_ranks: dict[str, int],
+    first_pass_diffs: dict[str, dict],
 ) -> dict[str, tuple[dict, int]]:
     if not fallback_ranks:
         return {}
@@ -1093,9 +1096,16 @@ def _recover_higher_federal_editions(
             bill_id: compute_one_bill(local, bill_id, db_path, stored_text=stored_text)
             for bill_id, stored_text in higher_texts.items()
         }
-        stored = _stored_diffs_by_bill(
-            client, (bill_id_map[bill_id] for bill_id, diffs in recomputed.items()
-                     if has_corpus_miss(diffs)))
+        needed_diffs = {
+            bill_id_map[bill_id] for bill_id, diffs in recomputed.items()
+            if has_corpus_miss(diffs)
+        }
+        # Use the same preservation source if both passes found this remote bill.
+        stored = {
+            bill_id: first_pass_diffs[bill_id]
+            for bill_id in needed_diffs & first_pass_diffs.keys()
+        }
+        stored.update(_stored_diffs_by_bill(client, needed_diffs - stored.keys()))
 
     has_flags = _has_column(local, "bills", "touches_rulespec")
     has_backlog = _has_column(local, "bills", "needs_new_encoding")
