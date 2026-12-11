@@ -159,6 +159,27 @@ def test_fetch_skips_once_when_all_candidates_fail(federal_bill_db, text_fetcher
     _assert_stored_bill(federal_bill_db, texts={}, effective_date=None)
 
 
+def test_state_fetch_reraises_document_conversion_error(
+    tmp_path, text_fetcher, http, monkeypatch
+):
+    db_path = _create_bill_db(tmp_path / "bills.sqlite", jurisdiction="us-ny")
+    http.get.return_value = httpx.Response(200, content=HTML_BODY)
+    error = ValueError("state document conversion failed")
+    convert = Mock(side_effect=error)
+    monkeypatch.setattr(text_fetcher, "_to_text", convert)
+
+    # On f136d678, the conversion error propagates and leaves the cache empty.
+    with pytest.raises(ValueError) as caught:
+        text_fetcher.fetch_for_jurisdiction("us-ny", db_path=db_path)
+
+    assert caught.value is error
+    http.get.assert_called_once_with(HTML_URL)
+    convert.assert_called_once_with("html", HTML_BODY)
+    http.close.assert_called_once_with()
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT * FROM bill_texts").fetchall() == []
+
+
 @pytest.fixture
 def remote_tables(monkeypatch):
     tables = defaultdict(dict)

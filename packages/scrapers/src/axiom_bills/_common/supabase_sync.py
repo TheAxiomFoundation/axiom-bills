@@ -960,31 +960,43 @@ def _higher_stored_federal_texts(
 
 
 def hydrate_stored_sections(db_path: str) -> dict[str, int]:
-    """Recompute federal fallbacks from higher stored texts, then keep corpus sections.
+    """Restore missed corpus sections, then recover higher federal editions.
 
     CI runs start from an empty SQLite, so ``precompute-diffs`` has only
-    freshly fetched editions and the live corpus to go on. A failed
-    download can leave a lower edition locally even though Supabase
-    still has a higher one. Use the higher text to recompute the entire
-    payload. When the corpus no longer serves a section
+    freshly fetched editions and the live corpus to go on. When the
+    corpus no longer serves a section
     (an outage raises instead, so a miss is a real empty answer), the
     fresh section says "no corpus text" and the next ``sync-supabase`` would
-    overwrite the matched text an earlier run stored. Run this after
-    ``precompute-diffs`` and before ``precompute-variants``, so variants,
-    the encode queue and the touch flags all see the preserved sections.
+    overwrite the matched text an earlier run stored. Commit the restored
+    sections before checking for higher editions from the same Congress.
+    Run this after ``precompute-diffs`` and before ``precompute-variants``,
+    so variants and the encode queue see the hydrated diffs and flags.
     """
-    counts = {"candidates": 0, "bills_hydrated": 0,
-              "sections_preserved": 0, "sections_text_only": 0}
     local = _local(db_path)
     try:
-        return _hydrate_stored_sections(local, counts, db_path)
+        pending = _diff_rows(local)
+        corpus_misses = [r for r in pending if has_corpus_miss(r["diffs"])]
+        hydrated = _hydrate_corpus_misses(local, corpus_misses)
+        fallback_ranks = {}
+        if any(r["jurisdiction"] == "us" for r in pending):
+            fallback_ranks = _federal_fallback_ranks(local, pending)
+            hydrated.update(
+                _recover_higher_federal_editions(local, db_path, pending, fallback_ranks)
+            )
+        return {
+            "candidates": len({r["id"] for r in corpus_misses} | fallback_ranks.keys()),
+            "bills_hydrated": len(hydrated),
+            "sections_preserved": sum(kept for _, kept in hydrated.values()),
+            "sections_text_only": sum(
+                1 for diffs, _ in hydrated.values()
+                for section in diffs["sections"] if section.get("corpus_diff_dropped")
+            ),
+        }
     finally:
         local.close()
 
 
-def _hydrate_stored_sections(
-    local: sqlite3.Connection, counts: dict[str, int], db_path: str,
-) -> dict[str, int]:
+def _diff_rows(local: sqlite3.Connection) -> list[dict]:
     try:
         pending = [
             dict(r) for r in local.execute("""
@@ -995,21 +1007,18 @@ def _hydrate_stored_sections(
         ]
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "no such column" in str(exc):
-            return counts
+            return []
         raise
     for row in pending:
         row["diffs"] = json.loads(row["diffs"])
-    fallbacks = (
-        _federal_fallback_ranks(local, pending)
-        if any(r["jurisdiction"] == "us" for r in pending)
-        else {}
-    )
-    pending = [
-        r for r in pending if r["id"] in fallbacks or has_corpus_miss(r["diffs"])
-    ]
-    counts["candidates"] = len(pending)
+    return pending
+
+
+def _hydrate_corpus_misses(
+    local: sqlite3.Connection, pending: list[dict],
+) -> dict[str, tuple[dict, int]]:
     if not pending:
-        return counts
+        return {}
 
     has_flags = _has_column(local, "bills", "touches_rulespec")
     has_backlog = _has_column(local, "bills", "needs_new_encoding")
@@ -1023,63 +1032,109 @@ def _hydrate_stored_sections(
             {**r, "session_id": session_id_map.get(r["session_id"], r["session_id"])}
             for r in pending
         ], known_remote_sessions)
+        stored = _stored_diffs_by_bill(
+            client, (bill_id_map[r["id"]] for r in pending))
+
+    hydrated = {}
+    for row in pending:
+        remote = stored.get(bill_id_map[row["id"]])
+        if remote is None:
+            continue
+        merged, kept = preserve_stored_sections(
+            row["diffs"], remote["diffs"],
+            stored_as_of=remote.get("last_scraped_at"),
+        )
+        if not kept:
+            continue
+        _save_hydrated_diff(local, row["id"], merged,
+                            has_flags=has_flags, has_backlog=has_backlog)
+        hydrated[row["id"]] = merged, kept
+    local.commit()
+    return hydrated
+
+
+def _recover_higher_federal_editions(
+    local: sqlite3.Connection,
+    db_path: str,
+    pending: list[dict],
+    fallback_ranks: dict[str, int],
+) -> dict[str, tuple[dict, int]]:
+    if not fallback_ranks:
+        return {}
+
+    candidates = [r for r in pending if r["id"] in fallback_ranks]
+    session_ids = {r["session_id"] for r in candidates}
+    session_rows = [
+        r for r in local.execute("SELECT id, jurisdiction, name FROM sessions")
+        if r["id"] in session_ids
+    ]
+    with _client() as client:
+        session_id_map, known_remote_sessions = _remote_session_ids(
+            client, session_rows)
+        bill_id_map = _remote_bill_ids(client, [
+            {**r, "session_id": session_id_map.get(r["session_id"], r["session_id"])}
+            for r in candidates
+        ], known_remote_sessions)
         # Bill numbers repeat each Congress. Require a session match before
         # using the bill ID map to look up stored federal text.
-        fallbacks = {
-            r["id"]: fallbacks[r["id"]]
-            for r in pending
-            if r["id"] in fallbacks and r["session_id"] in session_id_map
+        matched_ranks = {
+            r["id"]: fallback_ranks[r["id"]]
+            for r in candidates
+            if r["session_id"] in session_id_map
         }
-        higher_texts = (
-            _higher_stored_federal_texts(client, bill_id_map, fallbacks)
-            if fallbacks
-            else {}
-        )
-        if higher_texts:
-            from .diff_precompute import compute_one_bill
+        higher_texts = _higher_stored_federal_texts(client, bill_id_map, matched_ranks)
+        if not higher_texts:
+            return {}
 
-            for row in pending:
-                if (stored_text := higher_texts.get(row["id"])) is not None:
-                    # Keep the remote edition out of the local write set.
-                    row["diffs"] = compute_one_bill(
-                        local, row["id"], db_path, stored_text=stored_text
-                    )
+        from .diff_precompute import compute_one_bill
+
+        # Keep the remote edition out of the local bill_texts write set.
+        recomputed = {
+            bill_id: compute_one_bill(local, bill_id, db_path, stored_text=stored_text)
+            for bill_id, stored_text in higher_texts.items()
+        }
         stored = _stored_diffs_by_bill(
-            client, (bill_id_map[r["id"]] for r in pending if has_corpus_miss(r["diffs"])))
+            client, (bill_id_map[bill_id] for bill_id, diffs in recomputed.items()
+                     if has_corpus_miss(diffs)))
 
-    for row in pending:
-        merged, kept = row["diffs"], 0
-        remote = stored.get(bill_id_map[row["id"]])
+    has_flags = _has_column(local, "bills", "touches_rulespec")
+    has_backlog = _has_column(local, "bills", "needs_new_encoding")
+    hydrated = {}
+    for bill_id, diffs in recomputed.items():
+        merged, kept = diffs, 0
+        remote = stored.get(bill_id_map[bill_id])
         if remote is not None:
             merged, kept = preserve_stored_sections(
-                row["diffs"], remote["diffs"],
+                diffs, remote["diffs"],
                 stored_as_of=remote.get("last_scraped_at"),
             )
-        if not kept and row["id"] not in higher_texts:
-            continue
-        touches_corpus, touches_rulespec, needs_new = touch_flags(
-            merged["sections"])
-        local.execute(
-            "UPDATE bills SET diffs = ? WHERE id = ?",
-            (json.dumps(merged), row["id"]),
-        )
-        if has_flags:
-            local.execute(
-                "UPDATE bills SET touches_corpus = ?, touches_rulespec = ?"
-                " WHERE id = ?",
-                (int(touches_corpus), int(touches_rulespec), row["id"]),
-            )
-        if has_backlog:
-            local.execute(
-                "UPDATE bills SET needs_new_encoding = ? WHERE id = ?",
-                (int(needs_new), row["id"]),
-            )
-        counts["bills_hydrated"] += 1
-        counts["sections_preserved"] += kept
-        counts["sections_text_only"] += sum(
-            1 for s in merged["sections"] if s.get("corpus_diff_dropped"))
+        _save_hydrated_diff(local, bill_id, merged,
+                            has_flags=has_flags, has_backlog=has_backlog)
+        hydrated[bill_id] = merged, kept
     local.commit()
-    return counts
+    return hydrated
+
+
+def _save_hydrated_diff(
+    local: sqlite3.Connection, bill_id: str, diffs: dict, *,
+    has_flags: bool, has_backlog: bool,
+) -> None:
+    touches_corpus, touches_rulespec, needs_new = touch_flags(diffs["sections"])
+    local.execute(
+        "UPDATE bills SET diffs = ? WHERE id = ?",
+        (json.dumps(diffs), bill_id),
+    )
+    if has_flags:
+        local.execute(
+            "UPDATE bills SET touches_corpus = ?, touches_rulespec = ?"
+            " WHERE id = ?",
+            (int(touches_corpus), int(touches_rulespec), bill_id),
+        )
+    if has_backlog:
+        local.execute(
+            "UPDATE bills SET needs_new_encoding = ? WHERE id = ?",
+            (int(needs_new), bill_id),
+        )
 
 
 def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
