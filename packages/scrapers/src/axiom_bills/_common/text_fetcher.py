@@ -10,6 +10,7 @@ Format handling:
 
 We keep one row per (bill, version_label). Re-fetching updates the row
 in place when the SHA changes, or when a D.C. edition changes sources.
+A D.C. fallback with the same label preserves higher-ranked cached text.
 """
 from __future__ import annotations
 
@@ -85,6 +86,8 @@ def fetch_for_jurisdiction(
                     """,
                     (bill_id,),
                 ).fetchall()
+                if is_dc:
+                    versions.extend(dc_documents.alternate_versions(conn, bill_id, versions))
                 if not versions:
                     continue
                 counts["versions_seen"] += len(versions)
@@ -103,8 +106,11 @@ def fetch_for_jurisdiction(
                 if not try_fallbacks:
                     candidates = candidates[:1]
                 for chosen in candidates:
+                    source_url = chosen["source_url"]
+                    if is_dc:
+                        source_url = dc_documents.effective_source_url(source_url)
                     try:
-                        response = http.get(chosen["source_url"])
+                        response = http.get(source_url)
                     except Exception:  # noqa: BLE001, S112 - Download failures are counted per bill.
                         continue
                     try:
@@ -121,6 +127,7 @@ def fetch_for_jurisdiction(
                     counts["skipped"] += 1
                     continue
 
+                counts["fetched"] += 1
                 sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 existing = conn.execute(
                     "SELECT id, text_sha256, source_url, format FROM bill_texts"
@@ -128,9 +135,11 @@ def fetch_for_jurisdiction(
                     (bill_id, chosen["label"]),
                 ).fetchone()
                 if existing:
+                    if is_dc and dc_documents.keep_cached_text(conn, existing, chosen, roles):
+                        continue
                     text_id = existing["id"]
                     source_changed = is_dc and (
-                        existing["source_url"] != chosen["source_url"]
+                        existing["source_url"] != source_url
                         or existing["format"] != chosen["format"]
                     )
                     if existing["text_sha256"] != sha or source_changed:
@@ -142,7 +151,7 @@ def fetch_for_jurisdiction(
                              WHERE id = ?
                             """,
                             (
-                                chosen["source_url"], chosen["format"],
+                                source_url, chosen["format"],
                                 text, sha, text_id,
                             ),
                         )
@@ -157,12 +166,11 @@ def fetch_for_jurisdiction(
                         """,
                         (
                             text_id, bill_id, chosen["label"],
-                            chosen["source_url"], chosen["format"], text, sha,
+                            source_url, chosen["format"], text, sha,
                         ),
                     )
                 if is_dc:
-                    dc_documents.store_cached_role(conn, text_id, chosen, roles.get(chosen["source_url"]))
-                counts["fetched"] += 1
+                    dc_documents.store_cached_role(conn, text_id, chosen, roles.get(source_url))
     finally:
         http.close()
 

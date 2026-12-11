@@ -48,21 +48,63 @@ def preferred_role(first: str, second: str) -> str:
     return max(first, second, key=lambda role: _ROLE_PRIORITY.get(role, 0))
 
 
-def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillVersion]) -> list[BillVersion]:
-    roles = _store_source_roles(
-        conn, bill_id, {v.source_url: v.document_role for v in versions if v.document_role is not None}
-    )
-    if not roles:
-        return versions
+def effective_source_url(url: str) -> str:
+    """Identify the HTTP download while preserving the query string."""
+    if url.lower().startswith(("http://", "https://")):
+        return url.partition("#")[0]
+    return url
 
-    # SQLite has one row per label. Keep the edition when an attachment
-    # uses the same label, while recording both URLs' roles above.
-    by_label = {}
+
+def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillVersion]) -> list[BillVersion]:
+    if not versions:
+        return []
+    _ensure_storage(conn)
+    roles = source_roles(conn, bill_id)
+    incoming_roles = {}
     for version in versions:
-        rank = _ROLE_RANK.get(roles.get(version.source_url, ""), 0)
-        if version.label not in by_label or rank >= by_label[version.label][0]:
+        if version.document_role is not None:
+            url = effective_source_url(version.source_url)
+            incoming_roles[url] = preferred_role(
+                incoming_roles.get(url, DocumentRole.UNCLASSIFIED), version.document_role
+            )
+    _store_source_roles(conn, bill_id, roles, incoming_roles)
+
+    # bill_versions keeps one representative per display label. Retain
+    # eligible URLs displaced by the label constraint for download fallback.
+    by_label: dict[str, tuple[int, BillVersion]] = {}
+    for version in versions:
+        rank = _version_rank(version.label, version.source_url, roles)
+        if rank >= by_label.get(version.label, (-1, version))[0]:
             by_label[version.label] = (rank, version)
-    return [version for _, version in by_label.values()]
+
+    stored = [
+        BillVersion(**dict(row)) for row in conn.execute(
+            "SELECT label, source_url, format FROM bill_versions WHERE bill_id = ?", (bill_id,)
+        )
+    ]
+    for prior in stored:
+        current = by_label.get(prior.label)
+        if current and current[0] == 0:
+            rank = _version_rank(prior.label, prior.source_url, roles)
+            if rank:
+                by_label[prior.label] = (rank, prior)
+
+    representatives = [version for _, version in by_label.values()]
+    representative_urls = {effective_source_url(v.source_url) for v in representatives}
+    representative_urls.update(
+        effective_source_url(v.source_url) for v in stored if v.label not in by_label
+    )
+    alternates = []
+    for version in [*stored, *versions]:
+        url = effective_source_url(version.source_url)
+        if url not in representative_urls and _version_rank(version.label, url, roles):
+            alternates.append((bill_id, url, version.label, version.format))
+    conn.executemany("""
+        INSERT INTO dc_version_alternates (bill_id, source_url, label, format)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (bill_id, source_url) DO UPDATE SET label = excluded.label, format = excluded.format
+        """, alternates)
+    return representatives
 
 
 def _ensure_storage(conn: sqlite3.Connection) -> None:
@@ -81,40 +123,68 @@ def _ensure_storage(conn: sqlite3.Connection) -> None:
             role TEXT NOT NULL
         )
         """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS dc_version_alternates (
+            bill_id TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+            source_url TEXT NOT NULL,
+            label TEXT NOT NULL,
+            format TEXT NOT NULL,
+            PRIMARY KEY (bill_id, source_url)
+        )
+        """)
 
 
-def _store_source_roles(conn: sqlite3.Connection, bill_id: str, roles: dict[str, str]) -> dict[str, str]:
-    if not roles:
-        return {}
+def _persistent_role(first: str, second: str) -> str:
+    # Explicit exclusions survive later scrapes and relabeling.
+    for exclusion in (DocumentRole.REGISTER, DocumentRole.ATTACHMENT):
+        if exclusion in (first, second):
+            return exclusion
+    return preferred_role(first, second)
 
-    _ensure_storage(conn)
-    previous = source_roles(conn, bill_id)
-    merged = {}
-    for url, role in roles.items():
-        prior = previous.get(url, DocumentRole.UNCLASSIFIED)
-        # Keep explicit exclusions through later scrapes and relabeling.
-        if DocumentRole.REGISTER in (prior, role):
-            role = DocumentRole.REGISTER
-        elif DocumentRole.ATTACHMENT in (prior, role):
-            role = DocumentRole.ATTACHMENT
-        else:
-            role = preferred_role(role, prior)
-        merged[url] = role
+
+def _store_source_roles(
+    conn: sqlite3.Connection, bill_id: str, roles: dict[str, str], incoming: dict[str, str]
+) -> None:
+    for url, role in incoming.items():
+        roles[url] = _persistent_role(role, roles.get(url, DocumentRole.UNCLASSIFIED))
 
     conn.executemany("""
         INSERT INTO dc_document_roles (bill_id, source_url, role)
         VALUES (?, ?, ?)
         ON CONFLICT (bill_id, source_url) DO UPDATE SET role = excluded.role
-        """, ((bill_id, url, role) for url, role in merged.items()))
-    return merged
+        """, ((bill_id, url, roles[url]) for url in incoming))
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
 
 
 def source_roles(conn: sqlite3.Connection, bill_id: str) -> dict[str, str]:
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'dc_document_roles'").fetchone() is None:
-        return {}
-    return dict(conn.execute(
-        "SELECT source_url, role FROM dc_document_roles WHERE bill_id = ?", (bill_id,)
-    ))
+    roles: dict[str, str] = {}
+    if _has_table(conn, "dc_document_roles"):
+        for url, role in conn.execute(
+            "SELECT source_url, role FROM dc_document_roles WHERE bill_id = ?", (bill_id,)
+        ):
+            url = effective_source_url(url)
+            roles[url] = _persistent_role(role, roles.get(url, DocumentRole.UNCLASSIFIED))
+    return roles
+
+
+def alternate_versions(
+    conn: sqlite3.Connection, bill_id: str, versions: list[sqlite3.Row]
+) -> list[sqlite3.Row]:
+    if not _has_table(conn, "dc_version_alternates"):
+        return []
+    known = {effective_source_url(row["source_url"]) for row in versions}
+    return [
+        row for row in conn.execute(
+            "SELECT label, source_url, format FROM dc_version_alternates WHERE bill_id = ? ORDER BY rowid",
+            (bill_id,),
+        )
+        if row["source_url"] not in known
+    ]
 
 
 def store_cached_role(
@@ -155,46 +225,72 @@ def _eligible_role(label: str, url: str, role: str | None) -> str | None:
     return None
 
 
+def _version_rank(label: str, url: str, roles: dict[str, str]) -> int:
+    role = _eligible_role(label, url, roles.get(effective_source_url(url)))
+    return _ROLE_RANK[role] if role is not None else 0
+
+
 def fetch_candidates(
     versions: list[sqlite3.Row], roles: dict[str, str], format_preference: dict[str, int]
 ) -> list[sqlite3.Row]:
     ranked = []
     for version in versions:
-        url = version["source_url"]
-        role = _eligible_role(version["label"], url, roles.get(url))
+        rank = _version_rank(version["label"], version["source_url"], roles)
         format_rank = format_preference.get(version["format"].lower())
-        if role is not None and format_rank is not None:
-            ranked.append((-_ROLE_RANK[role], format_rank, version))
+        if rank and format_rank is not None:
+            ranked.append((-rank, format_rank, version))
 
     candidates = {}
     for _, _, version in sorted(ranked, key=lambda row: row[:2]):
-        candidates.setdefault(version["source_url"], version)
+        candidates.setdefault(effective_source_url(version["source_url"]), version)
     return list(candidates.values())
 
 
+def _cached_rank(label: str, url: str, roles: dict[str, str], fetched_role: str | None) -> int:
+    if roles.get(effective_source_url(url)) in _EXCLUDED:
+        return 0
+    # Current positive metadata applies to a download. Legacy bytes can
+    # only retain the role inferred from the URL and label saved with them.
+    role = _eligible_role(label, url, fetched_role)
+    return _ROLE_RANK[role] if role is not None else 0
+
+
+def keep_cached_text(
+    conn: sqlite3.Connection, cached: sqlite3.Row, version: sqlite3.Row, roles: dict[str, str]
+) -> bool:
+    """Keep the stronger of two downloads competing for one cache label."""
+    cached_url = cached["source_url"]
+    new_url = version["source_url"]
+    if effective_source_url(cached_url) == effective_source_url(new_url):
+        return False
+    fetched_role = None
+    if _has_table(conn, "dc_cached_text_roles"):
+        row = conn.execute(
+            "SELECT role FROM dc_cached_text_roles WHERE text_id = ?", (cached["id"],)
+        ).fetchone()
+        if row is not None:
+            fetched_role = row["role"]
+    label = version["label"]
+    return _cached_rank(label, cached_url, roles, fetched_role) > _version_rank(label, new_url, roles)
+
+
 def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.Row]) -> sqlite3.Row | None:
-    has_roles = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'dc_cached_text_roles'").fetchone()
+    roles = source_roles(conn, bill_id)
+    has_roles = _has_table(conn, "dc_cached_text_roles")
     if has_roles:
-        # Read the cached bytes and both roles from the same SQLite snapshot.
         rows = conn.execute("""
             SELECT texts.version_label, texts.source_url, texts.text, texts.text_sha256,
-                   texts.fetched_at, sources.role AS source_role, fetched.role AS fetched_role
+                   texts.fetched_at, fetched.role AS fetched_role
               FROM bill_texts AS texts
-              LEFT JOIN dc_document_roles AS sources
-                ON sources.bill_id = texts.bill_id AND sources.source_url = texts.source_url
               LEFT JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id
              WHERE texts.bill_id = ?
             """, (bill_id,)).fetchall()
 
     ranked = []
     for row in rows:
-        source_role = row["source_role"] if has_roles else None
-        if source_role in _EXCLUDED:
-            continue
-        # A replacement URL in bill_versions does not alter fetched text's role.
         fetched_role = row["fetched_role"] if has_roles else None
-        cached_role = _eligible_role(row["version_label"], row["source_url"], fetched_role or source_role)
-        if cached_role is not None:
-            ranked.append((_ROLE_RANK[cached_role], row["fetched_at"] or "", row))
+        rank = _cached_rank(row["version_label"], row["source_url"], roles, fetched_role)
+        if rank:
+            ranked.append((rank, row["fetched_at"] or "", row))
     best = max(ranked, key=lambda row: row[:2], default=None)
     return best[2] if best else None

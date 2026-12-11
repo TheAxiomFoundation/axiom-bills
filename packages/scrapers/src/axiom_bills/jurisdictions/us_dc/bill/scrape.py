@@ -24,7 +24,7 @@ from axiom_bills._common.models import (
 )
 from axiom_bills._common.status import match_first
 
-from .documents import HISTORY_ROLES, MEETING_ROLES, DocumentRole, preferred_role
+from .documents import HISTORY_ROLES, MEETING_ROLES, DocumentRole, effective_source_url, preferred_role
 from .kind import classify as classify_kind
 from .status import PATTERNS
 
@@ -155,13 +155,14 @@ def _versions(detail: dict[str, Any]) -> list[BillVersion]:
         source_url = _absolute_url(_clean_text(url))
         if not source_url:
             return
-        if existing := versions.get(source_url):
+        url_key = effective_source_url(source_url)
+        if existing := versions.get(url_key):
             existing.document_role = preferred_role(existing.document_role or DocumentRole.UNCLASSIFIED, role)
         else:
-            versions[source_url] = BillVersion(
+            versions[url_key] = BillVersion(
                 label=_clean_text(label) or "document",
                 source_url=source_url,
-                format=_format_for_url(source_url),
+                format=_format_for_url(url_key),
                 document_role=role,
             )
 

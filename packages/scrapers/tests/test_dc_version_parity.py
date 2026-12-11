@@ -63,7 +63,7 @@ def _isolated_axiom_imports():
 
 @dataclass
 class Scrape:
-    detail: dict
+    detail: dict | None
     documents: dict[str, str] | None
     expected: tuple
     cached: tuple[tuple[str, str], ...] = ()
@@ -95,14 +95,16 @@ def _replay(path, scrapes, monkeypatch):
     session = scrape.session_for_period(26)
     observations = []
     for step in scrapes:
-        bill = scrape.parse_bill(
-            {"legislationNumber": "B26-0001", **step.detail}, session=session
-        )
-        legacy_versions = bill.versions if step.legacy else ()
-        if step.legacy:
-            bill.versions = []
-        result = models.ScrapeResult(jurisdiction="us-dc", session=session, bills=[bill])
-        db.write(result, path)
+        legacy_versions = ()
+        if step.detail is not None:
+            bill = scrape.parse_bill(
+                {"legislationNumber": "B26-0001", **step.detail}, session=session
+            )
+            if step.legacy:
+                legacy_versions = bill.versions
+                bill.versions = []
+            result = models.ScrapeResult(jurisdiction="us-dc", session=session, bills=[bill])
+            db.write(result, path)
         with db.connect(path) as conn:
             bill_id = conn.execute("SELECT id FROM bills").fetchone()[0]
             for version in legacy_versions:
@@ -214,13 +216,20 @@ def _stub_parser_if_missing(monkeypatch):
 
 
 @pytest.fixture
-def replay(tmp_path, monkeypatch):
+def observe(tmp_path, monkeypatch):
     _stub_parser_if_missing(monkeypatch)
 
-    def check(*steps):
+    def run(*steps):
         with _isolated_axiom_imports(), monkeypatch.context() as working_tree:
-            actual = _replay(str(tmp_path / "bills.sqlite"), steps, working_tree)
-        assert actual == [step.expected for step in steps]
+            return _replay(str(tmp_path / "bills.sqlite"), steps, working_tree)
+
+    return run
+
+
+@pytest.fixture
+def replay(observe):
+    def check(*steps):
+        assert observe(*steps) == [step.expected for step in steps]
 
     return check
 
@@ -240,7 +249,7 @@ def _diff(text):
     }
 
 
-def _expect(versions, *, before=None, requested=None, fetched=False, stored=(), after=None):
+def _expect(versions, *, before=None, requested=None, fetched=False, stored=(), after=None, alternates=0):
     rows = [(label, _url(url), format_) for label, url, format_ in versions]
     if requested is None:
         return rows, _diff(before)
@@ -250,7 +259,7 @@ def _expect(versions, *, before=None, requested=None, fetched=False, stored=(), 
         [("get", (_url(url),), {}) for url in requested] + [("close", (), {})],
         {
             "bills_seen": 1,
-            "versions_seen": len(versions),
+            "versions_seen": len(versions) + alternates,
             "fetched": int(fetched),
             "skipped": int(not fetched),
         },
@@ -298,19 +307,21 @@ def _lims_versions(memo_title=MEMO_TITLE, *, signed=SIGNED_VERSION, register=REG
 @pytest.mark.parametrize("memo_title", ["B26-0001_Public_Law_Memorandum", "Public_Law.pdf"])
 def test_dc_attachment_selection(replay, memo_title):
     memo = (memo_title, MEMO, "pdf")
+    signed = "/downloads/LIMS/12345/Signed_Act/B26-0001.pdf?Id=1000"
+    signed_version = ("SignedEnacted", signed, "pdf")
     replay(
         Scrape(
-            _lims_detail(memo_title),
-            {MEMO: JANUARY, SIGNED: FEBRUARY},
+            _lims_detail(memo_title, signed=signed),
+            {MEMO: JANUARY, signed: FEBRUARY},
             _expect(
-                _lims_versions(memo_title),
+                _lims_versions(memo_title, signed=signed_version),
                 before=FEBRUARY,
-                requested=(SIGNED,),
+                requested=(signed,),
                 fetched=True,
-                stored=((SIGNED_VERSION, FEBRUARY), (memo, JANUARY)),
+                stored=((signed_version, FEBRUARY), (memo, JANUARY)),
                 after=FEBRUARY,
             ),
-            cached=((SIGNED, FEBRUARY), (MEMO, JANUARY)),
+            cached=((signed, FEBRUARY), (MEMO, JANUARY)),
         )
     )
 
@@ -418,6 +429,7 @@ def test_dc_enrollment_attachment(replay, label, scenario):
                 fetched=True,
                 stored=((current_draft, FEBRUARY), (memo, JANUARY)),
                 after=FEBRUARY,
+                alternates=int(new_url != INTRODUCED_HTML),
             ),
         ),
     )
@@ -536,10 +548,11 @@ def test_dc_moved_signed_act(replay):
             _expect(
                 _lims_versions(signed=moved),
                 before=JANUARY,
-                requested=(MOVED_SIGNED, ENROLLED, INTRODUCED),
+                requested=(MOVED_SIGNED, SIGNED, ENROLLED, INTRODUCED),
                 fetched=True,
                 stored=stored,
                 after=JANUARY,
+                alternates=1,
             ),
         ),
         Scrape(
