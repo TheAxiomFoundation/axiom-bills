@@ -169,7 +169,7 @@ def compute_one_bill(
     text_row = stored_text
     if text_row is None:
         bill = conn.execute(
-            "SELECT jurisdiction FROM bills WHERE id = ?", (bill_id,)
+            "SELECT jurisdiction, chamber FROM bills WHERE id = ?", (bill_id,)
         ).fetchone()
         jurisdiction = bill["jurisdiction"] if bill else None
         if jurisdiction == "us-dc":
@@ -187,7 +187,11 @@ def compute_one_bill(
             text_row = max(
                 text_rows,
                 key=lambda r: (
-                    stage_rank(r["version_label"], jurisdiction=jurisdiction),
+                    stage_rank(
+                        r["version_label"],
+                        jurisdiction=jurisdiction,
+                        origin_chamber=bill["chamber"] if bill else None,
+                    ),
                     r["fetched_at"] or "",
                 ),
                 default=None,

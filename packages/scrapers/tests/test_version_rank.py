@@ -5,6 +5,7 @@ from __future__ import annotations
 from itertools import combinations
 
 import pytest
+from hypothesis import given, strategies as st
 
 from axiom_bills._common.version_rank import stage_rank
 
@@ -174,3 +175,57 @@ def test_stored_referral_precedes_report(chamber):
     assert stage_rank(f"referred-in-{chamber}-html", jurisdiction="us") < stage_rank(
         f"reported-in-{chamber}-html", jurisdiction="us"
     )
+
+
+@pytest.mark.parametrize(
+    ("origin", "first", "second"),
+    [("lower", "House", "Senate"), ("upper", "Senate", "House")],
+)
+@given(
+    separator=st.sampled_from([" ", "-", "_"]),
+    suffix=st.sampled_from(["", "-html", ".pdf", "_xml", "-txt"]),
+)
+def test_federal_chamber_order(origin, first, second, separator, suffix):
+    labels = [
+        f"Reported in {first}",
+        f"Engrossed in {first}",
+        f"Reported in {second}",
+        f"Engrossed Amendment {second}",
+        "Enrolled Bill",
+        "Public Law",
+    ]
+    ranks = [
+        stage_rank(
+            label.replace(" ", separator) + suffix,
+            jurisdiction="us",
+            origin_chamber=origin,
+        )
+        for label in labels
+    ]
+    assert ranks == sorted(set(ranks))
+    assert stage_rank(
+        f"Reported to {second}", jurisdiction="us", origin_chamber=origin
+    ) == ranks[2]
+    assert stage_rank(
+        f"Engrossed Amendment in {second}", jurisdiction="us", origin_chamber=origin
+    ) == ranks[3]
+
+
+@pytest.mark.parametrize("origin", [None, "", "joint", "executive", "unknown"])
+def test_unrecognized_origin_keeps_federal_ranks(origin):
+    for label in _EXPECTED_STORED_RANKS:
+        assert stage_rank(label, jurisdiction="us", origin_chamber=origin) == stage_rank(
+            label, jurisdiction="us"
+        )
+
+
+@pytest.mark.parametrize("origin", ["lower", "upper"])
+def test_origin_does_not_reinterpret_other_labels(origin):
+    for label in ("Unknown", "Unreported in Senate", "Reported in House Memorandum"):
+        assert stage_rank(label, jurisdiction="us", origin_chamber=origin) == stage_rank(
+            label, jurisdiction="us"
+        )
+    for label in ("Reported in House", "Reported in Senate", "Engrossed Amendment Senate"):
+        assert stage_rank(label, jurisdiction="us-ny", origin_chamber=origin) == stage_rank(
+            label, jurisdiction="us-ny"
+        )
