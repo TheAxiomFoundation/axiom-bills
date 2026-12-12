@@ -70,7 +70,7 @@ def fetch_for_jurisdiction(
             # Pick one preferred version per bill so we don't pull all 8
             # textVersions × 4 formats per bill on first pass.
             bills = conn.execute(
-                "SELECT id FROM bills WHERE jurisdiction = ?",
+                "SELECT id, chamber FROM bills WHERE jurisdiction = ?",
                 (jurisdiction,),
             ).fetchall()
 
@@ -106,7 +106,11 @@ def fetch_for_jurisdiction(
                     candidates = sorted(
                         (v for v in versions if v["format"].lower() in fmt_pref),
                         key=lambda v: (
-                            -stage_rank(v["label"], jurisdiction=jurisdiction),
+                            -stage_rank(
+                                v["label"],
+                                jurisdiction=jurisdiction,
+                                origin_chamber=bill["chamber"],
+                            ),
                             fmt_pref[v["format"].lower()],
                         ),
                     )

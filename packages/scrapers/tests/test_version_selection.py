@@ -48,6 +48,11 @@ def bill_editions(tmp_path, request):
         BillVersion(label=label, source_url=_document_url(label), format="html")
         for label in (other_label, selected_label)
     ]
+    db_path = _bill_db(tmp_path, jurisdiction, bill_number, "lower", (other, selected))
+    return db_path, jurisdiction, other, selected
+
+
+def _bill_db(tmp_path, jurisdiction, bill_number, chamber, versions):
     db_path = str(tmp_path / "bills.sqlite")
     with closing(sqlite3.connect(db_path)) as conn:
         for migration in ("001_init.sql", "004_encodings_and_citations.sql"):
@@ -59,15 +64,15 @@ def bill_editions(tmp_path, request):
         )
         conn.execute(
             "INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)"
-            " VALUES ('bill', ?, 'session', 'lower', ?, ?)",
-            (jurisdiction, bill_number, _document_url(bill_number)),
+            " VALUES ('bill', ?, 'session', ?, ?, ?)",
+            (jurisdiction, chamber, bill_number, _document_url(bill_number)),
         )
         conn.executemany(
             "INSERT INTO bill_versions (id, bill_id, label, source_url, format)"
             " VALUES (?, 'bill', ?, ?, ?)",
-            [(v.label, v.label, v.source_url, v.format) for v in (other, selected)],
+            [(v.label, v.label, v.source_url, v.format) for v in versions],
         )
-    return db_path, jurisdiction, other, selected
+    return db_path
 
 
 @pytest.fixture
@@ -94,6 +99,10 @@ def test_fetch_picks_legislative_edition(bill_editions, text_fetcher, monkeypatc
         other.source_url: OTHER_TEXT.encode(),
         selected.source_url: SELECTED_TEXT.encode(),
     }
+    _assert_fetch(text_fetcher, monkeypatch, db_path, jurisdiction, documents, selected)
+
+
+def _assert_fetch(text_fetcher, monkeypatch, db_path, jurisdiction, documents, selected):
     http = Mock()
     http.get.side_effect = lambda url: SimpleNamespace(
         status_code=200, content=documents[url]
@@ -113,17 +122,21 @@ def test_fetch_picks_legislative_edition(bill_editions, text_fetcher, monkeypatc
 def test_diff_picks_legislative_edition_and_effective_date(bill_editions, monkeypatch):
     db_path, _, other, selected = bill_editions
 
+    editions = [
+        (other, OTHER_TEXT, "2026-10-01 00:00:00"),
+        (selected, SELECTED_TEXT, "2026-10-02 00:00:00"),
+    ]
+    _assert_diff(monkeypatch, db_path, editions)
+
+
+def _assert_diff(monkeypatch, db_path, editions):
     def unexpected_corpus(*args, **kwargs):
         pytest.fail("Edition selection should not contact the corpus")
 
     monkeypatch.setattr(diff_precompute, "fetch_corpus", unexpected_corpus)
 
-    earlier, later = "2026-10-01 00:00:00", "2026-10-02 00:00:00"
     with connect(db_path) as conn:
-        for version, text, fetched_at in (
-            (other, OTHER_TEXT, earlier),
-            (selected, SELECTED_TEXT, later),
-        ):
+        for version, text, fetched_at in editions:
             conn.execute(
                 "INSERT INTO bill_texts (id, bill_id, version_label, source_url, format,"
                 " text, text_sha256, fetched_at) VALUES (?, 'bill', ?, ?, ?, ?, ?, ?)",
@@ -144,3 +157,103 @@ def test_diff_picks_legislative_edition_and_effective_date(bill_editions, monkey
         payload["source_text_sha256"]
         == hashlib.sha256(SELECTED_TEXT.encode()).hexdigest()
     )
+
+
+@pytest.fixture(params=[False, True], ids=["display", "stored"])
+def stored_labels(request):
+    return request.param
+
+
+@pytest.fixture(params=[False, True], ids=["forward", "reverse"])
+def reverse_order(request):
+    return request.param
+
+
+@pytest.fixture(
+    params=[
+        ("lower", "Referred in Senate"),
+        ("upper", "Referred in House"),
+        ("lower", "Received in Senate"),
+        ("lower", "Held at Desk Senate"),
+    ],
+    ids=["senate-referral", "house-referral", "senate-receipt", "senate-hold"],
+)
+def cross_chamber_editions(tmp_path, request, stored_labels, reverse_order):
+    origin, intermediate = request.param
+    if origin == "lower":
+        number, first, second = "HR1", "House", "Senate"
+    else:
+        number, first, second = "S1", "Senate", "House"
+
+    def version(label, fmt):
+        if stored_labels:
+            label = label.lower().replace(" ", "-") + "-" + fmt
+        return BillVersion(label=label, source_url=_document_url(label), format=fmt)
+
+    # Give the earlier editions both the preferred formats and newer fetch times.
+    report = version(f"Reported in {second}", "pdf")
+    editions = [
+        (version(f"Engrossed in {first}", "html"), OTHER_TEXT, "2026-10-03"),
+        (version(intermediate, "xml"), "Effective March 1, 2027.", "2026-10-02"),
+        (report, SELECTED_TEXT, "2026-10-01"),
+    ]
+    if reverse_order:
+        editions.reverse()
+    db_path = _bill_db(tmp_path, "us", number, origin, [v for v, _, _ in editions])
+    return db_path, editions, report
+
+
+def test_cross_chamber_fetch(cross_chamber_editions, text_fetcher, monkeypatch):
+    db_path, editions, report = cross_chamber_editions
+    documents = {v.source_url: text.encode() for v, text, _ in editions}
+    _assert_fetch(text_fetcher, monkeypatch, db_path, "us", documents, report)
+
+
+def test_cross_chamber_diff(cross_chamber_editions, monkeypatch):
+    db_path, editions, _ = cross_chamber_editions
+    _assert_diff(monkeypatch, db_path, editions)
+
+
+@pytest.fixture(params=[("lower", "HR1", "Senate"), ("upper", "S1", "House")])
+def later_editions(tmp_path, request, later_label):
+    origin, number, second = request.param
+    report = BillVersion(
+        label=f"Reported in {second}", source_url=_document_url("report"), format="html"
+    )
+    later = BillVersion(
+        label=later_label, source_url=_document_url("later"), format="pdf"
+    )
+    db_path = _bill_db(tmp_path, "us", number, origin, [report, later])
+    return db_path, report, later
+
+
+@pytest.fixture(
+    params=[
+        "Engrossed Amendment House",
+        "Engrossed Amendment Senate",
+        "engrossed-amendment-in-house-pdf",
+        "engrossed-amendment-in-senate-pdf",
+        "Enrolled Bill",
+        "Public Law",
+    ]
+)
+def later_label(request):
+    return request.param
+
+
+def test_later_edition_fetch(later_editions, text_fetcher, monkeypatch):
+    db_path, report, later = later_editions
+    documents = {
+        report.source_url: OTHER_TEXT.encode(),
+        later.source_url: SELECTED_TEXT.encode(),
+    }
+    _assert_fetch(text_fetcher, monkeypatch, db_path, "us", documents, later)
+
+
+def test_later_edition_diff(later_editions, monkeypatch):
+    db_path, report, later = later_editions
+    editions = [
+        (report, OTHER_TEXT, "2026-10-03"),
+        (later, SELECTED_TEXT, "2026-10-01"),
+    ]
+    _assert_diff(monkeypatch, db_path, editions)

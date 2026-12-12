@@ -43,6 +43,7 @@ _FEDERAL_EDITION_RANKS = {
     "referral instructions senate": 20,
 }
 
+_SECOND_CHAMBER = {"lower": "senate", "upper": "house"}
 _FORMAT_SUFFIXES = {"html", "pdf", "txt", "xml"}
 
 _FEDERAL_STAGE_WORD_RANKS = {
@@ -77,7 +78,12 @@ _STAGE_KEYWORDS: list[tuple[str, int]] = [
 ]
 
 
-def stage_rank(label: str | None, *, jurisdiction: str | None = None) -> int:
+def stage_rank(
+    label: str | None,
+    *,
+    jurisdiction: str | None = None,
+    origin_chamber: str | None = None,
+) -> int:
     """Higher = later in the legislative process. Unknown → 0."""
     if not label:
         return 0
@@ -93,6 +99,20 @@ def stage_rank(label: str | None, *, jurisdiction: str | None = None) -> int:
     edition, _, suffix = normalized.rpartition(" ")
     if suffix not in _FORMAT_SUFFIXES:
         edition = normalized
+    # A second-chamber report follows the original engrossment (60). Either
+    # chamber's engrossed amendment outranks that report, below enrollment (80).
+    second = _SECOND_CHAMBER.get(origin_chamber)
+    if second:
+        if edition in (f"reported in {second}", f"reported to {second}"):
+            return 65
+        if edition in {
+            "engrossed amendment house",
+            "engrossed amendment senate",
+            "engrossed amendment in house",
+            "engrossed amendment in senate",
+        }:
+            return 70
+
     if edition in _FEDERAL_EDITION_RANKS:
         return _FEDERAL_EDITION_RANKS[edition]
 
