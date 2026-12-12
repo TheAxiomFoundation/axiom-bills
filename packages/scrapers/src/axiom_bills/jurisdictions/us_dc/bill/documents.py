@@ -71,14 +71,15 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
         return []
     _ensure_storage(conn)
 
-    # Replace this bill's snapshot without discarding historical editions.
-    conn.execute("DELETE FROM dc_current_versions WHERE bill_id = ?", (bill_id,))
-    conn.execute("DELETE FROM dc_latest_text_fetches WHERE bill_id = ?", (bill_id,))
     current_urls = {effective_source_url(version.source_url) for version in versions}
-    conn.executemany(
-        "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
-        ((bill_id, url) for url in current_urls),
-    )
+    if current_urls != current_version_urls(conn, bill_id):
+        # A changed snapshot supersedes the previous equal-role tie-breaker.
+        conn.execute("DELETE FROM dc_current_versions WHERE bill_id = ?", (bill_id,))
+        conn.execute("DELETE FROM dc_latest_text_fetches WHERE bill_id = ?", (bill_id,))
+        conn.executemany(
+            "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
+            ((bill_id, url) for url in current_urls),
+        )
     if not versions:
         return []
     roles = source_roles(conn, bill_id)
@@ -299,8 +300,13 @@ def fetch_candidates(
     return list(candidates.values())
 
 
-def _cached_rank(label: str, url: str, roles: dict[str, str], fetched_role: str | None) -> int:
+def _cached_rank(
+    label: str, url: str, stored_format: str, roles: dict[str, str], fetched_role: str | None
+) -> int:
     if roles.get(effective_source_url(url)) in _EXCLUDED:
+        return 0
+    # A corrected download format cannot validate bytes already extracted as HTML.
+    if effective_source_format(url, stored_format) != stored_format:
         return 0
     # Current positive metadata applies to a download. Legacy bytes can
     # only retain the role inferred from the URL and label saved with them.
@@ -324,7 +330,9 @@ def keep_cached_text(
         if row is not None:
             fetched_role = row["role"]
     label = version["label"]
-    return _cached_rank(label, cached_url, roles, fetched_role) > _version_rank(label, new_url, roles)
+    return _cached_rank(label, cached_url, cached["format"], roles, fetched_role) > _version_rank(
+        label, new_url, roles
+    )
 
 
 def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.Row]) -> sqlite3.Row | None:
@@ -340,8 +348,8 @@ def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.
     has_roles = _has_table(conn, "dc_cached_text_roles")
     if has_roles:
         rows = conn.execute("""
-            SELECT texts.id, texts.version_label, texts.source_url, texts.text, texts.text_sha256,
-                   texts.fetched_at, fetched.role AS fetched_role
+            SELECT texts.id, texts.version_label, texts.source_url, texts.format,
+                   texts.text, texts.text_sha256, texts.fetched_at, fetched.role AS fetched_role
               FROM bill_texts AS texts
               LEFT JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id
              WHERE texts.bill_id = ?
@@ -350,7 +358,7 @@ def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.
     ranked = []
     for row in rows:
         fetched_role = row["fetched_role"] if has_roles else None
-        rank = _cached_rank(row["version_label"], row["source_url"], roles, fetched_role)
+        rank = _cached_rank(row["version_label"], row["source_url"], row["format"], roles, fetched_role)
         if rank:
             current = effective_source_url(row["source_url"]) in current_urls
             # A successful fallback can compete with a current URL whose

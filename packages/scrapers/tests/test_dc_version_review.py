@@ -248,11 +248,13 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
                 UPDATE bill_texts SET fetched_at = '2026-12-01 00:00:00' WHERE id = NEW.id;
             END;
         """)
-    fallback, recovered, repeated, later_fallback = observe(
+    fallback, recovered, repeated, later_fallback, unavailable, available_again = observe(
         Scrape(replacement, old_documents, ()),
         Scrape(None, all_documents, ()),
         Scrape(None, all_documents, ()),
         Scrape(None, old_documents, ()),
+        Scrape(replacement, {}, ()),
+        Scrape(None, all_documents, ()),
     )
     old_text = (("SignedEnacted", historical, "pdf"), JANUARY)
     current_text = (("legislation text", current, "pdf"), MARCH)
@@ -265,6 +267,14 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
     _assert_selection(
         later_fallback, before=MARCH, requested=(current, historical), chosen=old_text, after=JANUARY,
     )
+    assert unavailable[0] == later_fallback[0]
+    assert unavailable[5] == later_fallback[5]
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
+        assert conn.execute("SELECT fetched_at FROM bill_texts").fetchall() == [
+            ("2026-12-01 00:00:00",), ("2026-12-01 00:00:00",),
+        ]
+    _assert_selection(unavailable, before=JANUARY, requested=(current, historical), after=JANUARY)
+    _assert_selection(available_again, before=JANUARY, requested=(current,), chosen=current_text, after=MARCH)
 
 
 def test_dc_other_current_signed_url_precedes_historical_alternate_after_404(observe):

@@ -1,6 +1,10 @@
 """D.C. cached-text provenance across rescrapes and fallback downloads."""
 
 import json
+import sqlite3
+from contextlib import closing
+
+import pytest
 
 from . import test_dc_version_parity
 from .test_dc_version_parity import (
@@ -84,6 +88,61 @@ def test_dc_legacy_signed_path_keeps_rank_when_rescraped_as_generic_text(observe
     assert _requests(relabelled) == (_url(enrollment),)
     assert relabelled[3]["fetched"] == 1
     _assert_diff(relabelled, before=JANUARY, after=JANUARY)
+
+
+@pytest.mark.parametrize("same_label", [False, True], ids=["different-label", "same-label"])
+def test_dc_legacy_pdf_cached_as_html_yields_to_enrollment(observe, tmp_path, same_label):
+    signed = "/downloads/LIMS/12345/Signed_Act/B26-0001.pdf?Id=1000"
+    fragmented = f"{signed}#page=1"
+    old_text = "%PDF-1.7\n1 0 obj\nendobj"
+    legacy = {"legislationHistory": [{"type": "SignedEnacted", "actionURL": fragmented}]}
+    current = {"legislationHistory": [_enrollment_action()]}
+    if same_label:
+        legacy["legislationTextUrl"] = fragmented
+        current["legislationTextUrl"] = ENROLLED
+    observe(Scrape(legacy, None, (), cached=((fragmented, old_text),), legacy=True))
+    path = tmp_path / "bills.sqlite"
+    # Recreate the extraction format and URL written by the old scraper.
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE bill_versions SET format = 'html' WHERE source_url = ?", (_url(fragmented),))
+        conn.execute("UPDATE bill_texts SET format = 'html' WHERE source_url = ?", (_url(fragmented),))
+
+    def extract_pdf(format_, body):
+        return body.decode() if format_ == "pdf" else None
+
+    unavailable, fallback, recovered = observe(
+        Scrape(None, {}, ()),
+        Scrape(current, {ENROLLED: FEBRUARY}, ()),
+        Scrape(None, {signed: JANUARY}, ()),
+        to_text=extract_pdf,
+    )
+    signed_label = "legislation text" if same_label else "SignedEnacted"
+    enrolled_label = "legislation text" if same_label else "Enrollment"
+    legacy_row = (signed_label, _url(fragmented), "html", old_text, _sha(old_text))
+    assert _requests(unavailable) == (_url(signed),)
+    assert unavailable[3]["skipped"] == 1
+    assert unavailable[5] == [legacy_row]
+
+    assert _requests(fallback) == (_url(signed), _url(ENROLLED))
+    assert fallback[3]["fetched"] == 1
+    assert (enrolled_label, _url(ENROLLED), "pdf", FEBRUARY, _sha(FEBRUARY)) in fallback[5]
+    if not same_label:
+        assert legacy_row in fallback[5]
+    assert json.loads(fallback[6][0][0]) == _diff(FEBRUARY)
+    assert fallback[1] == _diff(None)
+    _assert_diff(unavailable, before=None, after=None)
+
+    assert _requests(recovered) == (_url(signed),)
+    assert (signed_label, _url(signed), "pdf", JANUARY, _sha(JANUARY)) in recovered[5]
+    _assert_diff(recovered, before=FEBRUARY, after=JANUARY)
+    with closing(sqlite3.connect(path)) as conn:
+        sources = conn.execute("""
+            SELECT source_url FROM bill_versions
+            UNION SELECT source_url FROM dc_version_alternates
+            """)
+        assert {_url(url) for url in (ENROLLED, signed if same_label else fragmented)} <= {
+            url for (url,) in sources
+        }
 
 
 def test_dc_signed_cache_survives_same_label_draft_fallback(observe):

@@ -173,7 +173,7 @@ def compute_one_bill(
         # enrolled one whenever their fetch times interleaved.
         text_rows = conn.execute(
             """
-            SELECT source_url, version_label, text, text_sha256, fetched_at,
+            SELECT id, source_url, version_label, format, text, text_sha256, fetched_at,
                    (SELECT jurisdiction FROM bills WHERE id = ?) AS jurisdiction
               FROM bill_texts
              WHERE bill_id = ?
