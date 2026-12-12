@@ -14,6 +14,7 @@ from .test_dc_version_parity import (
     ENROLLMENT_VERSION,
     FEBRUARY,
     INTRODUCED,
+    INTRODUCED_HTML,
     JANUARY,
     MARCH,
     MEMO,
@@ -340,22 +341,46 @@ def _signed_action(url):
     return {"type": "SignedEnacted", "actionURL": url}
 
 
-def test_dc_historical_preferred_format_is_tried_before_current_signed_pdf(observe):
-    historical = "/documents/older-signed.html"
+@pytest.mark.parametrize("historical_live", [True, False], ids=["both-live", "replacement-only"])
+def test_dc_current_signed_pdf_is_tried_before_historical_html(observe, historical_live):
+    historical = "/downloads/LIMS/999999998/Signed_Act/B26-0001?Id=999999998"
     initial = {"legislationHistory": [_signed_action(historical)]}
     replacement = {"legislationHistory": [_signed_action(SIGNED)]}
-    _, result = observe(
-        Scrape(initial, None, ()),
-        Scrape(replacement, {SIGNED: MARCH}, ()),
+    documents = {SIGNED: MARCH}
+    if historical_live:
+        documents[historical] = JANUARY
+    first, result = observe(
+        Scrape(initial, {historical: JANUARY}, ()),
+        Scrape(replacement, documents, ()),
     )
     _assert_selection(
-        result, requested=(historical, SIGNED),
+        first, requested=(historical,),
+        chosen=(("SignedEnacted", historical, "html"), JANUARY), after=JANUARY,
+    )
+    _assert_selection(
+        result, before=JANUARY, requested=(SIGNED,),
         chosen=(SIGNED_VERSION, MARCH), after=MARCH,
     )
 
 
+@pytest.mark.parametrize("prefer_pdf", [False, True], ids=["html-first", "pdf-first"])
+def test_dc_current_signed_urls_use_format_preference_and_stable_ties(observe, prefer_pdf):
+    unavailable = "/documents/unavailable-signed.html"
+    html = "/documents/signed.html"
+    detail = {"legislationHistory": [_signed_action(url) for url in (unavailable, html, SIGNED)]}
+    formats = ("pdf", "html") if prefer_pdf else ("html", "pdf")
+    (result,) = observe(Scrape(detail, {html: JANUARY, SIGNED: MARCH}, ()), prefer_format=formats)
+    if prefer_pdf:
+        _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, MARCH), after=MARCH)
+    else:
+        _assert_selection(
+            result, requested=(unavailable, html),
+            chosen=(("SignedEnacted", html, "html"), JANUARY), after=JANUARY,
+        )
+
+
 def test_dc_current_signed_url_precedes_historical_url_under_different_label(observe, tmp_path):
-    historical = f"{SIGNED}?edition=1"
+    historical = "/documents/older-signed.html"
     current = f"{SIGNED}?edition=2"
     initial = {"legislationHistory": [_signed_action(historical)]}
     replacement = {
@@ -375,13 +400,13 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
         """)
     fallback, recovered, repeated, later_fallback, unavailable, available_again = observe(
         Scrape(replacement, old_documents, ()),
-        Scrape(None, all_documents, ()),
+        Scrape(replacement, all_documents, ()),
         Scrape(None, all_documents, ()),
         Scrape(None, old_documents, ()),
         Scrape(replacement, {}, ()),
         Scrape(None, all_documents, ()),
     )
-    old_text = (("SignedEnacted", historical, "pdf"), JANUARY)
+    old_text = (("SignedEnacted", historical, "html"), JANUARY)
     current_text = (("legislation text", current, "pdf"), MARCH)
     _assert_selection(first, requested=(historical,), chosen=old_text, after=JANUARY)
     _assert_selection(
@@ -400,6 +425,46 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
         ]
     _assert_selection(unavailable, before=JANUARY, requested=(current, historical), after=JANUARY)
     _assert_selection(available_again, before=JANUARY, requested=(current,), chosen=current_text, after=MARCH)
+
+
+def test_dc_empty_rescrape_preserves_latest_same_role_fetch(observe, tmp_path):
+    current = "/documents/replacement-signed.pdf"
+    initial = {"legislationHistory": [_signed_action(SIGNED)]}
+    replacement = {"legislationTextUrl": current, "legislationHistory": [_signed_action(current)]}
+    _, _, fallback = observe(
+        Scrape(initial, {SIGNED: JANUARY}, ()),
+        Scrape(replacement, {current: MARCH}, ()),
+        Scrape(None, {SIGNED: JANUARY}, ()),
+    )
+    _assert_selection(
+        fallback, before=MARCH, requested=(current, SIGNED),
+        chosen=(SIGNED_VERSION, JANUARY), after=JANUARY,
+    )
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn, conn:
+        # Downloading identical bytes again records success without changing fetched_at.
+        conn.execute("UPDATE bill_texts SET fetched_at = ? WHERE source_url = ?", ("2036-01-01", _url(SIGNED)))
+        conn.execute("UPDATE bill_texts SET fetched_at = ? WHERE source_url = ?", ("2036-01-02", _url(current)))
+    cached, empty = observe(Scrape(None, None, ()), Scrape({}, None, ()))
+    assert cached[1] == empty[1] == _expect((), before=JANUARY)[1]
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
+        assert conn.execute("SELECT source_url FROM dc_current_versions").fetchall() == []
+
+
+def test_dc_historical_signed_role_precedes_current_introduced_html(observe):
+    _, result = observe(
+        Scrape({"legislationHistory": [_signed_action(SIGNED)]}, None, ()),
+        Scrape({"legislationTextUrl": INTRODUCED_HTML}, {SIGNED: JANUARY, INTRODUCED_HTML: MARCH}, ()),
+    )
+    _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
+
+
+def test_dc_attachment_alias_in_same_response_can_identify_signed_act(observe):
+    detail = {
+        "legislationHistory": [_signed_action(SIGNED)],
+        "otherDocuments": [{"documentTitle": "Attachment", "url": f"{SIGNED}#attachment"}],
+    }
+    (result,) = observe(Scrape(detail, {SIGNED: JANUARY}, ()))
+    _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
 
 
 def test_dc_other_current_signed_url_precedes_historical_alternate_after_404(observe):

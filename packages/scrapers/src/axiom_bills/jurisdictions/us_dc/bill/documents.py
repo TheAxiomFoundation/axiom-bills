@@ -92,13 +92,14 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
 
     current_urls = {effective_source_url(version.source_url) for version in versions}
     if current_urls != current_version_urls(conn, bill_id):
-        # A changed snapshot supersedes the previous equal-role tie-breaker.
         conn.execute("DELETE FROM dc_current_versions WHERE bill_id = ?", (bill_id,))
-        conn.execute("DELETE FROM dc_latest_text_fetches WHERE bill_id = ?", (bill_id,))
-        conn.executemany(
-            "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
-            ((bill_id, url) for url in current_urls),
-        )
+        if current_urls:
+            # A changed nonempty listing supersedes the previous fetch tie-breaker.
+            conn.execute("DELETE FROM dc_latest_text_fetches WHERE bill_id = ?", (bill_id,))
+            conn.executemany(
+                "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
+                ((bill_id, url) for url in current_urls),
+            )
     if not versions:
         return []
     roles = source_roles(conn, bill_id)
@@ -335,7 +336,7 @@ def fetch_candidates(
         rank = _version_rank(version["label"], url, roles)
         format_rank = format_preference.get(effective_source_format(url, version["format"]).lower())
         if rank and format_rank is not None:
-            ranked.append((-rank, format_rank, url not in current_urls, url, version))
+            ranked.append((-rank, url not in current_urls, format_rank, url, version))
 
     candidates = {}
     for _, _, _, url, version in sorted(ranked, key=lambda row: row[:3]):

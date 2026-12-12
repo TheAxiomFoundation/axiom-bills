@@ -7,11 +7,14 @@ from contextlib import closing
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from axiom_bills._common import corpus_client, db, diff_precompute
 from axiom_bills._common.models import Bill, BillVersion, ScrapeResult, Session
+
+from .test_dc_version_parity import _isolated_axiom_imports, _stub_parser_if_missing
 
 REPO = Path(__file__).resolve().parents[3]
 CITATION = "26 USC 999998"
@@ -114,12 +117,16 @@ def _seed_rule_index(conn, bill_id):
     )
 
 
-def _cache_text(conn, bill_id, edition, amount, fetched_at):
-    text = (
+def _amendment(amount, effective_date="April 9, 2037"):
+    return (
         "Section 999998 of the Synthetic Review Act (26 U.S.C. 999998) "
         f"is amended by striking ``{amount}'' and inserting ``$20,000,000''. "
-        "This measure shall take effect on April 9, 2037."
+        f"This measure shall take effect on {effective_date}."
     )
+
+
+def _cache_text(conn, bill_id, edition, amount, fetched_at):
+    text = _amendment(amount)
     sha = hashlib.sha256(text.encode()).hexdigest()
     conn.execute(
         "INSERT INTO bill_texts (id, bill_id, version_label, source_url, format, text,"
@@ -183,6 +190,38 @@ def test_dc_api_keeps_verified_signed_text_during_outage(db_path, api, selected_
         "Enrollment", "SignedEnacted",
     ]
     assert selected_needles(bill_id) == [SIGNED_AMOUNT]
+
+
+def test_dc_api_uses_replacement_pdf_when_historical_html_is_live(db_path, selected_needles, monkeypatch):
+    signed = BillVersion(label="SignedEnacted", source_url=f"{SIGNED_DIRECTORY}/old?Id=999999998",
+                         format="html", document_role="signed_act")
+    replacement = BillVersion(label="legislation text", source_url=f"{SIGNED_DIRECTORY}/replacement.pdf",
+                              format="pdf", document_role="signed_act")
+    bill_id = _write_snapshot(db_path, "us-dc", signed)
+    with db.connect(db_path) as conn:
+        _seed_rule_index(conn, bill_id)
+        _cache_text(conn, bill_id, signed, SIGNED_AMOUNT, EARLIER)
+    assert selected_needles(bill_id) == [SIGNED_AMOUNT]
+    assert _write_snapshot(db_path, "us-dc", replacement) == bill_id
+
+    corrected = _amendment(ENROLLED_AMOUNT, "April 10, 2037")
+    documents = {signed.source_url: _amendment(SIGNED_AMOUNT), replacement.source_url: corrected}
+    http = Mock()
+    http.get.side_effect = lambda url: SimpleNamespace(status_code=200, content=documents[url].encode())
+    with _isolated_axiom_imports(), monkeypatch.context() as patches:
+        _stub_parser_if_missing(patches)
+        from axiom_bills._common import text_fetcher
+
+        patches.setattr(text_fetcher, "RateLimitedClient", lambda **_: http)
+        patches.setattr(text_fetcher, "_to_text", lambda fmt, body: body.decode())
+        text_fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
+
+    with db.connect(db_path) as conn:
+        result = diff_precompute.compute_one_bill(conn, bill_id, db_path=db_path)
+    assert selected_needles(bill_id) == [ENROLLED_AMOUNT]
+    assert result["source_text_sha256"] == hashlib.sha256(corrected.encode()).hexdigest()
+    assert result["statutory_effective_from"] == "2037-04-10"
+    http.get.assert_called_once_with(replacement.source_url)
 
 
 def test_dc_api_keeps_citation_context_with_no_eligible_text(db_path, api, selected_needles):
