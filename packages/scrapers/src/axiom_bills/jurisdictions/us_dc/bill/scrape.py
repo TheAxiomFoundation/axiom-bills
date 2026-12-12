@@ -242,7 +242,13 @@ def _detail_url(number: str) -> str:
 def _absolute_url(url: str | None) -> str:
     if not url:
         return ""
-    return urljoin(ROOT, url)
+    absolute = urljoin(ROOT, url)
+    if absolute.lower().startswith(("http://", "https://")) and url.partition("#")[0].endswith("?"):
+        # urljoin can drop an empty query, which is part of HTTPX's request target.
+        target, separator, fragment = absolute.partition("#")
+        if "?" not in target:
+            return f"{target}?{separator}{fragment}"
+    return absolute
 
 
 def _parse_datetime(value: Any) -> datetime | None:

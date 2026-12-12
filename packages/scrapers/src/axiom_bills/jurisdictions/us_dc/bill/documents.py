@@ -5,6 +5,8 @@ import sqlite3
 from enum import StrEnum
 from urllib.parse import urlsplit
 
+import httpx
+
 from axiom_bills._common.models import BillVersion
 
 
@@ -48,10 +50,27 @@ def preferred_role(first: str, second: str) -> str:
     return max(first, second, key=lambda role: _ROLE_PRIORITY.get(role, 0))
 
 
-def effective_source_url(url: str) -> str:
-    """Identify the HTTP download while preserving the query string."""
+def download_url(url: str) -> str:
+    """Drop HTTP fragments while retaining the spelling of the source URL."""
     if url.lower().startswith(("http://", "https://")):
         return url.partition("#")[0]
+    return url
+
+
+def effective_source_url(url: str) -> str:
+    """Key an HTTP download by its HTTPX URL and request target."""
+    if not url.lower().startswith(("http://", "https://")):
+        return url
+    url = download_url(url)
+    try:
+        urlsplit(url)  # Use the same authority validation as RateLimitedClient.
+        source = httpx.URL(url)
+        if source.is_absolute_url:
+            # Rebuild with the normalized scheme and the full request target.
+            # raw_path supplies "/" and retains an explicitly empty query.
+            return str(source.copy_with(raw_path=source.raw_path))
+    except (ValueError, httpx.InvalidURL):
+        pass
     return url
 
 
@@ -96,7 +115,7 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
     # eligible URLs displaced by the label constraint for download fallback.
     by_label: dict[str, tuple[int, BillVersion]] = {}
     for version in versions:
-        rank = _version_rank(version.label, version.source_url, roles)
+        rank = _version_rank(version.label, effective_source_url(version.source_url), roles)
         if rank >= by_label.get(version.label, (-1, version))[0]:
             by_label[version.label] = (rank, version)
 
@@ -108,7 +127,7 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
     for prior in stored:
         current = by_label.get(prior.label)
         if current and current[0] == 0:
-            rank = _version_rank(prior.label, prior.source_url, roles)
+            rank = _version_rank(prior.label, effective_source_url(prior.source_url), roles)
             if rank:
                 by_label[prior.label] = (rank, prior)
 
@@ -117,16 +136,32 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
     representative_urls.update(
         effective_source_url(v.source_url) for v in stored if v.label not in by_label
     )
-    alternates = []
+    alternates: dict[str, BillVersion] = {}
     for version in [*stored, *versions]:
         url = effective_source_url(version.source_url)
         if url not in representative_urls and _version_rank(version.label, url, roles):
-            alternates.append((bill_id, url, version.label, version.format))
+            alternates[url] = version
+    if not alternates:
+        return representatives
+
+    # Refresh metadata under existing spellings so an old alias cannot take
+    # priority over the updated label or format during download fallback.
+    stored_aliases: dict[str, list[str]] = {}
+    for row in _alternate_rows(conn, bill_id):
+        source_url = row["source_url"]
+        url = effective_source_url(source_url)
+        if url in alternates:
+            stored_aliases.setdefault(url, []).append(source_url)
+    updates = []
+    for url, version in alternates.items():
+        source_urls = stored_aliases.get(url) or [download_url(version.source_url)]
+        for source_url in source_urls:
+            updates.append((bill_id, source_url, version.label, version.format))
     conn.executemany("""
         INSERT INTO dc_version_alternates (bill_id, source_url, label, format)
         VALUES (?, ?, ?, ?)
         ON CONFLICT (bill_id, source_url) DO UPDATE SET label = excluded.label, format = excluded.format
-        """, alternates)
+        """, updates)
     return representatives
 
 
@@ -212,10 +247,17 @@ def current_version_urls(conn: sqlite3.Connection, bill_id: str) -> set[str]:
     if not _has_table(conn, "dc_current_versions"):
         return set()
     return {
-        url for (url,) in conn.execute(
+        effective_source_url(url) for (url,) in conn.execute(
             "SELECT source_url FROM dc_current_versions WHERE bill_id = ?", (bill_id,)
         )
     }
+
+
+def _alternate_rows(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Cursor:
+    return conn.execute(
+        "SELECT label, source_url, format FROM dc_version_alternates WHERE bill_id = ? ORDER BY rowid",
+        (bill_id,),
+    )
 
 
 def alternate_versions(
@@ -225,18 +267,16 @@ def alternate_versions(
         return []
     known = {effective_source_url(row["source_url"]) for row in versions}
     return [
-        row for row in conn.execute(
-            "SELECT label, source_url, format FROM dc_version_alternates WHERE bill_id = ? ORDER BY rowid",
-            (bill_id,),
-        )
+        row for row in _alternate_rows(conn, bill_id)
         if effective_source_url(row["source_url"]) not in known
     ]
 
 
 def record_text_fetch(
-    conn: sqlite3.Connection, bill_id: str, text_id: str, version: sqlite3.Row, source_role: str | None
+    conn: sqlite3.Connection, bill_id: str, text_id: str, version: sqlite3.Row, roles: dict[str, str]
 ) -> None:
-    role = _eligible_role(version["label"], version["source_url"], source_role)
+    url = effective_source_url(version["source_url"])
+    role = _eligible_role(version["label"], url, roles.get(url))
     if role is None:
         return
     if not _has_table(conn, "dc_latest_text_fetches"):
@@ -257,7 +297,10 @@ def _eligible_role(label: str, url: str, role: str | None) -> str | None:
 
     # Rows written before role tracking can still identify editions by the
     # official LIMS download directory. Free-form edition titles cannot do so.
-    source = urlsplit(url)
+    try:
+        source = urlsplit(url)
+    except ValueError:
+        return None
     if source.hostname != "lims.dccouncil.gov":
         return None
     parts = source.path.lower().split("/")
@@ -276,7 +319,7 @@ def _eligible_role(label: str, url: str, role: str | None) -> str | None:
 
 
 def _version_rank(label: str, url: str, roles: dict[str, str]) -> int:
-    role = _eligible_role(label, url, roles.get(effective_source_url(url)))
+    role = _eligible_role(label, url, roles.get(url))
     return _ROLE_RANK[role] if role is not None else 0
 
 
@@ -303,7 +346,7 @@ def fetch_candidates(
 def _cached_rank(
     label: str, url: str, stored_format: str, roles: dict[str, str], fetched_role: str | None
 ) -> int:
-    if roles.get(effective_source_url(url)) in _EXCLUDED:
+    if roles.get(url) in _EXCLUDED:
         return 0
     # A corrected download format cannot validate bytes already extracted as HTML.
     if effective_source_format(url, stored_format) != stored_format:
@@ -318,9 +361,9 @@ def keep_cached_text(
     conn: sqlite3.Connection, cached: sqlite3.Row, version: sqlite3.Row, roles: dict[str, str]
 ) -> bool:
     """Keep the stronger of two downloads competing for one cache label."""
-    cached_url = cached["source_url"]
-    new_url = version["source_url"]
-    if effective_source_url(cached_url) == effective_source_url(new_url):
+    cached_url = effective_source_url(cached["source_url"])
+    new_url = effective_source_url(version["source_url"])
+    if cached_url == new_url:
         return False
     fetched_role = None
     if _has_table(conn, "dc_cached_text_roles"):
@@ -335,7 +378,19 @@ def keep_cached_text(
     )
 
 
-def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.Row]) -> sqlite3.Row | None:
+def best_cached_text(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Row | None:
+    """Select the D.C. text to read from current and historical SQLite rows."""
+    if conn.in_transaction:
+        return _best_cached_text(conn, bill_id)
+    # Read metadata and text from the same snapshot while a scraper can write.
+    conn.execute("BEGIN")
+    try:
+        return _best_cached_text(conn, bill_id)
+    finally:
+        conn.execute("ROLLBACK")
+
+
+def _best_cached_text(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Row | None:
     roles = source_roles(conn, bill_id)
     current_urls = current_version_urls(conn, bill_id)
     last_fetch_id = None
@@ -345,22 +400,25 @@ def best_cached_text(conn: sqlite3.Connection, bill_id: str, rows: list[sqlite3.
         ).fetchone()
         if last_fetch is not None:
             last_fetch_id = last_fetch["text_id"]
-    has_roles = _has_table(conn, "dc_cached_text_roles")
-    if has_roles:
-        rows = conn.execute("""
-            SELECT texts.id, texts.version_label, texts.source_url, texts.format,
-                   texts.text, texts.text_sha256, texts.fetched_at, fetched.role AS fetched_role
-              FROM bill_texts AS texts
-              LEFT JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id
-             WHERE texts.bill_id = ?
-            """, (bill_id,)).fetchall()
+    role_column = "NULL"
+    role_join = ""
+    if _has_table(conn, "dc_cached_text_roles"):
+        role_column = "fetched.role"
+        role_join = "LEFT JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id"
+    rows = conn.execute(f"""
+        SELECT texts.id, texts.version_label, texts.source_url, texts.format,
+               texts.text, texts.text_sha256, texts.fetched_at, {role_column} AS fetched_role
+          FROM bill_texts AS texts
+          {role_join}
+         WHERE texts.bill_id = ?
+        """, (bill_id,))
 
     ranked = []
     for row in rows:
-        fetched_role = row["fetched_role"] if has_roles else None
-        rank = _cached_rank(row["version_label"], row["source_url"], row["format"], roles, fetched_role)
+        url = effective_source_url(row["source_url"])
+        rank = _cached_rank(row["version_label"], url, row["format"], roles, row["fetched_role"])
         if rank:
-            current = effective_source_url(row["source_url"]) in current_urls
+            current = url in current_urls
             # A successful fallback can compete with a current URL whose
             # cached bytes have the same role, even in the same clock tick.
             fetched = last_fetch_id is not None and row["id"] == last_fetch_id

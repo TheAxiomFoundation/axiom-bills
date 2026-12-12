@@ -3,7 +3,10 @@
 import sqlite3
 from contextlib import closing
 
+import httpx
 import pytest
+
+from axiom_bills.jurisdictions.us_dc.bill.documents import effective_source_url
 
 from . import test_dc_version_parity
 from .test_dc_version_parity import (
@@ -135,7 +138,15 @@ def test_dc_url_exclusions_follow_fragments_and_keep_query_strings(observe, role
     _assert_selection(repeated, before=FEBRUARY, requested=(eligible,), chosen=chosen, after=FEBRUARY)
 
 
-def test_dc_exclusion_on_stored_fragment_alias_takes_precedence(observe, tmp_path):
+@pytest.mark.parametrize(
+    "stored_alias",
+    [
+        "https://lims.dccouncil.gov/documents/notice.html?Id=1000#notice",
+        "HTTPS://LIMS.DCCOUNCIL.GOV:443/documents/moved/../notice.html?Id=1000#notice",
+    ],
+    ids=["fragment", "scheme-host-port-path-and-fragment"],
+)
+def test_dc_exclusion_on_stored_url_alias_takes_precedence(observe, tmp_path, stored_alias):
     notice = "/documents/notice.html?Id=1000"
     (initial,) = observe(Scrape(
         {"legislationTextUrl": notice}, None, (), cached=((notice, JANUARY),), legacy=True,
@@ -159,11 +170,125 @@ def test_dc_exclusion_on_stored_fragment_alias_takes_precedence(observe, tmp_pat
             """)
         conn.executemany(
             "INSERT INTO dc_document_roles SELECT id, ?, ? FROM bills",
-            [(_url(notice), "signed_act"), (_url(f"{notice}#notice"), "register")],
+            [(_url(notice), "signed_act"), (stored_alias, "register")],
         )
 
     (filtered,) = observe(Scrape(None, {notice: JANUARY}, ()))
     _assert_selection(filtered)
+
+
+@pytest.mark.parametrize(
+    "register_origin_path",
+    [
+        "https://LIMS.DCCOUNCIL.GOV/documents",
+        "https://lims.dccouncil.gov:443/documents",
+        "https://lims.dccouncil.gov/documents/moved/../.",
+        "HTTPS://LIMS.DCCOUNCIL.GOV:443/documents/moved/../.",
+    ],
+    ids=["host-case", "default-port", "dot-segments", "combined"],
+)
+def test_dc_register_excludes_all_cached_http_aliases_before_and_after_refetch(
+    observe, tmp_path, register_origin_path,
+):
+    notice = "/documents/register-notice.pdf?Id=1000"
+    display_notice = f"{notice}#page=1"
+    register = f"{register_origin_path}/register-notice.pdf?Id=1000#register"
+    assert httpx.URL(register).copy_with(fragment=None) == httpx.URL(_url(notice))
+    published = {"type": "ActPublished", "actionURL": notice}
+    (initial,) = observe(Scrape({"legislationHistory": [published]}, {notice: JANUARY}, ()))
+    _assert_selection(
+        initial, requested=(notice,),
+        chosen=(("ActPublished", notice, "pdf"), JANUARY), after=JANUARY,
+    )
+
+    # An earlier writer could leave the same download cached under several keys.
+    aliases = [
+        ("legislation text", "https://LIMS.DCCOUNCIL.GOV:443" + notice + "#historic"),
+        ("Introduction", "https://lims.dccouncil.gov/documents/extra/../register-notice.pdf?Id=1000"),
+    ]
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn, conn:
+        conn.executemany("""
+            INSERT INTO bill_texts (id, bill_id, version_label, source_url, format,
+                                    text, text_sha256, fetched_at)
+            SELECT ?, bill_id, ?, ?, format, text, text_sha256, fetched_at
+              FROM bill_texts WHERE version_label = 'ActPublished'
+            """, [(label, label, source) for label, source in aliases])
+
+    rescrape = {
+        "legislationTextUrl": display_notice,
+        "legislationHistory": [{**published, "data": {"dCRegisterURL": register}}],
+    }
+    filtered, repeated = observe(
+        Scrape(rescrape, {notice: JANUARY}, ()),
+        Scrape(None, {notice: JANUARY}, ()),
+    )
+    for observation in (filtered, repeated):
+        _assert_selection(observation)
+        assert ("legislation text", _url(display_notice), "pdf") in observation[0]
+        assert {row[1] for row in observation[5]} == {_url(notice), *(source for _, source in aliases)}
+
+
+@pytest.mark.parametrize(
+    "register",
+    [
+        "https://lims.dccouncil.gov/documents/notice.pdf?Id=2000",
+        "https://lims.dccouncil.gov/Documents/notice.pdf?Id=1000",
+        "https://lims.dccouncil.gov:444/documents/notice.pdf?Id=1000",
+        "http://lims.dccouncil.gov/documents/notice.pdf?Id=1000",
+    ],
+    ids=["query", "path-case", "non-default-port", "scheme"],
+)
+def test_dc_register_keeps_distinct_http_downloads_eligible(observe, register):
+    notice = "/documents/notice.pdf?Id=1000"
+    published = {"type": "ActPublished", "actionURL": notice}
+    _, distinct = observe(
+        Scrape({"legislationHistory": [published]}, {notice: JANUARY}, ()),
+        Scrape(
+            {"legislationHistory": [{**published, "data": {"dCRegisterURL": register}}]},
+            {notice: JANUARY, register: FEBRUARY},
+            (),
+        ),
+    )
+    _assert_selection(
+        distinct, before=JANUARY, requested=(notice,),
+        chosen=(("ActPublished", notice, "pdf"), JANUARY), after=JANUARY,
+    )
+
+
+def test_dc_http_url_keys_use_the_request_path_and_query():
+    no_path = "HTTP://LIMS.DCCOUNCIL.GOV:80#notice"
+    root_path = "http://lims.dccouncil.gov/"
+    empty_query = "http://lims.dccouncil.gov/?"
+    assert httpx.URL(no_path).raw_path == httpx.URL(root_path).raw_path
+    assert effective_source_url(no_path) == effective_source_url(root_path)
+    assert effective_source_url(empty_query) != effective_source_url(root_path)
+
+
+def test_dc_register_with_explicit_empty_query_has_a_distinct_request_target(observe):
+    notice = "/documents/notice.pdf"
+    (result,) = observe(Scrape({
+        "legislationHistory": [{
+            "type": "ActPublished",
+            "actionURL": notice,
+            "data": {"dCRegisterURL": f"{notice}?#register"},
+        }],
+    }, {notice: JANUARY}, ()))
+    _assert_selection(
+        result, requested=(notice,),
+        chosen=(("ActPublished", notice, "pdf"), JANUARY), after=JANUARY,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("relative.pdf#page=1", "relative.pdf#page=1"),
+        ("ftp://LIMS.DCCOUNCIL.GOV/file.pdf#page=1", "ftp://LIMS.DCCOUNCIL.GOV/file.pdf#page=1"),
+        ("https://LIMS.DCCOUNCIL.GOV:invalid/file.pdf#page=1", "https://LIMS.DCCOUNCIL.GOV:invalid/file.pdf"),
+    ],
+)
+def test_dc_url_keys_keep_the_existing_non_http_and_invalid_url_fallback(source, expected):
+    assert effective_source_url(source) == expected
 
 
 def test_dc_fragment_preserves_pdf_format_and_display_url(observe):
@@ -300,3 +425,90 @@ def test_dc_other_current_signed_url_precedes_historical_alternate_after_404(obs
         fallback, before=MARCH, requested=(unavailable, current, historical),
         chosen=(("SignedEnacted", historical, "pdf"), JANUARY), after=JANUARY,
     )
+
+
+def test_dc_historical_http_keys_preserve_current_order_and_last_fetch_tie(observe, tmp_path):
+    moved_signed = "/documents/moved-signed-act.pdf"
+    historical_alias = "https://LIMS.DCCOUNCIL.GOV:443/documents/extra/../signed-act.pdf"
+    current_alias = "https://LIMS.DCCOUNCIL.GOV:443/documents/extra/../moved-signed-act.pdf"
+    unavailable = "/documents/unavailable-signed.pdf"
+    initial = {"legislationHistory": [_signed_action(SIGNED)]}
+    replacement = {
+        "legislationTextUrl": moved_signed,
+        "legislationHistory": [_signed_action(moved_signed), _signed_action(unavailable)],
+    }
+    observe(
+        Scrape(initial, {SIGNED: JANUARY}, ()),
+        Scrape(replacement, {moved_signed: MARCH}, ()),
+    )
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn, conn:
+        # Reproduce pre-canonical role, current and alternate keys without rescraping.
+        conn.execute("DELETE FROM dc_latest_text_fetches")
+        conn.execute("DELETE FROM dc_current_versions WHERE source_url = ?", (_url(unavailable),))
+        conn.execute(
+            "UPDATE dc_current_versions SET source_url = ? WHERE source_url = ?",
+            (f"{current_alias}#current", _url(moved_signed)),
+        )
+        conn.execute(
+            "UPDATE dc_document_roles SET source_url = ? WHERE source_url = ?",
+            (f"{historical_alias}#role", _url(SIGNED)),
+        )
+        conn.execute(
+            "UPDATE dc_version_alternates SET source_url = ? WHERE source_url = ?",
+            (f"{historical_alias}#alternate", _url(SIGNED)),
+        )
+        conn.execute("""
+            INSERT INTO dc_version_alternates (bill_id, source_url, label, format)
+            SELECT bill_id, ?, label, format FROM dc_version_alternates
+             WHERE source_url = ?
+            """, (_url(SIGNED) + "#second-alternate", f"{historical_alias}#alternate"))
+        conn.execute("UPDATE bill_texts SET fetched_at = '2036-01-01 00:00:00'")
+        conn.execute("UPDATE bill_texts SET fetched_at = '2036-01-02 00:00:00' WHERE source_url = ?", (_url(SIGNED),))
+
+    alias_only_rescrape = {
+        "legislationTextUrl": f"{current_alias}#display",
+        "legislationHistory": [_signed_action(current_alias)],
+    }
+    current, fallback, outage = observe(
+        Scrape(None, {moved_signed: MARCH}, ()),
+        Scrape(None, {SIGNED: JANUARY, historical_alias: JANUARY}, ()),
+        Scrape(alias_only_rescrape, {}, ()),
+    )
+    for observation, before, after, requested in (
+        (current, MARCH, MARCH, (moved_signed,)),
+        (fallback, MARCH, JANUARY, (moved_signed, unavailable, SIGNED)),
+        (outage, JANUARY, JANUARY, (moved_signed, unavailable, SIGNED)),
+    ):
+        expected = _expect((), before=before, requested=requested, after=after)
+        actual_urls = [
+            httpx.URL(args[0]).copy_with(fragment=None)
+            for method, args, _ in observation[2] if method == "get"
+        ]
+        assert actual_urls == [httpx.URL(_url(url)) for url in requested]
+        assert observation[1] == expected[1]
+        assert observation[6] == expected[6]
+
+
+def test_dc_displaced_url_alias_refreshes_the_alternate_label(observe, tmp_path):
+    alternate = "/documents/displaced-act.pdf"
+    alias = f"https://LIMS.DCCOUNCIL.GOV:443{alternate}#page=2"
+    representative = "/documents/unavailable-act.pdf"
+
+    def detail(label, url):
+        return {"legislationHistory": [
+            {"type": label, "actionURL": url},
+            {"type": label, "actionURL": representative},
+        ]}
+
+    _, result = observe(
+        Scrape(detail("SignedEnacted", alternate), None, ()),
+        Scrape(detail("SIGNEDENACTED", alias), {alternate: JANUARY, alias: JANUARY}, ()),
+    )
+    _assert_selection(
+        result, requested=(representative, alternate),
+        chosen=(("SIGNEDENACTED", alternate, "pdf"), JANUARY), after=JANUARY,
+    )
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
+        assert conn.execute("SELECT label FROM dc_version_alternates").fetchall() == [
+            ("SIGNEDENACTED",),
+        ]

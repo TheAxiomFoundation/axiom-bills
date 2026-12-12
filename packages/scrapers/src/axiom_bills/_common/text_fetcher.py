@@ -110,8 +110,10 @@ def fetch_for_jurisdiction(
                     source_url = chosen["source_url"]
                     source_format = chosen["format"]
                     if is_dc:
-                        source_url = dc_documents.effective_source_url(source_url)
-                        source_format = dc_documents.effective_source_format(source_url, source_format)
+                        source_format = dc_documents.effective_source_format(
+                            dc_documents.effective_source_url(source_url), source_format
+                        )
+                        source_url = dc_documents.download_url(source_url)
                     try:
                         response = http.get(source_url)
                     except Exception:  # noqa: BLE001, S112 - Download failures are counted per bill.
@@ -173,7 +175,7 @@ def fetch_for_jurisdiction(
                         ),
                     )
                 if is_dc:
-                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles.get(source_url))
+                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles)
     finally:
         http.close()
 

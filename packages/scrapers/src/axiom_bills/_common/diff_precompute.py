@@ -168,25 +168,26 @@ def compute_one_bill(
     """
     text_row = stored_text
     if text_row is None:
-        # Highest legislative stage wins; fetched_at only breaks ties.
-        # Ordering by fetched_at alone let an older-stage text shadow an
-        # enrolled one whenever their fetch times interleaved.
-        text_rows = conn.execute(
-            """
-            SELECT id, source_url, version_label, format, text, text_sha256, fetched_at,
-                   (SELECT jurisdiction FROM bills WHERE id = ?) AS jurisdiction
-              FROM bill_texts
-             WHERE bill_id = ?
-            """,
-            (bill_id, bill_id),
-        ).fetchall()
-        if text_rows and text_rows[0]["jurisdiction"] == "us-dc":
-            text_row = dc_documents.best_cached_text(conn, bill_id, text_rows)
+        bill = conn.execute(
+            "SELECT jurisdiction FROM bills WHERE id = ?", (bill_id,)
+        ).fetchone()
+        jurisdiction = bill["jurisdiction"] if bill else None
+        if jurisdiction == "us-dc":
+            text_row = dc_documents.best_cached_text(conn, bill_id)
         else:
+            # Highest legislative stage wins; fetched_at only breaks ties.
+            text_rows = conn.execute(
+                """
+                SELECT version_label, text, text_sha256, fetched_at
+                  FROM bill_texts
+                 WHERE bill_id = ?
+                """,
+                (bill_id,),
+            )
             text_row = max(
                 text_rows,
                 key=lambda r: (
-                    stage_rank(r["version_label"], jurisdiction=r["jurisdiction"]),
+                    stage_rank(r["version_label"], jurisdiction=jurisdiction),
                     r["fetched_at"] or "",
                 ),
                 default=None,
