@@ -23,6 +23,7 @@ from .test_dc_version_parity import (
     Scrape,
     _enrollment_action,
     _expect,
+    _sha,
     _url,
 )
 
@@ -41,6 +42,17 @@ def _assert_selection(observation, *, before=None, requested=(), chosen=None, af
     if chosen:
         assert expected[5][0] in observation[5]
     assert observation[6] == expected[6]
+
+
+def _fetch_marker(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
+        return conn.execute("""
+            SELECT texts.id, texts.version_label, texts.source_url, texts.format,
+                   texts.text, texts.text_sha256, fetched.role
+              FROM dc_latest_text_fetches AS latest
+              JOIN bill_texts AS texts ON texts.id = latest.text_id
+              JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id
+            """).fetchone()
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["tracked", "legacy"])
@@ -446,21 +458,22 @@ def test_dc_empty_rescrape_preserves_latest_same_role_fetch(observe, tmp_path):
         conn.execute("UPDATE bill_texts SET fetched_at = ? WHERE source_url = ?", ("2036-01-02", _url(current)))
     cached, empty = observe(Scrape(None, None, ()), Scrape({}, None, ()))
     assert cached[1] == _expect((), before=MARCH)[1]
-    assert empty[1] == _expect((), before=JANUARY)[1]
+    assert empty[1] == _expect((), before=MARCH)[1]
     with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
         assert conn.execute("SELECT source_url FROM dc_current_versions").fetchall() == []
     (refetched,) = observe(Scrape(None, {SIGNED: JANUARY, current: MARCH}, ()))
     _assert_selection(
-        refetched, before=JANUARY, requested=(SIGNED,),
-        chosen=(SIGNED_VERSION, JANUARY), after=JANUARY,
+        refetched, before=MARCH, requested=(current,),
+        chosen=(("legislation text", current, "pdf"), MARCH), after=MARCH,
     )
 
 
 @pytest.mark.parametrize("partial", [False, True], ids=["empty", "draft-only"])
 @pytest.mark.parametrize("same_label", [False, True], ids=["different-label", "same-label"])
 @pytest.mark.parametrize("old_format", ["pdf", "html"])
+@pytest.mark.parametrize("outage_before_listing", [False, True], ids=["outage-after", "outage-before"])
 def test_dc_fetch_keeps_verified_replacement_after_incomplete_listing(
-    observe, partial, same_label, old_format,
+    observe, tmp_path, partial, same_label, old_format, outage_before_listing,
 ):
     old = f"/documents/original-act.{old_format}"
     replacement = "/documents/replacement-act.pdf"
@@ -475,13 +488,9 @@ def test_dc_fetch_keeps_verified_replacement_after_incomplete_listing(
     label = "SignedEnacted" if same_label else "legislation text"
     incomplete = {"legislationTextUrl": INTRODUCED_HTML} if partial else {}
     both_live = {old: JANUARY, replacement: MARCH, INTRODUCED_HTML: FEBRUARY}
-    initial, replaced, stale_listing, next_fetch, fallback, after_fallback = observe(
+    initial, replaced = observe(
         Scrape({"legislationHistory": [_signed_action(old)]}, {old: JANUARY}, ()),
         Scrape(listing, both_live, ()),
-        Scrape(incomplete, None, ()),
-        Scrape(None, both_live, ()),
-        Scrape(None, {old: JANUARY, INTRODUCED_HTML: FEBRUARY}, ()),
-        Scrape(None, both_live, ()),
     )
     _assert_selection(
         initial, requested=(old,), chosen=(("SignedEnacted", old, old_format), JANUARY),
@@ -490,12 +499,31 @@ def test_dc_fetch_keeps_verified_replacement_after_incomplete_listing(
     chosen = ((label, replacement, "pdf"), MARCH)
     first_try = (unavailable, replacement) if same_label else (replacement,)
     _assert_selection(replaced, before=JANUARY, requested=first_try, chosen=chosen, after=MARCH)
+    marker = _fetch_marker(tmp_path)
+    assert marker[1:] == (label, _url(replacement), "pdf", MARCH, _sha(MARCH), "signed_act")
+
+    outage = Scrape(None, {old: FEBRUARY}, ())
+    if outage_before_listing:
+        (fallback,) = observe(outage)
+        tried = (replacement, unavailable, old) if same_label else (replacement, old)
+        _assert_selection(fallback, before=MARCH, requested=tried, chosen=chosen, after=MARCH)
+        assert _fetch_marker(tmp_path) == marker
+
+    (stale_listing,) = observe(Scrape(incomplete, None, ()))
     assert stale_listing[1] == _expect((), before=MARCH)[1]
-    _assert_selection(next_fetch, before=MARCH, requested=(replacement,), chosen=chosen, after=MARCH)
-    old_text = (("SignedEnacted", old, old_format), JANUARY)
     tried = (replacement, unavailable, old) if same_label and old_format == "pdf" else (replacement, old)
-    _assert_selection(fallback, before=MARCH, requested=tried, chosen=old_text, after=JANUARY)
-    _assert_selection(after_fallback, before=JANUARY, requested=(old,), chosen=old_text, after=JANUARY)
+    for _ in range(2):
+        (fallback,) = observe(outage)
+        _assert_selection(fallback, before=MARCH, requested=tried, chosen=chosen, after=MARCH)
+        assert _fetch_marker(tmp_path) == marker
+        if same_label:
+            assert fallback[5] == replaced[5]
+        else:
+            assert ("SignedEnacted", _url(old), old_format, FEBRUARY, _sha(FEBRUARY)) in fallback[5]
+
+    (recovered,) = observe(Scrape(None, both_live, ()))
+    _assert_selection(recovered, before=MARCH, requested=(replacement,), chosen=chosen, after=MARCH)
+    assert _fetch_marker(tmp_path) == marker
 
 
 def test_dc_historical_signed_role_precedes_current_introduced_html(observe):
@@ -527,7 +555,29 @@ def test_dc_format_eligibility_precedes_last_fetch(observe, tmp_path, invalid):
     )
     _assert_selection(
         result, before=JANUARY if invalid == "cached" else MARCH, requested=(older,),
-        chosen=(("SignedEnacted", older, "html"), JANUARY), after=JANUARY,
+        chosen=(("SignedEnacted", older, "html"), JANUARY),
+        after=JANUARY if invalid == "cached" else MARCH,
+    )
+    assert _fetch_marker(tmp_path)[2] == _url(older if invalid == "cached" else SIGNED)
+
+
+@pytest.mark.parametrize("role", ["attachment", "register"])
+def test_dc_disqualified_replacement_allows_same_label_fallback(observe, tmp_path, role):
+    replacement = "/documents/replacement.html"
+    observe(
+        Scrape({"legislationHistory": [_signed_action(SIGNED)]}, {SIGNED: JANUARY}, ()),
+        Scrape({"legislationHistory": [_signed_action(replacement)]}, {replacement: MARCH}, ()),
+    )
+    assert _fetch_marker(tmp_path)[2] == _url(replacement)
+    alias = f"https://LIMS.DCCOUNCIL.GOV:443{replacement}#notice"
+    if role == "attachment":
+        exclusion = {"otherDocuments": [{"documentTitle": "Attachment", "url": alias}]}
+    else:
+        exclusion = {"legislationHistory": [{"data": {"dCRegisterURL": alias}}]}
+    (result,) = observe(Scrape(exclusion, {SIGNED: JANUARY, replacement: MARCH}, ()))
+    _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
+    assert _fetch_marker(tmp_path)[1:] == (
+        "SignedEnacted", _url(SIGNED), "pdf", JANUARY, _sha(JANUARY), "signed_act",
     )
 
 
@@ -653,7 +703,7 @@ def test_dc_historical_http_keys_preserve_current_order_and_last_fetch_tie(obser
     for observation, before, after, requested in (
         (current, MARCH, MARCH, (moved_signed,)),
         (fallback, MARCH, MARCH, (moved_signed, unavailable, SIGNED)),
-        (outage, MARCH, MARCH, (moved_signed, SIGNED, unavailable)),
+        (outage, MARCH, MARCH, (moved_signed, unavailable, SIGNED)),
     ):
         expected = _expect((), before=before, requested=requested, after=after)
         actual_urls = [

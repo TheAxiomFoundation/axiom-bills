@@ -10,8 +10,8 @@ Format handling:
 
 We keep one row per (bill, version_label). Re-fetching updates the row
 in place when the SHA changes, or when a D.C. edition changes sources.
-A D.C. fallback with the same label preserves higher-ranked cached text,
-including a current edition of the same role.
+A D.C. fallback with the same label preserves preferred cached text,
+including a verified edition of the same role.
 """
 from __future__ import annotations
 
@@ -146,7 +146,9 @@ def fetch_for_jurisdiction(
                     (bill_id, chosen["label"]),
                 ).fetchone()
                 if existing:
-                    if is_dc and dc_documents.keep_cached_text(conn, existing, chosen, roles, current_urls):
+                    if is_dc and dc_documents.keep_cached_text(
+                        conn, existing, chosen, roles, current_urls, last_fetch,
+                    ):
                         continue
                     text_id = existing["id"]
                     source_changed = is_dc and (
@@ -181,7 +183,7 @@ def fetch_for_jurisdiction(
                         ),
                     )
                 if is_dc:
-                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles)
+                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles, last_fetch)
     finally:
         http.close()
 

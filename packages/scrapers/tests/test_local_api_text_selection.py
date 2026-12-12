@@ -220,13 +220,21 @@ def test_dc_api_reads_replacements_through_incomplete_listings(
 
     corrected = _amendment(ENROLLED_AMOUNT, "April 10, 2037")
     latest = _amendment(NOTICE_AMOUNT, "April 11, 2037")
+    refreshed = _amendment(NOTICE_AMOUNT, "April 12, 2037")
+    alias_url = second_alias.source_url.partition("#")[0]
     documents = {
         signed.source_url: _amendment(SIGNED_AMOUNT), replacement.source_url: corrected,
-        second.source_url: latest, second_alias.source_url.partition("#")[0]: latest,
+        second.source_url: latest, alias_url: latest,
         draft.source_url: _amendment(SIGNED_AMOUNT),
     }
     http = Mock()
-    http.get.side_effect = lambda url: SimpleNamespace(status_code=200, content=documents[url].encode())
+
+    def get(url):
+        if url in documents:
+            return SimpleNamespace(status_code=200, content=documents[url].encode())
+        return SimpleNamespace(status_code=404, content=b"")
+
+    http.get.side_effect = get
 
     def check_text(text, amount, date):
         with db.connect(db_path) as conn:
@@ -243,11 +251,11 @@ def test_dc_api_reads_replacements_through_incomplete_listings(
         patches.setattr(text_fetcher, "RateLimitedClient", lambda **_: http)
         patches.setattr(text_fetcher, "_to_text", lambda fmt, body: body.decode())
 
-        def fetch(expected_url):
+        def fetch(*expected_urls):
             http.reset_mock()
             text_fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
-            http.get.assert_called_once()
-            assert effective_source_url(http.get.call_args.args[0]) == expected_url
+            requested_urls = tuple(effective_source_url(call.args[0]) for call in http.get.call_args_list)
+            assert requested_urls == expected_urls
 
         fetch(replacement.source_url)
         check_text(corrected, ENROLLED_AMOUNT, "2037-04-10")
@@ -263,6 +271,21 @@ def test_dc_api_reads_replacements_through_incomplete_listings(
         _write_snapshot(db_path, "us-dc", *incomplete)
         fetch(second.source_url)
         check_text(latest, NOTICE_AMOUNT, "2037-04-11")
+
+        del documents[second.source_url], documents[alias_url]
+        for _ in range(2):
+            fetch(second.source_url, signed.source_url)
+            check_text(latest, NOTICE_AMOUNT, "2037-04-11")
+        documents.update({second.source_url: latest, alias_url: latest})
+        fetch(second.source_url)
+        check_text(latest, NOTICE_AMOUNT, "2037-04-11")
+
+        # Move the verified source to the alias label and refresh its bytes.
+        _write_snapshot(db_path, "us-dc", signed, second_alias)
+        documents[alias_url] = refreshed
+        fetch(second.source_url)
+        _write_snapshot(db_path, "us-dc", *incomplete)
+        check_text(refreshed, NOTICE_AMOUNT, "2037-04-12")
 
 
 def test_dc_api_keeps_citation_context_with_no_eligible_text(db_path, api, selected_needles):
