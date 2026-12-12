@@ -24,6 +24,7 @@ from axiom_bills._common.models import (
 )
 from axiom_bills._common.status import match_first
 
+from .documents import HISTORY_ROLES, MEETING_ROLES, DocumentRole, effective_source_url, preferred_role
 from .kind import classify as classify_kind
 from .status import PATTERNS
 
@@ -148,37 +149,50 @@ def _meeting_action_text(row: dict[str, Any], meeting_action: dict[str, Any]) ->
 
 
 def _versions(detail: dict[str, Any]) -> list[BillVersion]:
-    versions: list[BillVersion] = []
-    seen: set[str] = set()
+    versions: dict[str, BillVersion] = {}
 
-    def add(label: str, url: str | None) -> None:
+    def add(label: str, url: str | None, role: DocumentRole) -> None:
         source_url = _absolute_url(_clean_text(url))
-        if not source_url or source_url in seen:
+        if not source_url:
             return
-        seen.add(source_url)
-        versions.append(BillVersion(label=_clean_text(label) or "document", source_url=source_url, format=_format_for_url(source_url)))
+        url_key = effective_source_url(source_url)
+        if existing := versions.get(url_key):
+            existing.document_role = preferred_role(existing.document_role or DocumentRole.UNCLASSIFIED, role)
+        else:
+            versions[url_key] = BillVersion(
+                label=_clean_text(label) or "document",
+                source_url=source_url,
+                format=_format_for_url(url_key),
+                document_role=role,
+            )
 
-    add("legislation text", detail.get("legislationTextUrl"))
+    add("legislation text", detail.get("legislationTextUrl"), DocumentRole.LEGISLATION_TEXT)
     for row in detail.get("legislationHistory") or []:
         if not isinstance(row, dict):
             continue
-        add(_clean_text(row.get("type")) or _clean_text(row.get("actionText")) or "history document", row.get("actionURL"))
+        history_type = _clean_text(row.get("type"))
+        role = HISTORY_ROLES.get(history_type.lower(), DocumentRole.UNCLASSIFIED)
+        add(history_type or _clean_text(row.get("actionText")) or "history document", row.get("actionURL"), role)
         data = row.get("data")
         if isinstance(data, dict):
-            add(_clean_text(row.get("type")) or "history document", data.get("documentURL"))
+            add(history_type or "history document", data.get("documentURL"), role)
             for meeting_action in data.get("meetingActions") or []:
                 if isinstance(meeting_action, dict):
+                    document_type = _clean_text(meeting_action.get("documentType"))
                     add(
-                        _clean_text(meeting_action.get("documentType")) or _clean_text(meeting_action.get("meetingAction")) or "meeting document",
+                        document_type or _clean_text(meeting_action.get("meetingAction")) or "meeting document",
                         meeting_action.get("documentUrl"),
+                        MEETING_ROLES.get(document_type.lower(), DocumentRole.UNCLASSIFIED),
                     )
-            dc_register = data.get("dCRegisterURL")
-            if dc_register:
-                add("DC Register", dc_register)
+            add("DC Register", data.get("dCRegisterURL"), DocumentRole.REGISTER)
     for document in detail.get("otherDocuments") or []:
         if isinstance(document, dict):
-            add(_clean_text(document.get("documentTitle")) or _clean_text(document.get("documentTypeName")) or "other document", document.get("url"))
-    return versions
+            add(
+                _clean_text(document.get("documentTitle")) or _clean_text(document.get("documentTypeName")) or "other document",
+                document.get("url"),
+                DocumentRole.ATTACHMENT,
+            )
+    return list(versions.values())
 
 
 def _sponsors(detail: dict[str, Any]) -> list[Sponsor]:
@@ -228,7 +242,13 @@ def _detail_url(number: str) -> str:
 def _absolute_url(url: str | None) -> str:
     if not url:
         return ""
-    return urljoin(ROOT, url)
+    absolute = urljoin(ROOT, url)
+    if absolute.lower().startswith(("http://", "https://")) and url.partition("#")[0].endswith("?"):
+        # urljoin can drop an empty query, which is part of HTTPX's request target.
+        target, separator, fragment = absolute.partition("#")
+        if "?" not in target:
+            return f"{target}?{separator}{fragment}"
+    return absolute
 
 
 def _parse_datetime(value: Any) -> datetime | None:

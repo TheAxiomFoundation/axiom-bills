@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from axiom_bills._common import db as bill_db
+from axiom_bills._common.models import Bill, BillVersion, Chamber, ScrapeResult, Session
+
 MIGRATE = Path(__file__).resolve().parents[3] / "db" / "migrate.py"
 INITIAL_MIGRATION = MIGRATE.with_name("migrations") / "001_init.sql"
 
@@ -109,3 +112,64 @@ def test_sqlite_failed_migration_rolls_back_schema_and_rows(tmp_path, legacy_db)
     with closing(sqlite3.connect(legacy_db)) as db:
         assert list(db.iterdump()) == before
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.parametrize(
+    "stored_tables",
+    [
+        (),
+        ("dc_document_roles", "dc_cached_text_roles"),
+        ("dc_document_roles", "dc_cached_text_roles", "dc_version_alternates"),
+    ],
+    ids=["base-sqlite", "roles-only", "roles-and-alternates"],
+)
+def test_dc_scrape_records_current_urls_on_stored_schemas(tmp_path, stored_tables):
+    db_path = str(tmp_path / "dc.sqlite")
+    with closing(sqlite3.connect(db_path)) as db:
+        for filename in ("001_init.sql", "004_encodings_and_citations.sql"):
+            db.executescript(INITIAL_MIGRATION.with_name(filename).read_text(encoding="utf-8"))
+
+    older = "https://lims.dccouncil.gov/downloads/LIMS/123/Signed_Act/older.pdf"
+    alternate = "https://lims.dccouncil.gov/downloads/LIMS/123/Signed_Act/alternate.pdf"
+    current = "https://lims.dccouncil.gov/downloads/LIMS/123/Signed_Act/current.pdf?Id=1"
+    session = Session(name="Test session")
+    bill = Bill(
+        jurisdiction="us-dc", session_name=session.name, chamber=Chamber.LOWER,
+        number="B26-0001", source_url="https://lims.dccouncil.gov/Legislation/B26-0001",
+        versions=[
+            BillVersion(label="SignedEnacted", source_url=url, format="pdf", document_role="signed_act")
+            for url in (alternate, older)
+        ],
+    )
+    result = ScrapeResult(jurisdiction=bill.jurisdiction, session=session, bills=[bill])
+    bill_db.write(result, db_path)
+
+    with bill_db.connect(db_path) as db:
+        # Recreate each historical table shape with a representative and an
+        # alternate from the prior scrape wherever that shape retained them.
+        for table in ("dc_latest_text_fetches", "dc_current_versions", "dc_document_roles", "dc_cached_text_roles",
+                      "dc_version_alternates"):
+            if table not in stored_tables:
+                db.execute(f"DROP TABLE IF EXISTS {table}")
+
+    bill.versions = [
+        BillVersion(
+            label=label, source_url=f"{current}#{fragment}", format="pdf",
+            document_role="signed_act",
+        )
+        for label, fragment in (("legislation text", "page=1"), ("Act", "page=2"))
+    ]
+    bill_db.write(result, db_path)
+    bill_db.write(result, db_path)
+    with bill_db.connect(db_path) as db:
+        assert [row[0] for row in db.execute("SELECT source_url FROM dc_current_versions")] == [current]
+        assert older in {row[0] for row in db.execute("SELECT source_url FROM bill_versions")}
+        if "dc_version_alternates" in stored_tables:
+            assert alternate in {row[0] for row in db.execute("SELECT source_url FROM dc_version_alternates")}
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    bill.versions = []
+    bill_db.write(result, db_path)
+    with bill_db.connect(db_path) as db:
+        assert db.execute("SELECT source_url FROM dc_current_versions").fetchall() == []
+        assert older in {row[0] for row in db.execute("SELECT source_url FROM bill_versions")}

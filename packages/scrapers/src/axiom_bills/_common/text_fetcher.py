@@ -9,7 +9,9 @@ Format handling:
                  text: citations and amendment headers still parse.
 
 We keep one row per (bill, version_label). Re-fetching updates the row
-in place when the SHA changes.
+in place when the SHA changes, or when a D.C. edition changes sources.
+A D.C. fallback with the same label preserves preferred cached text,
+including a verified edition of the same role.
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ import io
 import uuid
 
 from selectolax.parser import HTMLParser
+
+from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
 from .db import DEFAULT_DB, connect
 from .http import RateLimitedClient
@@ -57,6 +61,9 @@ def fetch_for_jurisdiction(
 ) -> dict[str, int]:
     counts = {"bills_seen": 0, "versions_seen": 0, "fetched": 0, "skipped": 0}
     http = RateLimitedClient(min_interval_per_host=0.3)
+    is_dc = jurisdiction == "us-dc"
+    try_fallbacks = is_dc or jurisdiction == "us"
+    fmt_pref = {fmt: i for i, fmt in enumerate(prefer_format)}
 
     try:
         with connect(db_path) as conn:
@@ -72,44 +79,57 @@ def fetch_for_jurisdiction(
                     break
                 counts["bills_seen"] += 1
                 bill_id = bill["id"]
+                version_order = "ORDER BY rowid" if is_dc else ""
                 versions = conn.execute(
-                    """
+                    f"""
                     SELECT label, source_url, format
                       FROM bill_versions
                      WHERE bill_id = ?
+                     {version_order}
                     """,
                     (bill_id,),
                 ).fetchall()
+                if is_dc:
+                    versions.extend(dc_documents.alternate_versions(conn, bill_id, versions))
                 if not versions:
                     continue
                 counts["versions_seen"] += len(versions)
 
-                # Pick the LATEST legislative stage that has a fetchable
-                # format. Iterating "ORDER BY label" picked a version
-                # alphabetically — which text the whole diff/variant
-                # pipeline ran on was label-spelling luck.
-                fmt_pref = {fmt: i for i, fmt in enumerate(prefer_format)}
-                candidates = sorted(
-                    (v for v in versions if v["format"].lower() in fmt_pref),
-                    key=lambda v: (
-                        -stage_rank(v["label"], jurisdiction=jurisdiction),
-                        fmt_pref[v["format"].lower()],
-                    ),
-                )
-                # Only federal bills try a lower-ranked edition on failure.
-                if jurisdiction != "us":
+                roles = dc_documents.source_roles(conn, bill_id) if is_dc else {}
+                if is_dc:
+                    current_urls = dc_documents.current_version_urls(conn, bill_id)
+                    last_fetch = dc_documents.last_fetched_version(conn, bill_id, roles)
+                    candidates = dc_documents.fetch_candidates(
+                        versions, roles, fmt_pref, current_urls, last_fetch
+                    )
+                else:
+                    candidates = sorted(
+                        (v for v in versions if v["format"].lower() in fmt_pref),
+                        key=lambda v: (
+                            -stage_rank(v["label"], jurisdiction=jurisdiction),
+                            fmt_pref[v["format"].lower()],
+                        ),
+                    )
+                if not try_fallbacks:
                     candidates = candidates[:1]
                 for chosen in candidates:
+                    source_url = chosen["source_url"]
+                    source_format = chosen["format"]
+                    if is_dc:
+                        source_format = dc_documents.effective_source_format(
+                            dc_documents.effective_source_url(source_url), source_format
+                        )
+                        source_url = dc_documents.download_url(source_url)
                     try:
-                        response = http.get(chosen["source_url"])
+                        response = http.get(source_url)
                     except Exception:  # noqa: BLE001, S112 - Download failures are counted per bill.
                         continue
                     try:
                         if response.status_code != 200:
                             continue
-                        text = _to_text(chosen["format"], response.content)
+                        text = _to_text(source_format, response.content)
                     except Exception:
-                        if jurisdiction != "us":
+                        if not try_fallbacks:
                             raise
                         continue
                     if text:
@@ -118,13 +138,24 @@ def fetch_for_jurisdiction(
                     counts["skipped"] += 1
                     continue
 
+                counts["fetched"] += 1
                 sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 existing = conn.execute(
-                    "SELECT id, text_sha256 FROM bill_texts WHERE bill_id = ? AND version_label = ?",
+                    "SELECT id, text_sha256, source_url, format FROM bill_texts"
+                    " WHERE bill_id = ? AND version_label = ?",
                     (bill_id, chosen["label"]),
                 ).fetchone()
                 if existing:
-                    if existing["text_sha256"] != sha:
+                    if is_dc and dc_documents.keep_cached_text(
+                        conn, existing, chosen, roles, current_urls, last_fetch,
+                    ):
+                        continue
+                    text_id = existing["id"]
+                    source_changed = is_dc and (
+                        existing["source_url"] != source_url
+                        or existing["format"] != source_format
+                    )
+                    if existing["text_sha256"] != sha or source_changed:
                         conn.execute(
                             """
                             UPDATE bill_texts
@@ -133,11 +164,12 @@ def fetch_for_jurisdiction(
                              WHERE id = ?
                             """,
                             (
-                                chosen["source_url"], chosen["format"],
-                                text, sha, existing["id"],
+                                source_url, source_format,
+                                text, sha, text_id,
                             ),
                         )
                 else:
+                    text_id = uuid.uuid4().hex
                     conn.execute(
                         """
                         INSERT INTO bill_texts
@@ -146,11 +178,12 @@ def fetch_for_jurisdiction(
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            uuid.uuid4().hex, bill_id, chosen["label"],
-                            chosen["source_url"], chosen["format"], text, sha,
+                            text_id, bill_id, chosen["label"],
+                            source_url, source_format, text, sha,
                         ),
                     )
-                counts["fetched"] += 1
+                if is_dc:
+                    dc_documents.record_text_fetch(conn, bill_id, text_id, chosen, roles, last_fetch)
     finally:
         http.close()
 

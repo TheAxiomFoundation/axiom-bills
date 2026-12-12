@@ -96,6 +96,7 @@ class BillVersion(BaseModel):
     label: str                    # 'introduced', 'engrossed', 'enrolled'
     source_url: str
     format: str                   # 'html', 'pdf', 'xml', 'txt'
+    document_role: str | None = None  # Source classification supplied by D.C. LIMS
 
 
 class Bill(BaseModel):
