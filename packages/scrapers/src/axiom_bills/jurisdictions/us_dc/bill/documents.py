@@ -43,6 +43,7 @@ HISTORY_ROLES = {
 MEETING_ROLES = {"enrollment": DocumentRole.ENROLLMENT}
 
 _EXCLUDED = {DocumentRole.REGISTER, DocumentRole.ATTACHMENT}
+_TEXT_FORMAT_RANK = {fmt: rank for rank, fmt in enumerate(("html", "xml", "txt", "pdf"))}
 
 
 def preferred_role(first: str, second: str) -> str:
@@ -92,14 +93,12 @@ def record_versions(conn: sqlite3.Connection, bill_id: str, versions: list[BillV
 
     current_urls = {effective_source_url(version.source_url) for version in versions}
     if current_urls != current_version_urls(conn, bill_id):
+        # A new listing changes currency, while the fetch marker records verified text.
         conn.execute("DELETE FROM dc_current_versions WHERE bill_id = ?", (bill_id,))
-        if current_urls:
-            # A changed nonempty listing supersedes the previous fetch tie-breaker.
-            conn.execute("DELETE FROM dc_latest_text_fetches WHERE bill_id = ?", (bill_id,))
-            conn.executemany(
-                "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
-                ((bill_id, url) for url in current_urls),
-            )
+        conn.executemany(
+            "INSERT INTO dc_current_versions (bill_id, source_url) VALUES (?, ?)",
+            ((bill_id, url) for url in current_urls),
+        )
     if not versions:
         return []
     roles = source_roles(conn, bill_id)
@@ -207,7 +206,8 @@ def _ensure_storage(conn: sqlite3.Connection) -> None:
 
 
 def _persistent_role(first: str, second: str) -> str:
-    # Explicit exclusions survive later scrapes and relabeling.
+    # preferred_role resolves aliases within one listing. Once that listing
+    # identifies a URL as an attachment or Register notice, the exclusion sticks.
     for exclusion in (DocumentRole.REGISTER, DocumentRole.ATTACHMENT):
         if exclusion in (first, second):
             return exclusion
@@ -324,22 +324,50 @@ def _version_rank(label: str, url: str, roles: dict[str, str]) -> int:
     return _ROLE_RANK[role] if role is not None else 0
 
 
+def _selection_order(
+    rank: int, current: bool, last_fetched: bool, format_rank: int,
+) -> tuple[int, bool, bool, int]:
+    return -rank, not current, not last_fetched, format_rank
+
+
+def last_fetched_version(
+    conn: sqlite3.Connection, bill_id: str, roles: dict[str, str],
+) -> tuple[str, int] | None:
+    if not _has_table(conn, "dc_latest_text_fetches"):
+        return None
+    row = conn.execute("""
+        SELECT texts.version_label, texts.source_url, texts.format, fetched.role
+          FROM dc_latest_text_fetches AS latest
+          JOIN bill_texts AS texts ON texts.id = latest.text_id AND texts.bill_id = latest.bill_id
+          LEFT JOIN dc_cached_text_roles AS fetched ON fetched.text_id = texts.id
+         WHERE latest.bill_id = ?
+        """, (bill_id,)).fetchone()
+    if row is None:
+        return None
+    url = effective_source_url(row["source_url"])
+    rank = _cached_rank(row["version_label"], url, row["format"], roles, row["role"])
+    return (url, rank) if rank else None
+
+
 def fetch_candidates(
     versions: list[sqlite3.Row],
     roles: dict[str, str],
     format_preference: dict[str, int],
     current_urls: set[str],
+    last_fetch: tuple[str, int] | None,
 ) -> list[sqlite3.Row]:
     ranked = []
     for version in versions:
         url = effective_source_url(version["source_url"])
         rank = _version_rank(version["label"], url, roles)
-        format_rank = format_preference.get(effective_source_format(url, version["format"]).lower())
-        if rank and format_rank is not None:
-            ranked.append((-rank, url not in current_urls, format_rank, url, version))
+        fmt = effective_source_format(url, version["format"]).lower()
+        format_rank = format_preference.get(fmt)
+        if rank and fmt in _TEXT_FORMAT_RANK and format_rank is not None:
+            order = _selection_order(rank, url in current_urls, (url, rank) == last_fetch, format_rank)
+            ranked.append((order, url, version))
 
     candidates = {}
-    for _, _, _, url, version in sorted(ranked, key=lambda row: row[:3]):
+    for _, url, version in sorted(ranked, key=lambda row: row[0]):
         candidates.setdefault(url, version)
     return list(candidates.values())
 
@@ -347,7 +375,7 @@ def fetch_candidates(
 def _cached_rank(
     label: str, url: str, stored_format: str, roles: dict[str, str], fetched_role: str | None
 ) -> int:
-    if roles.get(url) in _EXCLUDED:
+    if roles.get(url) in _EXCLUDED or stored_format.lower() not in _TEXT_FORMAT_RANK:
         return 0
     # A corrected download format cannot validate bytes already extracted as HTML.
     if effective_source_format(url, stored_format) != stored_format:
@@ -359,7 +387,8 @@ def _cached_rank(
 
 
 def keep_cached_text(
-    conn: sqlite3.Connection, cached: sqlite3.Row, version: sqlite3.Row, roles: dict[str, str]
+    conn: sqlite3.Connection, cached: sqlite3.Row, version: sqlite3.Row,
+    roles: dict[str, str], current_urls: set[str],
 ) -> bool:
     """Keep the stronger of two downloads competing for one cache label."""
     cached_url = effective_source_url(cached["source_url"])
@@ -374,9 +403,10 @@ def keep_cached_text(
         if row is not None:
             fetched_role = row["role"]
     label = version["label"]
-    return _cached_rank(label, cached_url, cached["format"], roles, fetched_role) > _version_rank(
-        label, new_url, roles
-    )
+    cached_rank = _cached_rank(label, cached_url, cached["format"], roles, fetched_role)
+    new_rank = _version_rank(label, new_url, roles)
+    # A usable download wins the tie and becomes the next fetch marker.
+    return (cached_rank, cached_url in current_urls) > (new_rank, new_url in current_urls)
 
 
 def best_cached_text(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Row | None:
@@ -412,6 +442,7 @@ def _best_cached_text(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Row | N
           FROM bill_texts AS texts
           {role_join}
          WHERE texts.bill_id = ?
+         ORDER BY texts.rowid
         """, (bill_id,))
 
     ranked = []
@@ -419,10 +450,8 @@ def _best_cached_text(conn: sqlite3.Connection, bill_id: str) -> sqlite3.Row | N
         url = effective_source_url(row["source_url"])
         rank = _cached_rank(row["version_label"], url, row["format"], roles, row["fetched_role"])
         if rank:
-            current = url in current_urls
-            # A successful fallback can compete with a current URL whose
-            # cached bytes have the same role, even in the same clock tick.
-            fetched = last_fetch_id is not None and row["id"] == last_fetch_id
-            ranked.append((rank, fetched, current, row["fetched_at"] or "", row))
-    best = max(ranked, key=lambda row: row[:4], default=None)
-    return best[4] if best else None
+            format_rank = _TEXT_FORMAT_RANK[row["format"].lower()]
+            order = _selection_order(rank, url in current_urls, row["id"] == last_fetch_id, format_rank)
+            ranked.append((order, row))
+    best = min(ranked, key=lambda row: row[0], default=None)
+    return best[1] if best else None

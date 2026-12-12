@@ -13,6 +13,7 @@ import pytest
 
 from axiom_bills._common import corpus_client, db, diff_precompute
 from axiom_bills._common.models import Bill, BillVersion, ScrapeResult, Session
+from axiom_bills.jurisdictions.us_dc.bill.documents import effective_source_url
 
 from .test_dc_version_parity import _isolated_axiom_imports, _stub_parser_if_missing
 
@@ -192,11 +193,24 @@ def test_dc_api_keeps_verified_signed_text_during_outage(db_path, api, selected_
     assert selected_needles(bill_id) == [SIGNED_AMOUNT]
 
 
-def test_dc_api_uses_replacement_pdf_when_historical_html_is_live(db_path, selected_needles, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True], ids=["empty", "draft-only"])
+def test_dc_api_reads_replacements_through_incomplete_listings(
+    db_path, api, selected_needles, monkeypatch, partial,
+):
     signed = BillVersion(label="SignedEnacted", source_url=f"{SIGNED_DIRECTORY}/old?Id=999999998",
                          format="html", document_role="signed_act")
     replacement = BillVersion(label="legislation text", source_url=f"{SIGNED_DIRECTORY}/replacement.pdf",
                               format="pdf", document_role="signed_act")
+    second = replacement.model_copy(update={
+        "label": "SignedEnacted", "source_url": f"{SIGNED_DIRECTORY}/second.pdf",
+    })
+    second_alias = second.model_copy(update={
+        "label": "legislation text",
+        "source_url": second.source_url.replace(LIMS, "https://LIMS.DCCOUNCIL.GOV:443") + "#page=2",
+    })
+    draft = BillVersion(label="Introduction", source_url=f"{LIMS}/synthetic/draft.html",
+                        format="html", document_role="introduction")
+    incomplete = (draft,) if partial else ()
     bill_id = _write_snapshot(db_path, "us-dc", signed)
     with db.connect(db_path) as conn:
         _seed_rule_index(conn, bill_id)
@@ -205,23 +219,50 @@ def test_dc_api_uses_replacement_pdf_when_historical_html_is_live(db_path, selec
     assert _write_snapshot(db_path, "us-dc", replacement) == bill_id
 
     corrected = _amendment(ENROLLED_AMOUNT, "April 10, 2037")
-    documents = {signed.source_url: _amendment(SIGNED_AMOUNT), replacement.source_url: corrected}
+    latest = _amendment(NOTICE_AMOUNT, "April 11, 2037")
+    documents = {
+        signed.source_url: _amendment(SIGNED_AMOUNT), replacement.source_url: corrected,
+        second.source_url: latest, second_alias.source_url.partition("#")[0]: latest,
+        draft.source_url: _amendment(SIGNED_AMOUNT),
+    }
     http = Mock()
     http.get.side_effect = lambda url: SimpleNamespace(status_code=200, content=documents[url].encode())
+
+    def check_text(text, amount, date):
+        with db.connect(db_path) as conn:
+            result = diff_precompute.compute_one_bill(conn, bill_id, db_path=db_path)
+        assert api._bill_text(bill_id) == text
+        assert selected_needles(bill_id) == [amount]
+        assert result["source_text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        assert result["statutory_effective_from"] == date
+
     with _isolated_axiom_imports(), monkeypatch.context() as patches:
         _stub_parser_if_missing(patches)
         from axiom_bills._common import text_fetcher
 
         patches.setattr(text_fetcher, "RateLimitedClient", lambda **_: http)
         patches.setattr(text_fetcher, "_to_text", lambda fmt, body: body.decode())
-        text_fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
 
-    with db.connect(db_path) as conn:
-        result = diff_precompute.compute_one_bill(conn, bill_id, db_path=db_path)
-    assert selected_needles(bill_id) == [ENROLLED_AMOUNT]
-    assert result["source_text_sha256"] == hashlib.sha256(corrected.encode()).hexdigest()
-    assert result["statutory_effective_from"] == "2037-04-10"
-    http.get.assert_called_once_with(replacement.source_url)
+        def fetch(expected_url):
+            http.reset_mock()
+            text_fetcher.fetch_for_jurisdiction("us-dc", db_path=db_path)
+            http.get.assert_called_once()
+            assert effective_source_url(http.get.call_args.args[0]) == expected_url
+
+        fetch(replacement.source_url)
+        check_text(corrected, ENROLLED_AMOUNT, "2037-04-10")
+        _write_snapshot(db_path, "us-dc", *incomplete)
+        fetch(replacement.source_url)
+        check_text(corrected, ENROLLED_AMOUNT, "2037-04-10")
+
+        _write_snapshot(db_path, "us-dc", second, second_alias)
+        fetch(second.source_url)
+        check_text(latest, NOTICE_AMOUNT, "2037-04-11")
+        # Relabel the stored URL aliases while the cache still holds the spelling it fetched.
+        _write_snapshot(db_path, "us-dc", second_alias, second_alias.model_copy(update={"label": second.label}))
+        _write_snapshot(db_path, "us-dc", *incomplete)
+        fetch(second.source_url)
+        check_text(latest, NOTICE_AMOUNT, "2037-04-11")
 
 
 def test_dc_api_keeps_citation_context_with_no_eligible_text(db_path, api, selected_needles):

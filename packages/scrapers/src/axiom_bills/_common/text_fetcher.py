@@ -10,7 +10,8 @@ Format handling:
 
 We keep one row per (bill, version_label). Re-fetching updates the row
 in place when the SHA changes, or when a D.C. edition changes sources.
-A D.C. fallback with the same label preserves higher-ranked cached text.
+A D.C. fallback with the same label preserves higher-ranked cached text,
+including a current edition of the same role.
 """
 from __future__ import annotations
 
@@ -78,11 +79,13 @@ def fetch_for_jurisdiction(
                     break
                 counts["bills_seen"] += 1
                 bill_id = bill["id"]
+                version_order = "ORDER BY rowid" if is_dc else ""
                 versions = conn.execute(
-                    """
+                    f"""
                     SELECT label, source_url, format
                       FROM bill_versions
                      WHERE bill_id = ?
+                     {version_order}
                     """,
                     (bill_id,),
                 ).fetchall()
@@ -95,7 +98,10 @@ def fetch_for_jurisdiction(
                 roles = dc_documents.source_roles(conn, bill_id) if is_dc else {}
                 if is_dc:
                     current_urls = dc_documents.current_version_urls(conn, bill_id)
-                    candidates = dc_documents.fetch_candidates(versions, roles, fmt_pref, current_urls)
+                    last_fetch = dc_documents.last_fetched_version(conn, bill_id, roles)
+                    candidates = dc_documents.fetch_candidates(
+                        versions, roles, fmt_pref, current_urls, last_fetch
+                    )
                 else:
                     candidates = sorted(
                         (v for v in versions if v["format"].lower() in fmt_pref),
@@ -140,7 +146,7 @@ def fetch_for_jurisdiction(
                     (bill_id, chosen["label"]),
                 ).fetchone()
                 if existing:
-                    if is_dc and dc_documents.keep_cached_text(conn, existing, chosen, roles):
+                    if is_dc and dc_documents.keep_cached_text(conn, existing, chosen, roles, current_urls):
                         continue
                     text_id = existing["id"]
                     source_changed = is_dc and (

@@ -415,7 +415,7 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
     _assert_selection(recovered, before=JANUARY, requested=(current,), chosen=current_text, after=MARCH)
     _assert_selection(repeated, before=MARCH, requested=(current,), chosen=current_text, after=MARCH)
     _assert_selection(
-        later_fallback, before=MARCH, requested=(current, historical), chosen=old_text, after=JANUARY,
+        later_fallback, before=MARCH, requested=(current, historical), chosen=old_text, after=MARCH,
     )
     assert unavailable[0] == later_fallback[0]
     assert unavailable[5] == later_fallback[5]
@@ -423,8 +423,8 @@ def test_dc_current_signed_url_precedes_historical_url_under_different_label(obs
         assert conn.execute("SELECT fetched_at FROM bill_texts").fetchall() == [
             ("2026-12-01 00:00:00",), ("2026-12-01 00:00:00",),
         ]
-    _assert_selection(unavailable, before=JANUARY, requested=(current, historical), after=JANUARY)
-    _assert_selection(available_again, before=JANUARY, requested=(current,), chosen=current_text, after=MARCH)
+    _assert_selection(unavailable, before=MARCH, requested=(current, historical), after=MARCH)
+    _assert_selection(available_again, before=MARCH, requested=(current,), chosen=current_text, after=MARCH)
 
 
 def test_dc_empty_rescrape_preserves_latest_same_role_fetch(observe, tmp_path):
@@ -438,16 +438,64 @@ def test_dc_empty_rescrape_preserves_latest_same_role_fetch(observe, tmp_path):
     )
     _assert_selection(
         fallback, before=MARCH, requested=(current, SIGNED),
-        chosen=(SIGNED_VERSION, JANUARY), after=JANUARY,
+        chosen=(SIGNED_VERSION, JANUARY), after=MARCH,
     )
     with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn, conn:
         # Downloading identical bytes again records success without changing fetched_at.
         conn.execute("UPDATE bill_texts SET fetched_at = ? WHERE source_url = ?", ("2036-01-01", _url(SIGNED)))
         conn.execute("UPDATE bill_texts SET fetched_at = ? WHERE source_url = ?", ("2036-01-02", _url(current)))
     cached, empty = observe(Scrape(None, None, ()), Scrape({}, None, ()))
-    assert cached[1] == empty[1] == _expect((), before=JANUARY)[1]
+    assert cached[1] == _expect((), before=MARCH)[1]
+    assert empty[1] == _expect((), before=JANUARY)[1]
     with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn:
         assert conn.execute("SELECT source_url FROM dc_current_versions").fetchall() == []
+    (refetched,) = observe(Scrape(None, {SIGNED: JANUARY, current: MARCH}, ()))
+    _assert_selection(
+        refetched, before=JANUARY, requested=(SIGNED,),
+        chosen=(SIGNED_VERSION, JANUARY), after=JANUARY,
+    )
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["empty", "draft-only"])
+@pytest.mark.parametrize("same_label", [False, True], ids=["different-label", "same-label"])
+@pytest.mark.parametrize("old_format", ["pdf", "html"])
+def test_dc_fetch_keeps_verified_replacement_after_incomplete_listing(
+    observe, partial, same_label, old_format,
+):
+    old = f"/documents/original-act.{old_format}"
+    replacement = "/documents/replacement-act.pdf"
+    unavailable = "/documents/unavailable-act.pdf"
+    listing = {"legislationHistory": [_signed_action(replacement)]}
+    if same_label:
+        # Displace both same-label URLs into the alternates. With two PDFs,
+        # insertion order alone would pick the older URL after the empty scrape.
+        listing["legislationHistory"].append(_signed_action(unavailable))
+    else:
+        listing["legislationTextUrl"] = replacement
+    label = "SignedEnacted" if same_label else "legislation text"
+    incomplete = {"legislationTextUrl": INTRODUCED_HTML} if partial else {}
+    both_live = {old: JANUARY, replacement: MARCH, INTRODUCED_HTML: FEBRUARY}
+    initial, replaced, stale_listing, next_fetch, fallback, after_fallback = observe(
+        Scrape({"legislationHistory": [_signed_action(old)]}, {old: JANUARY}, ()),
+        Scrape(listing, both_live, ()),
+        Scrape(incomplete, None, ()),
+        Scrape(None, both_live, ()),
+        Scrape(None, {old: JANUARY, INTRODUCED_HTML: FEBRUARY}, ()),
+        Scrape(None, both_live, ()),
+    )
+    _assert_selection(
+        initial, requested=(old,), chosen=(("SignedEnacted", old, old_format), JANUARY),
+        after=JANUARY,
+    )
+    chosen = ((label, replacement, "pdf"), MARCH)
+    first_try = (unavailable, replacement) if same_label else (replacement,)
+    _assert_selection(replaced, before=JANUARY, requested=first_try, chosen=chosen, after=MARCH)
+    assert stale_listing[1] == _expect((), before=MARCH)[1]
+    _assert_selection(next_fetch, before=MARCH, requested=(replacement,), chosen=chosen, after=MARCH)
+    old_text = (("SignedEnacted", old, old_format), JANUARY)
+    tried = (replacement, unavailable, old) if same_label and old_format == "pdf" else (replacement, old)
+    _assert_selection(fallback, before=MARCH, requested=tried, chosen=old_text, after=JANUARY)
+    _assert_selection(after_fallback, before=JANUARY, requested=(old,), chosen=old_text, after=JANUARY)
 
 
 def test_dc_historical_signed_role_precedes_current_introduced_html(observe):
@@ -458,16 +506,79 @@ def test_dc_historical_signed_role_precedes_current_introduced_html(observe):
     _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
 
 
-def test_dc_attachment_alias_in_same_response_can_identify_signed_act(observe):
+@pytest.mark.parametrize("invalid", ["cached", "download"])
+def test_dc_format_eligibility_precedes_last_fetch(observe, tmp_path, invalid):
+    older = "/documents/older-signed.html"
+    observe(
+        Scrape({"legislationHistory": [_signed_action(older)]}, {older: JANUARY}, ()),
+        Scrape({"legislationTextUrl": SIGNED, "legislationHistory": [_signed_action(SIGNED)]},
+               {SIGNED: MARCH}, ()),
+    )
+    with closing(sqlite3.connect(tmp_path / "bills.sqlite")) as conn, conn:
+        if invalid == "cached":
+            # A legacy cache recorded PDF bytes as HTML.
+            conn.execute("UPDATE bill_texts SET format = 'html' WHERE source_url = ?", (_url(SIGNED),))
+        else:
+            conn.execute("UPDATE bill_versions SET format = 'zip' WHERE source_url = ?", (_url(SIGNED),))
+
+    (result,) = observe(
+        Scrape({}, {SIGNED: MARCH, older: JANUARY}, ()),
+        prefer_format=("zip", "html", "pdf"),
+    )
+    _assert_selection(
+        result, before=JANUARY if invalid == "cached" else MARCH, requested=(older,),
+        chosen=(("SignedEnacted", older, "html"), JANUARY), after=JANUARY,
+    )
+
+
+def test_dc_promotion_does_not_reuse_a_last_fetch_from_a_different_role(observe):
+    older = "/documents/older-signed.html"
+    older_action = _signed_action(older)
+    intro = {"legislationTextUrl": SIGNED, "legislationHistory": [older_action]}
+    promoted = {**intro, "legislationHistory": [older_action, _signed_action(SIGNED)]}
+    first, second = observe(
+        Scrape(intro, {SIGNED: MARCH}, ()),
+        Scrape(promoted, {SIGNED: MARCH, older: JANUARY}, ()),
+    )
+    _assert_selection(
+        first, requested=(older, SIGNED), chosen=(("legislation text", SIGNED, "pdf"), MARCH),
+        after=MARCH,
+    )
+    _assert_selection(
+        second, before=MARCH, requested=(older,),
+        chosen=(("SignedEnacted", older, "html"), JANUARY), after=JANUARY,
+    )
+
+
+@pytest.mark.parametrize("role", ["attachment", "register"])
+def test_dc_exclusion_alias_in_same_and_separate_listings(observe, role):
+    alias = "https://LIMS.DCCOUNCIL.GOV:443/documents/archive/../signed-act.pdf#notice"
+    if role == "attachment":
+        exclusion = {"otherDocuments": [{"documentTitle": "Attachment", "url": alias}]}
+    else:
+        exclusion = {"legislationHistory": [{"data": {"dCRegisterURL": alias}}]}
+    signed = _signed_action(SIGNED)
     detail = {
-        "legislationHistory": [_signed_action(SIGNED)],
-        "otherDocuments": [{"documentTitle": "Attachment", "url": f"{SIGNED}#attachment"}],
+        **exclusion,
+        "legislationHistory": [signed, *exclusion.get("legislationHistory", [])],
     }
-    (result,) = observe(Scrape(detail, {SIGNED: JANUARY}, ()))
-    _assert_selection(result, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
+    documents = {SIGNED: JANUARY, alias: JANUARY}
+    together, excluded, relisted = observe(
+        Scrape(detail, documents, ()),
+        Scrape(exclusion, documents, ()),
+        Scrape({"legislationHistory": [signed]}, documents, ()),
+    )
+    if role == "attachment":
+        _assert_selection(together, requested=(SIGNED,), chosen=(SIGNED_VERSION, JANUARY), after=JANUARY)
+        assert together[5] == excluded[5] == relisted[5]
+    else:
+        _assert_selection(together)
+        assert together[5] == []
+    _assert_selection(excluded)
+    _assert_selection(relisted)
 
 
-def test_dc_other_current_signed_url_precedes_historical_alternate_after_404(observe):
+def test_dc_last_fetched_current_signed_url_precedes_other_current_and_historical_urls(observe):
     historical = SIGNED
     current = "/documents/replacement-signed.pdf"
     unavailable = "/documents/unavailable-signed.pdf"
@@ -484,11 +595,11 @@ def test_dc_other_current_signed_url_precedes_historical_alternate_after_404(obs
     _assert_selection(first, requested=(current,), chosen=current_text, after=MARCH)
     for result in (updated, repeated):
         _assert_selection(
-            result, before=MARCH, requested=(unavailable, current), chosen=current_text, after=MARCH,
+            result, before=MARCH, requested=(current,), chosen=current_text, after=MARCH,
         )
     _assert_selection(
-        fallback, before=MARCH, requested=(unavailable, current, historical),
-        chosen=(("SignedEnacted", historical, "pdf"), JANUARY), after=JANUARY,
+        fallback, before=MARCH, requested=(current, unavailable, historical),
+        chosen=current_text, after=MARCH,
     )
 
 
@@ -541,8 +652,8 @@ def test_dc_historical_http_keys_preserve_current_order_and_last_fetch_tie(obser
     )
     for observation, before, after, requested in (
         (current, MARCH, MARCH, (moved_signed,)),
-        (fallback, MARCH, JANUARY, (moved_signed, unavailable, SIGNED)),
-        (outage, JANUARY, JANUARY, (moved_signed, unavailable, SIGNED)),
+        (fallback, MARCH, MARCH, (moved_signed, unavailable, SIGNED)),
+        (outage, MARCH, MARCH, (moved_signed, SIGNED, unavailable)),
     ):
         expected = _expect((), before=before, requested=requested, after=after)
         actual_urls = [
