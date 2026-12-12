@@ -15,7 +15,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from collections.abc import Iterable
 from datetime import date, datetime
+from functools import cache
 from typing import Any
 
 from .citation_scope import op_affects_encoding
@@ -24,6 +26,7 @@ from .reencoder_llm import (
     ProposalRejected,
     propose_via_anthropic,
 )
+from .variants import _encodings_for_section
 
 
 def _eff_from(row: sqlite3.Row) -> date:
@@ -37,22 +40,19 @@ def _eff_from(row: sqlite3.Row) -> date:
 
 
 def _bill_op_text_for_section(
-    sections: list[dict[str, Any]], encoding_citation: str | None,
+    sections: Iterable[dict[str, Any]], encoding_citation: str | None,
 ) -> tuple[str | None, str]:
-    """Collect text for the first citation with an op affecting this encoding.
+    """Collect text for the first usable citation among SQL-eligible sections.
 
-    Match the variant fingerprint's scope within that citation. Each occurrence
-    must contribute an affecting op before we include its amendment block.
+    Each occurrence must contribute an affecting op before we include its
+    amendment block. A repeated citation can supply text for an earlier hit.
     """
     if not encoding_citation:
         return None, ""
 
-    selected = None
-    chunks: list[str] = []
+    chunks_by_citation: dict[str, list[str]] = {}
     for section in sections:
-        citation = section.get("citation")
-        if not citation or (selected is not None and citation != selected):
-            continue
+        citation = section["citation"]
         ops = (section.get("applied_ops") or []) + (section.get("unapplied_ops") or [])
         affecting = [
             op for op in ops
@@ -62,7 +62,7 @@ def _bill_op_text_for_section(
         ]
         if not affecting:
             continue
-        selected = citation
+        chunks = chunks_by_citation.setdefault(citation, [])
         block = section.get("block_raw") or ""
         if block.strip():
             chunks.append(block)
@@ -70,7 +70,10 @@ def _bill_op_text_for_section(
             raw = op.get("raw") or ""
             if raw.strip() and raw not in chunks:
                 chunks.append(raw)
-    return selected, "\n---\n".join(chunks)
+    for citation, chunks in chunks_by_citation.items():
+        if chunks:
+            return citation, "\n---\n".join(chunks)
+    return None, ""
 
 
 REJECTED_NOTE_PREFIX = "LLM proposal rejected:"
@@ -104,6 +107,11 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
     if diffs is None:
         return counts
 
+    @cache
+    def eligible_encoding_ids(citation: str) -> set[str]:
+        # The variant fingerprint uses this raw section lookup before op scope.
+        return {row["id"] for row in _encodings_for_section(conn, citation)}
+
     for v in variant_rows:
         if v["patched_yaml"]:
             counts["skipped"] += 1
@@ -118,8 +126,14 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             continue
         counts["considered"] += 1
 
+        eligible_sections = (
+            section for section in diffs.get("sections", [])
+            if section.get("citation")
+            and (section.get("applied_ops") or section.get("unapplied_ops"))
+            and v["encoding_id"] in eligible_encoding_ids(section["citation"])
+        )
         citation, bill_op_text = _bill_op_text_for_section(
-            diffs.get("sections", []), v["encoding_citation"],
+            eligible_sections, v["encoding_citation"],
         )
         if not citation or not bill_op_text:
             counts["skipped"] += 1
