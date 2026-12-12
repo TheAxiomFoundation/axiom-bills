@@ -34,13 +34,20 @@ def statements(path: Path) -> Iterator[str]:
         yield sql[start:]
 
 
-def authorize_migration(action: int, *_args: str | None) -> int:
-    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
-        return sqlite3.SQLITE_DENY
+def authorize_runner(_action: int, *_args: str | None) -> int:
     return sqlite3.SQLITE_OK
 
 
 def apply_statement(db: sqlite3.Connection, path: Path, statement: str) -> None:
+    denied_transaction_control = False
+
+    def authorize_migration(action: int, *_args: str | None) -> int:
+        nonlocal denied_transaction_control
+        if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
+            denied_transaction_control = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
     # Restrict file SQL while leaving the runner free to begin, commit or roll back.
     db.set_authorizer(authorize_migration)
     try:
@@ -53,11 +60,12 @@ def apply_statement(db: sqlite3.Connection, path: Path, statement: str) -> None:
         message = str(exc)
         if message in known_duplicates:
             return
-        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+        if denied_transaction_control:
             message = "migration files cannot control transactions or savepoints"
         raise SystemExit(f"{path.name}: {message}\n{statement.strip()}") from exc
     finally:
-        db.set_authorizer(None)
+        # Python 3.10 needs a callable to restore authorization.
+        db.set_authorizer(authorize_runner)
 
 
 def prepare_legacy_schema(db: sqlite3.Connection) -> None:

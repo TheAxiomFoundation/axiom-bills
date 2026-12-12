@@ -60,6 +60,56 @@ def test_rejects_transaction_control_and_rolls_back_file(runner, command):
     assert command in result.stderr
 
 
+def test_rejects_exact_runner_begin_statement(runner):
+    migrations, _, run = runner
+    # Match the runner's cached SQL exactly, including the missing semicolon.
+    (migrations / "010_cached.sql").write_text("BEGIN IMMEDIATE", encoding="utf-8")
+
+    result = run()
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "010_cached.sql: migration files cannot control transactions or savepoints\n"
+        "BEGIN IMMEDIATE"
+    )
+
+
+def test_conflict_rolls_back_rows_and_ddl(runner):
+    migrations, database, run = runner
+    (migrations / "010_first.sql").write_text("""
+        CREATE TABLE events (id INTEGER PRIMARY KEY);
+        INSERT INTO events VALUES (1);
+    """, encoding="utf-8")
+    (migrations / "011_conflict.sql").write_text("""
+        CREATE TABLE probe (id INTEGER);
+        INSERT INTO events VALUES (2);
+        INSERT OR ROLLBACK INTO events VALUES (1);
+    """, encoding="utf-8")
+
+    result = run()
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "011_conflict.sql: UNIQUE constraint failed: events.id\n"
+        "INSERT OR ROLLBACK INTO events VALUES (1);"
+    )
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT id FROM events").fetchall() == [(1,)]
+        probe = db.execute("SELECT name FROM sqlite_schema WHERE name = 'probe'")
+        assert probe.fetchone() is None
+
+
+def test_commits_successful_file(runner):
+    migrations, database, run = runner
+    (migrations / "010_success.sql").write_text("""
+        CREATE TABLE events (id INTEGER PRIMARY KEY);
+        INSERT INTO events VALUES (1);
+    """, encoding="utf-8")
+
+    result = run()
+    assert result.returncode == 0, result.stderr
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT id FROM events").fetchall() == [(1,)]
+
+
 def test_rejects_savepoint_during_initial_setup(runner):
     migrations, _, run = runner
     (migrations / "001_init.sql").write_text(
