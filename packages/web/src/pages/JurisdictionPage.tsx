@@ -65,7 +65,6 @@ function EmptyState({ code, counts, filtered, relevance, onClear }: {
 
 export function JurisdictionPage() {
   const { code = "" } = useParams();
-  const navigate = useNavigate();
   const [bills, setBills] = useState<BillRow[] | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -137,117 +136,124 @@ export function JurisdictionPage() {
           />
         ) : (
           <div className="table-scroll">
-          <table className="bills">
-            <thead>
-              <tr>
-                <th>Number</th>
-                <th>Title</th>
-                <th>Kind</th>
-                <th>Status</th>
-                <th>Corpus</th>
-                <th>RuleSpec</th>
-                <th>Last action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {bills.map((b) => (
-                <tr
-                  key={b.id}
-                  className="bill-row"
-                  tabIndex={0}
-                  role="link"
-                  onClick={() => navigate(`/bills/${b.id}`)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter" || ev.key === " ") {
-                      ev.preventDefault();
-                      navigate(`/bills/${b.id}`);
-                    }
-                  }}
-                >
-                  <td>
-                    {/* Keep an inline Link so middle-click / cmd-click /
-                        right-click → open-in-new-tab keep working, and
-                        screen readers still announce the bill number as
-                        a link. */}
-                    <Link to={`/bills/${b.id}`} onClick={(ev) => ev.stopPropagation()}>
-                      {b.number}
-                    </Link>
-                  </td>
-                  <td className="title-cell">{b.title || <em>untitled</em>}</td>
-                  <td>
-                    <span className={`kind-chip kind-chip--${b.kind}`}>
-                      {KIND_LABEL[b.kind]}
-                    </span>
-                  </td>
-                  <td><StatusBadge status={b.current_status} /></td>
-                  <td className="encodings-cell">
-                    {b.matched_corpus.length === 0 ? (
-                      <span className="encodings-empty">—</span>
-                    ) : (
-                      <ul className="encodings-inline">
-                        {b.matched_corpus.slice(0, 3).map((c) => (
-                          <li key={c.citation_path}>
-                            {c.axiom_url ? (
-                              <a href={c.axiom_url} target="_blank"
-                                 rel="noreferrer" title={c.heading || c.citation}
-                                 onClick={(ev) => ev.stopPropagation()}>
-                                {c.citation}
-                              </a>
-                            ) : (
-                              <span title={c.heading || c.citation}>
-                                {c.citation}
-                              </span>
-                            )}
-                          </li>
-                        ))}
-                        {b.matched_corpus.length > 3 && (
-                          <li className="encodings-more">
-                            +{b.matched_corpus.length - 3}
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                  </td>
-                  <td className="encodings-cell">
-                    {b.matched_encodings.length === 0 ? (
-                      <span className="encodings-empty">—</span>
-                    ) : (
-                      <ul className="encodings-inline">
-                        {b.matched_encodings.slice(0, 3).map((e) => (
-                          <li key={e.file_path}>
-                            <a href={e.github_url} target="_blank"
-                               rel="noreferrer" title={e.file_path}
-                               onClick={(ev) => ev.stopPropagation()}>
-                              {e.file_path.replace(/^statutes\//, "")
-                                          .replace(/^regulations\//, "")
-                                          .replace(/\.yaml$/, "")}
-                            </a>
-                          </li>
-                        ))}
-                        {b.matched_encodings.length > 3 && (
-                          <li className="encodings-more">
-                            +{b.matched_encodings.length - 3}
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                  </td>
-                  <td>{fmtDate(b.latest_action_at ?? b.first_seen_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {hasMore && (
-            <p className="load-more">
-              <button className="link-button" onClick={loadMore}
-                      disabled={loadingMore}>
-                {loadingMore ? "Loading…" : "Load older bills"}
-              </button>
-            </p>
-          )}
+            <JurisdictionBillsTable bills={bills} />
+            {hasMore && (
+              <p className="load-more">
+                <button className="link-button" onClick={loadMore}
+                        disabled={loadingMore}>
+                  {loadingMore ? "Loading…" : "Load older bills"}
+                </button>
+              </p>
+            )}
           </div>
         )
       )}
     </div>
+  );
+}
+
+export function JurisdictionBillsTable({ bills }: { bills: BillRow[] }) {
+  const navigate = useNavigate();
+  return (
+    <table className="bills">
+      <thead>
+        <tr>
+          <th>Number</th>
+          <th>Title</th>
+          <th>Kind</th>
+          <th>Status</th>
+          <th>Corpus</th>
+          <th>RuleSpec</th>
+          <th>Status date</th>
+        </tr>
+      </thead>
+      <tbody>
+        {bills.map((b) => (
+          <tr
+            key={b.id}
+            className="bill-row"
+            tabIndex={0}
+            role="link"
+            onClick={() => navigate(`/bills/${b.id}`)}
+            onKeyDown={(ev) => {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                navigate(`/bills/${b.id}`);
+              }
+            }}
+          >
+            <td>
+              {/* Keep an inline Link so middle-click / cmd-click /
+                  right-click → open-in-new-tab keep working, and
+                  screen readers still announce the bill number as
+                  a link. */}
+              <Link to={`/bills/${b.id}`} onClick={(ev) => ev.stopPropagation()}>
+                {b.number}
+              </Link>
+            </td>
+            <td className="title-cell">{b.title || <em>untitled</em>}</td>
+            <td>
+              <span className={`kind-chip kind-chip--${b.kind}`}>
+                {KIND_LABEL[b.kind]}
+              </span>
+            </td>
+            <td><StatusBadge status={b.current_status} /></td>
+            <td className="encodings-cell">
+              {b.matched_corpus.length === 0 ? (
+                <span className="encodings-empty">—</span>
+              ) : (
+                <ul className="encodings-inline">
+                  {b.matched_corpus.slice(0, 3).map((c) => (
+                    <li key={c.citation_path}>
+                      {c.axiom_url ? (
+                        <a href={c.axiom_url} target="_blank"
+                           rel="noreferrer" title={c.heading || c.citation}
+                           onClick={(ev) => ev.stopPropagation()}>
+                          {c.citation}
+                        </a>
+                      ) : (
+                        <span title={c.heading || c.citation}>
+                          {c.citation}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                  {b.matched_corpus.length > 3 && (
+                    <li className="encodings-more">
+                      +{b.matched_corpus.length - 3}
+                    </li>
+                  )}
+                </ul>
+              )}
+            </td>
+            <td className="encodings-cell">
+              {b.matched_encodings.length === 0 ? (
+                <span className="encodings-empty">—</span>
+              ) : (
+                <ul className="encodings-inline">
+                  {b.matched_encodings.slice(0, 3).map((e) => (
+                    <li key={e.file_path}>
+                      <a href={e.github_url} target="_blank"
+                         rel="noreferrer" title={e.file_path}
+                         onClick={(ev) => ev.stopPropagation()}>
+                        {e.file_path.replace(/^statutes\//, "")
+                                    .replace(/^regulations\//, "")
+                                    .replace(/\.yaml$/, "")}
+                      </a>
+                    </li>
+                  ))}
+                  {b.matched_encodings.length > 3 && (
+                    <li className="encodings-more">
+                      +{b.matched_encodings.length - 3}
+                    </li>
+                  )}
+                </ul>
+              )}
+            </td>
+            <td>{fmtDate(b.current_status_at)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
