@@ -34,7 +34,15 @@ def statements(path: Path) -> Iterator[str]:
         yield sql[start:]
 
 
+def authorize_migration(action: int, *_args: str | None) -> int:
+    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def apply_statement(db: sqlite3.Connection, path: Path, statement: str) -> None:
+    # Restrict file SQL while leaving the runner free to begin, commit or roll back.
+    db.set_authorizer(authorize_migration)
     try:
         db.execute(statement)
     except sqlite3.Error as exc:
@@ -42,8 +50,14 @@ def apply_statement(db: sqlite3.Connection, path: Path, statement: str) -> None:
             f"duplicate column name: {column}"
             for column in KNOWN_COLUMNS.get(path.name, ())
         }
-        if str(exc) not in known_duplicates:
-            raise SystemExit(f"{path.name}: {exc}\n{statement.strip()}") from exc
+        message = str(exc)
+        if message in known_duplicates:
+            return
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+            message = "migration files cannot control transactions or savepoints"
+        raise SystemExit(f"{path.name}: {message}\n{statement.strip()}") from exc
+    finally:
+        db.set_authorizer(None)
 
 
 def prepare_legacy_schema(db: sqlite3.Connection) -> None:
