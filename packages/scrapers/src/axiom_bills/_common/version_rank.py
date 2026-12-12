@@ -99,13 +99,18 @@ def stage_rank(
     edition, _, suffix = normalized.rpartition(" ")
     if suffix not in _FORMAT_SUFFIXES:
         edition = normalized
-    # A report in the second chamber follows the original engrossment (60)
-    # but precedes that chamber's engrossed amendment and enrollment (80).
+    # A second-chamber report follows the original engrossment (60). Either
+    # chamber's engrossed amendment outranks that report, below enrollment (80).
     second = _SECOND_CHAMBER.get(origin_chamber)
     if second:
         if edition in (f"reported in {second}", f"reported to {second}"):
             return 65
-        if edition in (f"engrossed amendment {second}", f"engrossed amendment in {second}"):
+        if edition in {
+            "engrossed amendment house",
+            "engrossed amendment senate",
+            "engrossed amendment in house",
+            "engrossed amendment in senate",
+        }:
             return 70
 
     if edition in _FEDERAL_EDITION_RANKS:

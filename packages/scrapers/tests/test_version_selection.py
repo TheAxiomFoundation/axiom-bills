@@ -212,3 +212,48 @@ def test_cross_chamber_fetch(cross_chamber_editions, text_fetcher, monkeypatch):
 def test_cross_chamber_diff(cross_chamber_editions, monkeypatch):
     db_path, editions, _ = cross_chamber_editions
     _assert_diff(monkeypatch, db_path, editions)
+
+
+@pytest.fixture(params=[("lower", "HR1", "Senate"), ("upper", "S1", "House")])
+def later_editions(tmp_path, request, later_label):
+    origin, number, second = request.param
+    report = BillVersion(
+        label=f"Reported in {second}", source_url=_document_url("report"), format="html"
+    )
+    later = BillVersion(
+        label=later_label, source_url=_document_url("later"), format="pdf"
+    )
+    db_path = _bill_db(tmp_path, "us", number, origin, [report, later])
+    return db_path, report, later
+
+
+@pytest.fixture(
+    params=[
+        "Engrossed Amendment House",
+        "Engrossed Amendment Senate",
+        "engrossed-amendment-in-house-pdf",
+        "engrossed-amendment-in-senate-pdf",
+        "Enrolled Bill",
+        "Public Law",
+    ]
+)
+def later_label(request):
+    return request.param
+
+
+def test_later_edition_fetch(later_editions, text_fetcher, monkeypatch):
+    db_path, report, later = later_editions
+    documents = {
+        report.source_url: OTHER_TEXT.encode(),
+        later.source_url: SELECTED_TEXT.encode(),
+    }
+    _assert_fetch(text_fetcher, monkeypatch, db_path, "us", documents, later)
+
+
+def test_later_edition_diff(later_editions, monkeypatch):
+    db_path, report, later = later_editions
+    editions = [
+        (report, OTHER_TEXT, "2026-10-03"),
+        (later, SELECTED_TEXT, "2026-10-01"),
+    ]
+    _assert_diff(monkeypatch, db_path, editions)
