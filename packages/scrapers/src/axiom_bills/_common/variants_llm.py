@@ -13,19 +13,20 @@ review") but stamp a note so retries can be selective.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import sys
+from collections.abc import Iterable
 from datetime import date, datetime
+from functools import cache
 from typing import Any
 
 from .citation_scope import op_affects_encoding
 from .db import DEFAULT_DB
 from .reencoder_llm import (
-    LLMProposal,
     ProposalRejected,
     propose_via_anthropic,
 )
+from .variants import _encodings_for_section
 
 
 def _eff_from(row: sqlite3.Row) -> date:
@@ -38,28 +39,41 @@ def _eff_from(row: sqlite3.Row) -> date:
         return date.today()
 
 
-def _bill_op_text_for_section(conn: sqlite3.Connection, bill_id: str,
-                              section_citation: str) -> str:
-    """Compose a focused excerpt for the LLM: the parsed op text plus
-    a small slice of surrounding bill text. We don't dump the whole
-    bill because most bills are long and only one section matters."""
-    row = conn.execute(
-        "SELECT diffs FROM bills WHERE id = ?", (bill_id,),
-    ).fetchone()
-    if not row or not row["diffs"]:
-        return ""
-    diffs = json.loads(row["diffs"]) if isinstance(row["diffs"], str) else row["diffs"]
-    chunks: list[str] = []
-    for section in diffs.get("sections", []):
-        if section.get("citation") != section_citation:
+def _bill_op_text_for_section(
+    sections: Iterable[dict[str, Any]], encoding_citation: str | None,
+) -> tuple[str | None, str]:
+    """Collect text for the first usable citation among SQL-eligible sections.
+
+    Each occurrence must contribute an affecting op before we include its
+    amendment block. A repeated citation can supply text for an earlier hit.
+    """
+    if not encoding_citation:
+        return None, ""
+
+    chunks_by_citation: dict[str, list[str]] = {}
+    for section in sections:
+        citation = section["citation"]
+        ops = (section.get("applied_ops") or []) + (section.get("unapplied_ops") or [])
+        affecting = [
+            op for op in ops
+            if op_affects_encoding(
+                encoding_citation, op.get("target") or citation, op.get("kind", ""),
+            )
+        ]
+        if not affecting:
             continue
-        if section.get("block_raw"):
-            chunks.append(section["block_raw"])
-        for op in (section.get("applied_ops") or []) + (section.get("unapplied_ops") or []):
+        chunks = chunks_by_citation.setdefault(citation, [])
+        block = section.get("block_raw") or ""
+        if block.strip():
+            chunks.append(block)
+        for op in affecting:
             raw = op.get("raw") or ""
-            if raw and raw not in chunks:
+            if raw.strip() and raw not in chunks:
                 chunks.append(raw)
-    return "\n---\n".join(chunks)
+    for citation, chunks in chunks_by_citation.items():
+        if chunks:
+            return citation, "\n---\n".join(chunks)
+    return None, ""
 
 
 REJECTED_NOTE_PREFIX = "LLM proposal rejected:"
@@ -86,16 +100,17 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
     ).fetchone()
     bill_number = bill_row["number"] if bill_row else "unknown"
 
-    # Find which section citation drove each variant by joining via
-    # the diffs JSON. A variant can correspond to >1 section (the bill
-    # amends multiple subsections of the same file); pick the first
-    # one with applied/unapplied ops.
     diffs_row = conn.execute(
         "SELECT diffs FROM bills WHERE id = ?", (bill_id,),
     ).fetchone()
     diffs = json.loads(diffs_row["diffs"]) if diffs_row and diffs_row["diffs"] else None
     if diffs is None:
         return counts
+
+    @cache
+    def eligible_encoding_ids(citation: str) -> set[str]:
+        # The variant fingerprint uses this raw section lookup before op scope.
+        return {row["id"] for row in _encodings_for_section(conn, citation)}
 
     for v in variant_rows:
         if v["patched_yaml"]:
@@ -111,47 +126,25 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             continue
         counts["considered"] += 1
 
-        # Find the diff section that drove this variant. Match on the
-        # scope rule (an op in the section affects this variant's
-        # encoding citation) — the old exact file_path == rail-encoding
-        # comparison permanently stranded variants for ancestor files,
-        # because the rail only ever shows one encoding per section.
-        target_section = None
-        for s in diffs.get("sections", []):
-            ops = (s.get("applied_ops") or []) + (s.get("unapplied_ops") or [])
-            if not ops:
-                continue
-            enc = s.get("encoding")
-            if enc and enc.get("file_path") == v["file_path"]:
-                target_section = s
-                break
-            if v["encoding_citation"] and any(
-                op_affects_encoding(
-                    v["encoding_citation"],
-                    op.get("target") or s.get("citation", ""),
-                    op.get("kind", ""),
-                )
-                for op in ops
-            ):
-                target_section = s
-                break
-        if target_section is None:
-            counts["skipped"] += 1
-            continue
-
-        bill_op_text = _bill_op_text_for_section(
-            conn, bill_id, target_section["citation"],
+        eligible_sections = (
+            section for section in diffs.get("sections", [])
+            if section.get("citation")
+            and (section.get("applied_ops") or section.get("unapplied_ops"))
+            and v["encoding_id"] in eligible_encoding_ids(section["citation"])
         )
-        if not bill_op_text.strip():
+        citation, bill_op_text = _bill_op_text_for_section(
+            eligible_sections, v["encoding_citation"],
+        )
+        if not citation or not bill_op_text:
             counts["skipped"] += 1
             continue
 
-        print(f"  → {bill_number}  {v['file_path']}  @  {target_section['citation']}",
+        print(f"  \u2192 {bill_number}  {v['file_path']}  @  {citation}",
               file=sys.stderr, flush=True)
         try:
             proposal = propose_via_anthropic(
                 baseline_yaml=v["baseline_yaml"],
-                citation=target_section["citation"],
+                citation=citation,
                 bill_number=bill_number,
                 bill_op_text=bill_op_text,
                 effective_from=_eff_from(v),
