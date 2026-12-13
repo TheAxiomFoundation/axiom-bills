@@ -260,16 +260,21 @@ def test_a_concurrent_insert_on_the_same_undated_key_keeps_the_first_row(tmp_pat
     assert live_rest.actions() == stored
 
 
+@pytest.mark.parametrize("competing_url", [None, "https://example.test/competing"],
+                         ids=["same-metadata", "new-url"])
 @pytest.mark.parametrize("first_is_undated", [False, True], ids=["dated-first", "undated-first"])
 def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
-    tmp_path, live_rest, monkeypatch, first_is_undated,
+    tmp_path, live_rest, monkeypatch, first_is_undated, competing_url,
 ) -> None:
+    """The losing sync ends where it would have run second: the stored row
+    keeps its identity, a dated action updates its metadata, and an undated one
+    changes no dated row."""
     _ci_run(tmp_path, [_bill([])], "parent-bill")
     live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
     first = BillAction(
         occurred_at=datetime(2026, 6, 1), action_text="Amended", undated=first_is_undated,
     )
-    competing = first.model_copy(update={"undated": not first_is_undated})
+    competing = first.model_copy(update={"undated": not first_is_undated, "source_url": competing_url})
     unrelated = BillAction(occurred_at=datetime(2026, 6, 2), action_text="Reported")
     first_rows = []
     racing = False
@@ -301,7 +306,9 @@ def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
     stored = live_rest.actions()
     assert len(stored) == 2
     assert {row["action_text"] for row in stored} == {first.action_text, unrelated.action_text}
-    assert first_rows[0] in stored
+    (kept,) = [row for row in stored if row["action_text"] == first.action_text]
+    url = competing_url if first_is_undated else first_rows[0]["source_url"]
+    assert kept == {**first_rows[0], "source_url": url}
     assert _ci_run(tmp_path, [both_actions], "repeat")["bill_actions"] == 0
     assert live_rest.actions() == stored
 

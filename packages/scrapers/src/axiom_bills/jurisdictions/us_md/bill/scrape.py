@@ -153,9 +153,10 @@ def _parse_datetime(raw) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        # The feed's times carry no zone. Stored Maryland actions read them as
-        # UTC, because the refresh runs on UTC machines and astimezone used the
-        # machine's zone. An action's identity includes its moment, so pin that
+        # The feed's times carry no zone, and the old parser read them in the
+        # machine's zone. The refresh workflows run on GitHub's Ubuntu runners,
+        # which use UTC, so this takes stored Maryland actions to hold UTC
+        # readings. An action's identity includes its moment, so pin that
         # reading on every machine: another one would store each dated action
         # again. Moving to Maryland wall time needs a migration of stored identities.
         if parsed.tzinfo is None:

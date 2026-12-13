@@ -241,6 +241,7 @@ actions = st.lists(
 def test_writing_a_bill_twice_adds_nothing_and_loses_nothing(scraped) -> None:
     conn = _local_actions_table()
     first = bills_db._insert_actions(conn, "bill", scraped)
+    changes = conn.total_changes
     second = bills_db._insert_actions(conn, "bill", scraped)
     stored = conn.execute("SELECT fingerprint FROM bill_actions").fetchall()
     distinct = {
@@ -248,6 +249,8 @@ def test_writing_a_bill_twice_adds_nothing_and_loses_nothing(scraped) -> None:
     }
 
     assert second == 0
+    # The same scrape again updates no row either.
+    assert conn.total_changes == changes
     assert first == len(stored) == len(distinct)
     assert {row["fingerprint"] for row in stored} == distinct
 
@@ -272,10 +275,12 @@ def _local_actions(*writes: list[BillAction]) -> list[tuple]:
     conn = _local_actions_table()
     for scraped in writes:
         bills_db._insert_actions(conn, "bill", scraped)
-    return sorted(tuple(row) for row in conn.execute(
+    # A bill's fingerprints are unique, so they order its rows without comparing
+    # a missing chamber or status with a present one.
+    return [tuple(row) for row in conn.execute(
         "SELECT occurred_at, chamber, action_text, normalized_status, source_url, fingerprint"
-        " FROM bill_actions"
-    ))
+        " FROM bill_actions ORDER BY fingerprint"
+    )]
 
 
 @settings(deadline=None)
@@ -294,6 +299,17 @@ def test_the_order_copies_arrive_in_changes_no_local_row(actions_seen, data) -> 
 
     assert _local_actions(shuffled) == once
     assert _local_actions(shuffled[:cut], shuffled[cut:]) == once
+
+
+def test_two_actions_at_one_instant_with_and_without_a_chamber_keep_the_same_rows() -> None:
+    moment = datetime(2026, 6, 1, tzinfo=UTC)
+    copies = [BillAction(occurred_at=moment, action_text="Passed"),
+              BillAction(occurred_at=moment, action_text="Referred", chamber=Chamber.UPPER)]
+
+    once = _local_actions(copies)
+
+    assert len(once) == 2
+    assert _local_actions(copies[::-1]) == _local_actions([copies[0]], [copies[1]]) == once
 
 
 def test_two_spellings_of_one_instant_keep_one_row_in_either_order() -> None:
@@ -1035,6 +1051,11 @@ def test_maryland_adds_nothing_when_only_the_feed_time_moves(tmp_path, rest) -> 
     assert len(passed) == 1
     assert datetime.fromisoformat(passed[0]["occurred_at"]) == datetime(
         2026, 2, 4, 17, 45, 8, 947000, tzinfo=timezone.utc
+    )
+    # The bill's status date still follows the latest feed time (#131).
+    (bill,) = rest.tables["bills"]
+    assert datetime.fromisoformat(bill["current_status_at"]) == datetime(
+        2026, 2, 5, 9, 12, 44, 103000, tzinfo=timezone.utc
     )
 
 

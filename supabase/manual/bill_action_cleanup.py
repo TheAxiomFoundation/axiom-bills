@@ -2,8 +2,14 @@
 """Run bill_action_cleanup.sql against a database, one step at a time.
 
 Each command does one step and prints where things stand. A stop at any point
-loses nothing: rerun the same command to carry on. A swap-back that already ran
-reports the rollback and prints the rebuild statements again.
+loses nothing. Rerun install, copy, build, verify, swap-back or abort to carry
+on: each resumes, or reports what already ran. A swap-back that already ran
+prints the rebuild statements again. prepare and swap refuse a second run, so
+if one stops without a reply, run status: its prepared or swapped field says
+whether the step committed. A rerun of finish reports the row count again
+until the driver drops the cleanup's schema; after that it fails because the
+cleanup's functions are gone, which means finish completed. Every step
+refuses to run at an isolation level other than read committed.
 bill_action_cleanup.sql explains the steps and how to reverse them.
 
 Before you start:
@@ -33,36 +39,36 @@ Before you start:
   groups have written.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
-environment):
+environment), from the repository root:
 
-    bill_action_cleanup.py --ref <project ref> install
-    bill_action_cleanup.py --ref <project ref> prepare
-    bill_action_cleanup.py --ref <project ref> copy --pause 1
-    bill_action_cleanup.py --ref <project ref> build
-    bill_action_cleanup.py --ref <project ref> verify --pause 1
-    bill_action_cleanup.py --ref <project ref> problems
-    bill_action_cleanup.py --ref <project ref> swap
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> install
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> prepare
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> copy --pause 1
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> build
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> verify --pause 1
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> problems
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap
     # Look at some bill pages. About a week later:
-    bill_action_cleanup.py --ref <project ref> finish
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> finish
 
 To go back before swap:
 
-    bill_action_cleanup.py --ref <project ref> abort
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort
     # Then rebuild the fingerprint key with the statements abort prints, over
     # a direct connection.
 
 To go back after swap, before finish:
 
-    bill_action_cleanup.py --ref <project ref> swap-back
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap-back
     # Rebuild the fingerprint key with the statements swap-back prints, over
     # a direct connection. abort refuses until the key is valid.
-    bill_action_cleanup.py --ref <project ref> abort
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort
 
 Either way, refreshes can resume once the key is back and abort has lifted
 the write freeze.
 
 Against any other Postgres, use --url <connection string> in place of --ref, with
-psql on PATH.
+psql on PATH and no token.
 """
 
 from __future__ import annotations
@@ -102,7 +108,7 @@ DROP_STAGING_SCHEMAS = """\
 
 class Database:
     def run(self, sql: str) -> str:
-        """Run SQL and return the first column of the first row, as text."""
+        """Run SQL and return its result as text. Callers select one value."""
         raise NotImplementedError
 
     def call(self, sql: str) -> dict:

@@ -135,12 +135,16 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
         batch = resp.json()
         # The server's max-rows setting can return fewer rows than asked for
         # before the end, so only an empty page ends the read. Every read is
-        # ordered by a unique key, so a repeated page means the server ignored
-        # Range, and reading on would never end.
+        # ordered by a unique key, so a page that repeats the last one means
+        # the server ignored Range or rows moved between requests, and reading
+        # on might never end.
         if not batch:
             return rows
         if batch == previous:
-            raise RuntimeError(f"Supabase read from {table} returned the same page twice; Range was ignored")
+            raise RuntimeError(
+                f"Supabase read from {table} returned the same page twice: the server "
+                "ignored Range, or rows changed between requests"
+            )
         rows.extend(batch)
         previous = batch
         start += len(batch)
@@ -331,13 +335,11 @@ def _map_bill_ids(rows: list[dict], remote_rows: list[dict],
 
 def _remote_bill_ids(client: httpx.Client, rows: list[dict],
                      known_remote_sessions: set[str] | None = None) -> dict[str, str]:
-    # Look up existing remote bills by JURISDICTION, not session_id.
-    # bills.session_id has no index, so a `session_id=in.(...)` lookup can scan
-    # the full table.
-    # jurisdiction is indexed (idx_bills_jurisdiction_status), and a sync only
-    # ever covers a single jurisdiction, so this one query is both fast and
-    # sufficient — we derive the precise key match and the ambiguity-safe
-    # fallback from the same rows instead of issuing a second query.
+    # Look up existing remote bills by jurisdiction, not session_id. A sync
+    # covers one jurisdiction, which idx_bills_jurisdiction_status indexes, so
+    # one query returns both the exact key matches and the rows the fallback
+    # below needs for a bill whose session was re-keyed. A session_id lookup
+    # would miss those rows and need a second query.
     remote_rows = _remote_rows_by_in(
         client,
         "bills",
@@ -550,10 +552,11 @@ def _write_action_changes(
 def _refuse_old_action_fingerprints(local: sqlite3.Connection) -> None:
     """Stop before any write if the local database holds pre-fix action fingerprints.
 
-    Those fingerprints hashed a random local bill id, so they match no stored
-    row, and their dates can't say whether an action was dated or only
-    observed. Syncing them would store their actions again. A refresh builds a
-    new database, so only one kept from before the change holds them.
+    Those fingerprints hashed a random local bill id, so only rows this same
+    file uploaded can share them, and their dates can't say whether an action
+    was dated or only observed. Sync would treat an observed action as a dated
+    event and store it again at each new observed time. A refresh builds a new
+    database, so only one kept from before the change holds them.
     """
     if not _has_column(local, "bill_actions", "fingerprint"):
         return
@@ -565,8 +568,9 @@ def _refuse_old_action_fingerprints(local: sqlite3.Connection) -> None:
         held = "action has" if old == 1 else "actions have"
         raise RuntimeError(
             f"{old:,} local bill {held} fingerprints from before the "
-            f"{ACTION_SCHEME} and {UNDATED_ACTION_SCHEME} schemes, so syncing them would store "
-            "those actions again. Nothing was written. Delete the local database "
+            f"{ACTION_SCHEME} and {UNDATED_ACTION_SCHEME} schemes, which can't tell a dated action "
+            "from one a scrape only observed, so syncing them could store those actions again. "
+            "Nothing was written. Delete the local database "
             "(make reset-db does that for db/axiom_bills.sqlite), scrape again, then sync."
         )
 
@@ -575,8 +579,8 @@ def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
                   bill_id_map: dict[str, str]) -> int:
     """Push local actions to bills.bill_actions, a few bills at a time.
 
-    Each read pulls only the stored rows of the bills in hand, so memory stays
-    bounded by the largest bills, and a repeat sync writes no row at all.
+    Local actions load at once; stored rows load for a few bills at a time, so
+    each remote read stays bounded by those bills. A repeat sync writes no row.
     Returns the number of inserts and updates submitted. A concurrent insert
     can make a submitted insert a no-op.
     """
@@ -1551,8 +1555,8 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
     ``hydrate-diffs`` keeps would miss its stored verdict.
     Every candidate section's fingerprint is recomputed from the fresh
     local diffs (the exact skip key ``reconcile`` uses), and any remote
-    row whose fingerprint still matches is copied down so the LLM is
-    only called for genuinely new or changed sections.
+    row whose fingerprint still matches is copied down, so the LLM sees
+    only sections with no still-valid stored verdict.
     """
     from .reconcile_llm import candidate_sections, section_fingerprint
 
