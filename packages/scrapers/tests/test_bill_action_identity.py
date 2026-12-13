@@ -332,6 +332,19 @@ def test_a_null_and_the_text_none_pick_the_same_local_row_in_either_order() -> N
     assert [write["source_url"] for write in plans[0]] == ["None"]
 
 
+def test_a_null_and_the_text_none_keep_one_local_row_in_either_order() -> None:
+    """SQLite ranks a missing URL below the text "None", so neither arrival
+    order nor the split into writes decides which copy's URL stays."""
+    copies = [BillAction(occurred_at=datetime(2026, 6, 1, tzinfo=UTC), action_text="Referred", source_url=url)
+              for url in (None, "None")]
+
+    kept = {tuple(_local_actions(order)) for order in (copies, copies[::-1])} | {
+        tuple(_local_actions(*([copy] for copy in order))) for order in (copies, copies[::-1])}
+
+    [[(_, _, _, _, source_url, _)]] = kept
+    assert source_url == "None"
+
+
 # Each pair's first status ranks further by STATUS_ORDER, while its spelling,
 # or its place in the enum, would put the second first.
 FURTHER_THEN_EARLIER = [
