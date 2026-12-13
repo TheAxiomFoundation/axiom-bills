@@ -24,8 +24,10 @@
 --   build      Adds the remaining indexes and the foreign key to the new table,
 --              one statement each, and collapses Maryland's snapshot actions,
 --              one snapshot time per call.
---   verify     Reads the old table again and confirms every row has its action
---              in the new table, checking its date, text and identity scheme.
+--   verify     Reads the old table again and checks that every row has its action
+--              in the new table, by date, text and identity scheme. It counts
+--              any row it can't find in rows_missing, and swap refuses while
+--              that count is above zero.
 --   swap       Checks that the new table matches the old one's columns,
 --              constraints, indexes, policies and grants, then moves the old
 --              table out of the bills schema and the new one in, in one
@@ -37,8 +39,9 @@
 -- What each kept row holds:
 -- - Its action: bill, moment and text. An action's copies share these.
 -- - ingested_at: the earliest copy's, so it still says when we first stored it.
--- - chamber, normalized_status, source_url: those of the copy on the last page that
---   holds one, and within a batch the latest ingest. A later sync updates these
+-- - chamber, normalized_status, source_url: those of a copy in the last batch that
+--   holds one: within that batch the latest ingest, then the later heap place. A
+--   later sync updates these
 --   fields when the source values change, except on a dated row whose action
 --   the scrapers now leave undated, such as a Delaware row dated with the
 --   refresh's clock or an Oregon location dated by its record's ModifiedDate:
@@ -239,6 +242,22 @@ begin
 end
 $$;
 
+-- Each step takes its locks and then reads rows that other sessions may have
+-- just written. At repeatable read or serializable, every statement sees the
+-- snapshot the transaction took at its first statement, before the locks, so
+-- a step could miss a write committed while it waited (swap-back would then
+-- drop a post-swap insert). Steps run only at read committed, where each
+-- statement takes a fresh snapshot after the locks.
+create or replace function bill_action_cleanup.require_read_committed() returns void
+language plpgsql as $$
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'run this step at read committed isolation, not %',
+      current_setting('transaction_isolation');
+  end if;
+end
+$$;
+
 -- Record the first operation on each changed ID in the same transaction as the
 -- write. The trigger owner can reach the journal when the API role cannot.
 create or replace function bill_action_cleanup.record_post_swap_write() returns trigger
@@ -355,6 +374,7 @@ declare
   acl record;
   policy record;
 begin
+  perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   if exists (select from bill_action_cleanup.state) then
     raise exception 'prepare already ran';
@@ -418,6 +438,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 as $$
 begin
+  perform bill_action_cleanup.require_read_committed();
   if not exists (select from bill_action_cleanup.state) then
     raise exception 'run prepare first';
   end if;
@@ -498,9 +519,9 @@ end
 $$;
 
 -- Collapses the Maryland snapshots at one snapshot time. Build runs the times
--- latest first. A row whose action already has an undated row folds into it,
--- moving its dates earlier and leaving its metadata, which came from a later
--- snapshot. Any other row at the time becomes that undated row. An event stored
+-- latest first. A row whose action already has an undated row folds into it:
+-- the undated row takes the earlier dates and keeps its own metadata, usually
+-- a later snapshot's. Any other row at the time becomes that undated row. An event stored
 -- under its valid a1 fingerprint (dated_by_source) stays as it is.
 create or replace function bill_action_cleanup.collapse_snapshot(snapshot_time timestamptz)
 returns void
@@ -559,6 +580,7 @@ declare
   pages bigint;
   snapshot_time timestamptz;
 begin
+  perform bill_action_cleanup.require_read_committed();
   lock table bill_action_cleanup.state in exclusive mode;
   select heap_pages into pages from bill_action_cleanup.state;
   select coalesce(max(next_page), 0) into through from bill_action_cleanup.copied;
@@ -623,6 +645,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 as $$
 begin
+  perform bill_action_cleanup.require_read_committed();
   if (select built_at from bill_action_cleanup.state) is null then
     raise exception 'run build first';
   end if;
@@ -841,6 +864,7 @@ language plpgsql as $$
 declare
   found text[];
 begin
+  perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if (select swapped_at from bill_action_cleanup.state) is not null then
@@ -871,6 +895,7 @@ $$;
 create or replace function bill_action_cleanup.swap_back() returns jsonb
 language plpgsql as $$
 begin
+  perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   -- A retry after a reply was lost finds the work done and reports it, so the
@@ -947,6 +972,7 @@ language plpgsql as $$
 declare
   fingerprint_key_valid boolean;
 begin
+  perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if (select swapped_at from bill_action_cleanup.state) is not null then
@@ -985,6 +1011,7 @@ language plpgsql as $$
 declare
   kept bigint;
 begin
+  perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if (select swapped_at from bill_action_cleanup.state) is null then

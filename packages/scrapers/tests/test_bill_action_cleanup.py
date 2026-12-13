@@ -555,6 +555,8 @@ ABSORBS = [
 @example(copies=ABSORBS, pages=1000)
 @example(copies=MIXED, pages=1)
 @example(copies=MIXED, pages=1000)
+@example(copies=MIXED, pages=2)
+@example(copies=FOLDS, pages=3)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture
@@ -986,6 +988,19 @@ def test_a_batch_out_of_order_fails(old_table) -> None:
         old_table.connection.call("select bill_action_cleanup.copy_batch(0, 10)")
 
 
+def test_a_verify_batch_out_of_order_fails(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_build()
+
+    for first_page, next_page in ((5, 10), (0, 0)):
+        with pytest.raises(RuntimeError, match="out of order"):
+            old_table.connection.call(f"select bill_action_cleanup.verify_batch({first_page}, {next_page})")
+
+    old_table.connection.call("select bill_action_cleanup.verify_batch(0, 10)")
+    with pytest.raises(RuntimeError, match="out of order"):
+        old_table.connection.call("select bill_action_cleanup.verify_batch(0, 10)")
+
+
 def test_the_steps_refuse_to_run_out_of_order(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
@@ -1061,22 +1076,32 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
 @pytest.mark.parametrize(
     "write",
     [
-        "insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint) "
+        "insert into {table} (bill_id, occurred_at, action_text, fingerprint) "
         f"values ('{OTHER}', now(), 'New', 'new')",
-        "update bills.bill_actions set source_url = 'https://example.test/changed'",
-        "delete from bills.bill_actions",
-        "truncate bills.bill_actions",
+        "update {table} set source_url = 'https://example.test/changed'",
+        "delete from {table}",
+        "truncate {table}",
     ],
+    ids=["insert", "update", "delete", "truncate"],
 )
-def test_the_old_table_refuses_writes_from_prepare_until_finish(old_table, write) -> None:
+@pytest.mark.parametrize("phase", ["prepare", "verify", "swap"])
+def test_the_old_table_refuses_writes_from_prepare_until_finish(old_table, write, phase) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
-    old_table.step("install")
-    old_table.step("prepare")
+    if phase == "prepare":
+        old_table.step("install")
+        old_table.step("prepare")
+    else:
+        old_table.through_verify()
+    if phase == "swap":
+        old_table.step("swap")
+    # Swap moves the old table aside, out of the API's reach.
+    write = write.format(table="bill_action_cleanup_old.bill_actions" if phase == "swap" else "bills.bill_actions")
 
     with pytest.raises(PsqlError, match="frozen"):
         old_table.database.run(write)
-    with pytest.raises(PsqlError, match="frozen"):
-        old_table.database.as_role("service_role", write)
+    if phase != "swap":
+        with pytest.raises(PsqlError, match="frozen"):
+            old_table.database.as_role("service_role", write)
 
 
 def test_a_bill_delete_fails_loudly_while_the_old_table_stays(old_table) -> None:
@@ -1645,6 +1670,74 @@ def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) 
     assert _rows_exactly(old_table.database) == rows
 
 
+def test_swap_back_refuses_a_snapshot_taken_before_a_later_insert(old_table) -> None:
+    """At repeatable read, swap-back would replay from the snapshot its
+    transaction took first and miss an insert committed after it. It refuses
+    before changing anything, and at read committed it keeps the insert."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=i) for i in range(2)])
+    original = {row["id"]: row for row in old_table.actions()}
+    old_table.through_verify()
+    old_table.step("swap")
+    rollback = subprocess.Popen(
+        ["psql", old_table.database.url, "-At", *PSQL_FLAGS],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        rollback.stdin.write(f"""
+            set role {OWNER};
+            begin isolation level repeatable read;
+            select bill_action_cleanup.status() ->> 'swapped';
+        """)
+        rollback.stdin.flush()
+        assert rollback.stdout.readline().strip() == "true"
+        new_id = old_table.database.run(f"""
+            set role service_role;
+            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
+            values ('{OTHER}', '{DAYS[1].isoformat()}', 'Referred', '{action_fingerprint(DAYS[1], "Referred")}')
+            returning id
+        """)
+        rollback.stdin.write("select bill_action_cleanup.swap_back();\n")
+        rollback.stdin.close()
+        assert rollback.wait(timeout=60) != 0
+        refusal = rollback.stderr.read()
+    finally:
+        if rollback.poll() is None:
+            rollback.kill()
+
+    assert "run this step at read committed isolation, not repeatable read" in refusal
+    assert old_table.step("status")["swapped"] is True
+    new_row = next(row for row in old_table.actions() if row["id"] == new_id)
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+    assert {row["id"]: row for row in old_table.actions()} == {**original, new_id: new_row}
+
+
+@pytest.mark.parametrize(("isolation", "call"), [
+    *(("repeatable read", call) for call in (
+        "prepare()", "copy_batch(0, 1)", "build_next()", "verify_batch(0, 1)",
+        "swap()", "swap_back()", "abort()", "finish()",
+    )),
+    ("serializable", "swap_back()"),
+])
+def test_every_step_refuses_a_stricter_isolation_before_it_reads_anything(old_table, isolation, call) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.step("install")
+    status = old_table.step("status")
+    rows = _rows_exactly(old_table.database)
+
+    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
+        old_table.database.run(f"""
+            set role {OWNER};
+            begin isolation level {isolation};
+            select bill_action_cleanup.{call};
+            commit;
+        """)
+
+    assert old_table.step("status") == status
+    assert _rows_exactly(old_table.database) == rows
+
+
 def test_abort_refuses_after_the_swap(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
@@ -1880,6 +1973,28 @@ def test_the_count_stays_exact_past_two_to_the_24th(old_table, extra, refused) -
         assert "size guard" not in str(failure.value)
         assert 'cannot create index on relation "bill_actions"' in str(failure.value)
     assert old_table.database.run("select to_regclass('bills.bill_actions_aside')") == ""
+
+
+@pytest.mark.parametrize(("estimate", "guard", "refused"), [
+    (2 ** 54, 2 ** 54 - 1, True),
+    (2 ** 54, 2 ** 54, False),
+    (2.5, 2, True),
+    (2.5, 3, False),
+    (2 ** 63, 2 ** 63 - 2, True),
+], ids=["one-past-2^54", "at-2^54", "fraction-past", "fraction-under", "2^63"])
+def test_the_estimate_compares_exactly_with_any_guard(old_table, estimate, guard, refused) -> None:
+    """A double holds whole numbers exactly only up to 2^53, so a guard of
+    2^54 - 1 would round up to an estimate of 2^54 and let it through."""
+    old_table.database.run(f"update pg_class set reltuples = {estimate} where oid = 'bills.bill_actions'::regclass")
+    script = f"set axiom_bills.event_key_row_guard = '{guard}';\n{MIGRATION.read_text(encoding='utf-8')}"
+
+    if refused:
+        with pytest.raises(PsqlError, match=f"exceeds the size guard of {guard} rows"):
+            old_table.database.run(script)
+        assert "bill_actions_event_key" not in _catalog(old_table.database)["indexes"]
+    else:
+        old_table.database.run(script)
+        assert "bill_actions_event_key" in _catalog(old_table.database)["indexes"]
 
 
 @pytest.mark.parametrize("index", [

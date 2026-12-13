@@ -40,10 +40,13 @@ begin
   end if;
   -- reltuples is -1 until the table is first analyzed. The estimate is a real
   -- and the count a bigint, so each branch compares on its own: a real would
-  -- round a count above 2^24.
+  -- round a count above 2^24. The estimate's ceiling compares exactly as a
+  -- bigint, since a double would round a guard above 2^53; any estimate from
+  -- 2^63 up exceeds every guard.
   estimate := (select reltuples from pg_class where oid = 'bills.bill_actions'::regclass);
   if estimate >= 0 then
-    too_big := estimate::double precision > guard;
+    too_big := case when estimate >= 9223372036854775808::double precision then true
+                    else ceil(estimate)::bigint > guard end;
   else
     too_big := (select count(*) from (select from bills.bill_actions limit guard + 1) as some_rows) > guard;
   end if;
