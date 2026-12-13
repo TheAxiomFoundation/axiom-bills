@@ -202,8 +202,10 @@ def remote_tables(monkeypatch):
                 values = query[4:-1].split(",")
                 selected = [row for row in selected if row[column] in values]
         columns = params["select"].split(",")
+        # Sync reads through to an empty page, so serve the Range asked for.
+        start, end = (int(part) for part in request.headers["Range"].split("-"))
         return httpx.Response(
-            200, json=[{column: row[column] for column in columns} for row in selected]
+            200, json=[{column: row[column] for column in columns} for row in selected][start:end + 1]
         )
 
     monkeypatch.setattr(
