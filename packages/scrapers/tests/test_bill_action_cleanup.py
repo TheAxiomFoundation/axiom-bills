@@ -1364,7 +1364,8 @@ BREAKS = {
     "rows written while the old table let writes through": (
         "alter table bills.bill_actions disable trigger bill_actions_frozen;"
         "insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint, source_url)"
-        f" select '{OTHER}', now(), 'Late ' || i, 'late ' || i, repeat('x', 1500) from generate_series(1, 20) as i;"
+        f" select '{OTHER}', now(), 'Late ' || i, 'late ' || i, repeat('x', 1500 * current_setting('block_size')::int / 8192)"
+        " from generate_series(1, 20) as i;"
         "alter table bills.bill_actions enable trigger bill_actions_frozen",
         "changed size since prepare",
     ),
