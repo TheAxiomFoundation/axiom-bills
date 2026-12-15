@@ -1646,6 +1646,19 @@ def test_finish_leaves_only_the_new_table(old_table) -> None:
     assert old_table.actions() == []
 
 
+def test_a_finish_whose_reply_was_lost_lifts_the_write_block_and_runs_again(old_table) -> None:
+    """The driver drops the cleanup's schema in a second request, which may never come."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
+    old_table.through_verify()
+    old_table.step("swap")
+
+    first = old_table.connection.call("select bill_action_cleanup.finish()")
+
+    assert _catalog(old_table.database)["triggers"] == []
+    old_table.database.as_role("service_role", AN_INSERT)
+    assert old_table.step("finish") == first == {"rows_now": 1}
+
+
 # --- The Management API --------------------------------------------------------
 
 BREAKS_OFF = "[{"
