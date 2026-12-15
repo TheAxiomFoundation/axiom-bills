@@ -202,9 +202,8 @@ refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size. Every
 cleanup function that changes anything, and `install`, refuses to run at an
 isolation level other than read committed; `status` and `problems` only read.
-`install` waits for a `prepare` under way, and it and every step after
-`prepare` refuse a cleanup that another copy of the file prepared under other
-rules.
+`install` waits for a `prepare` under way, and refuses a cleanup that another
+copy of the file prepared under other rules.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
 earlier groups have written. Run the cleanup before refreshing such a state.

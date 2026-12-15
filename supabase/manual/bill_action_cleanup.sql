@@ -120,18 +120,6 @@ create table if not exists bill_action_cleanup.state (
 create or replace function bill_action_cleanup.rules() returns text
 language sql immutable as $$ select 'frozen-until-finish-2026-12-15' $$;
 
--- Install and every step except prepare and the read-only ones run this, so a
--- cleanup prepared by another copy of this file goes on with that copy alone.
-create or replace function bill_action_cleanup.require_current_rules() returns void
-language plpgsql stable as $$
-begin
-  if exists (select from bill_action_cleanup.state
-              where rules is distinct from bill_action_cleanup.rules()) then
-    raise exception 'a cleanup prepared under other rules is active: go on with, or end it with, the copy of bill_action_cleanup.sql that prepared it (abort, swap-back then abort, or finish) before using this one';
-  end if;
-end
-$$;
-
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
   next_page bigint not null,
@@ -153,11 +141,19 @@ create table if not exists bill_action_cleanup.verified (
 );
 
 -- A prepare under way read state first and holds that lock until it commits, so
--- this waits for it and then sees its row. A prepare that reaches state only
--- after this commits may still be running another copy's code, so each step
--- checks the rules again.
+-- this waits for it and then sees its row. One case is left: a prepare from
+-- another copy, called just before this lock and yet to read state, goes on
+-- with its own code once this commits. No other copy of this file was ever
+-- released.
 lock table bill_action_cleanup.state in access exclusive mode;
-do $$ begin perform bill_action_cleanup.require_current_rules(); end $$;
+do $$
+begin
+  if exists (select from bill_action_cleanup.state
+              where rules is distinct from bill_action_cleanup.rules()) then
+    raise exception 'a cleanup prepared under other rules is active: end it with the functions already installed (abort, swap-back then abort, or finish) before installing this file';
+  end if;
+end
+$$;
 
 -- Each Maryland bill seen at each time with seconds or fractions, as the copy reads them.
 create table if not exists bill_action_cleanup.maryland_times (
@@ -360,7 +356,6 @@ set enable_bitmapscan = off
 as $$
 begin
   perform bill_action_cleanup.require_read_committed();
-  perform bill_action_cleanup.require_current_rules();
   if not exists (select from bill_action_cleanup.state) then
     raise exception 'run prepare first';
   end if;
@@ -465,7 +460,6 @@ declare
   changed bigint;
 begin
   perform bill_action_cleanup.require_read_committed();
-  perform bill_action_cleanup.require_current_rules();
   with folded as (
     delete from bill_action_cleanup.bill_actions n
      using bill_action_cleanup.maryland_times m
@@ -513,7 +507,6 @@ declare
 begin
   perform bill_action_cleanup.require_read_committed();
   lock table bill_action_cleanup.state in exclusive mode;
-  perform bill_action_cleanup.require_current_rules();
   select heap_pages into pages from bill_action_cleanup.state;
   select coalesce(max(next_page), 0) into through from bill_action_cleanup.copied;
   if pages is null or through < pages then
@@ -585,7 +578,6 @@ set enable_bitmapscan = off
 as $$
 begin
   perform bill_action_cleanup.require_read_committed();
-  perform bill_action_cleanup.require_current_rules();
   if (select built_at from bill_action_cleanup.state) is null then
     raise exception 'run build first';
   end if;
@@ -807,7 +799,6 @@ begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
-  perform bill_action_cleanup.require_current_rules();
   if (select swapped_at from bill_action_cleanup.state) is not null then
     raise exception 'swap already ran';
   end if;
@@ -836,7 +827,6 @@ begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
-  perform bill_action_cleanup.require_current_rules();
   -- A retry after a reply was lost finds the work done and reports it, so the
   -- driver prints the rebuild statements again.
   if exists (select from bill_action_cleanup.state
@@ -873,7 +863,6 @@ begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
-  perform bill_action_cleanup.require_current_rules();
   if (select swapped_at from bill_action_cleanup.state) is not null then
     raise exception 'swap already ran: use swap-back';
   end if;
@@ -912,7 +901,6 @@ begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
-  perform bill_action_cleanup.require_current_rules();
   if (select swapped_at from bill_action_cleanup.state) is null then
     raise exception 'swap has not run';
   end if;

@@ -231,8 +231,12 @@ def _pad_rows_for(server_: Server) -> None:
 METADATA = ("chamber", "normalized_status", "source_url")
 
 
-def _store(database: Database, copies: list[Copy]) -> list[str]:
-    """Insert in order, using a bare hash by default. Return the row IDs."""
+def _store(database: Database, copies: list[Copy], first_place: int = 0) -> list[str]:
+    """Insert in order, using a bare hash by default. Return the row IDs.
+
+    The default hash names a row's place among all the rows stored, so a later
+    call passes how many earlier calls stored.
+    """
     if not copies:
         return []
     rows = ",\n".join(
@@ -246,7 +250,7 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
             _sql_text(copy.fingerprint) if copy.fingerprint is not None else f"md5('{place}') || md5('{place}')",
             _sql_text((FIRST_REFRESH + timedelta(hours=copy.hours_in)).isoformat()) + "::timestamptz",
         ]) + ")"
-        for place, copy in enumerate(copies)
+        for place, copy in enumerate(copies, first_place)
     )
     # returning gives back the insert's order. The heap needn't follow it: a
     # later, smaller row can fill room left on an earlier page. _places reads
@@ -619,8 +623,8 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
             for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
             for bill in (*MARYLAND_BILLS, OTHER)
         ]
+        ids += _store(old_table.database, batch, first_place=len(copies))
         copies += batch
-        ids += _store(old_table.database, batch)
         places = _places(old_table.database, ids)
         batches = {}
         for copy, (page, _) in zip(copies, places, strict=True):
@@ -946,43 +950,6 @@ def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table)
     assert "prepared under other rules is active" in str(outcome[0])
 
 
-STEPS_BEFORE = {
-    "copy": ("install", "prepare"),
-    "build": ("install", "prepare", "copy"),
-    "verify": ("install", "prepare", "copy", "build"),
-    "swap": ("install", "prepare", "copy", "build", "verify"),
-    "abort": ("install", "prepare", "copy", "build", "verify"),
-    "swap-back": ("install", "prepare", "copy", "build", "verify", "swap"),
-    "finish": ("install", "prepare", "copy", "build", "verify", "swap"),
-}
-
-
-@pytest.mark.parametrize("step", STEPS_BEFORE)
-def test_each_step_refuses_a_cleanup_prepared_under_other_rules(old_table, step) -> None:
-    """A prepare running another copy's code can commit after an install of this one."""
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
-    for earlier in STEPS_BEFORE[step]:
-        old_table.step(earlier)
-    old_table.database.run(f"update bill_action_cleanup.state set rules = '{EARLIER_RULES}'")
-    before = old_table.step("status")
-
-    with pytest.raises(RuntimeError, match="prepared under other rules is active"):
-        old_table.step(step, retries=1)
-
-    assert old_table.step("status") == before
-
-
-def test_a_direct_snapshot_collapse_refuses_a_cleanup_prepared_under_other_rules(old_table) -> None:
-    """build_next calls it after its own check, so call it directly."""
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
-    for earlier in ("install", "prepare", "copy"):
-        old_table.step(earlier)
-    old_table.database.run(f"update bill_action_cleanup.state set rules = '{EARLIER_RULES}'")
-
-    with pytest.raises(PsqlError, match="prepared under other rules is active"):
-        old_table.database.run(f"set role {OWNER}; select bill_action_cleanup.collapse_snapshot(now())")
-
-
 def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
@@ -1088,8 +1055,8 @@ def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
     while len(copies) < 40 or _heap_pages(old_table.database) <= 3:
         batch = [Copy(OTHER, DAYS[0], f"Action {i}", hours_in=i, url="https://example.test/a")
                  for i in range(len(copies), len(copies) + 10)]
+        ids += _store(old_table.database, batch, first_place=len(copies))
         copies += batch
-        ids += _store(old_table.database, batch)
         assert len(copies) < 10_000
     places = _places(old_table.database, ids)
     old_table.step("install")

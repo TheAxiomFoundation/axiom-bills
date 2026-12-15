@@ -29,9 +29,9 @@ Before you start:
   starting point: a rerun stores what the source still shows, but not a
   Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
-  before the next step, so the installed functions match this file. Install,
-  and every step but prepare, status and problems, refuse a cleanup prepared
-  under other rules.
+  before the next step, so the installed functions match this file. Install
+  waits for a prepare under way, and refuses a cleanup prepared under other
+  rules.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
