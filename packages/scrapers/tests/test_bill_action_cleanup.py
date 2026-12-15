@@ -972,6 +972,17 @@ def test_each_step_refuses_a_cleanup_prepared_under_other_rules(old_table, step)
     assert old_table.step("status") == before
 
 
+def test_a_direct_snapshot_collapse_refuses_a_cleanup_prepared_under_other_rules(old_table) -> None:
+    """build_next calls it after its own check, so call it directly."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
+    for earlier in ("install", "prepare", "copy"):
+        old_table.step(earlier)
+    old_table.database.run(f"update bill_action_cleanup.state set rules = '{EARLIER_RULES}'")
+
+    with pytest.raises(PsqlError, match="prepared under other rules is active"):
+        old_table.database.run(f"set role {OWNER}; select bill_action_cleanup.collapse_snapshot(now())")
+
+
 def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
