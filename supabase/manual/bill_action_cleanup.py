@@ -20,13 +20,18 @@ Before you start:
   from bills included, while reads carry on. A refresh fails at its first new
   or changed action, after writing other tables. The old table never changes, so
   swap-back returns it as it was.
-- If a federal refresh does fail that way, give the next one full_refresh=true,
-  or a since from before the failed one. By default it starts at the newest
-  last_scraped_at in bills, which the failed one moved past bills whose actions,
-  versions and texts it never stored.
+- If a federal refresh does fail that way, start the next one where the failed
+  one started or earlier: pass the time from its "Refresh since" log line as
+  since, or set full_refresh=true with no limit. Rerun a bills= backfill with
+  the same bills and congress. By default a refresh starts at the newest
+  last_scraped_at in bills, which the failed one moved past bills whose
+  actions, versions and texts it never stored. State refreshes keep no such
+  starting point: a rerun stores what the source still shows, but not a
+  Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
-  before the next step, so the installed functions match this file. Install
-  refuses a cleanup prepared under other rules.
+  before the next step, so the installed functions match this file. Install,
+  and every step but prepare, status and problems, refuse a cleanup prepared
+  under other rules.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the

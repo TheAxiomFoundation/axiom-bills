@@ -260,6 +260,11 @@ def _store(database: Database, copies: list[Copy]) -> list[str]:
     return out.split()
 
 
+def _heap_pages(database: Database) -> int:
+    return int(database.run(
+        "select pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint"))
+
+
 def _places(database: Database, ids: list[str]) -> list[tuple[int, int]]:
     """Each stored row's heap page and item, in the order of ids."""
     where = {}
@@ -556,6 +561,15 @@ ABSORBS = [
     Copy(OTHER, DAYS[0], "Signed", hours_in=3, chamber="lower"),
 ]
 
+# A u1 row and a legacy copy of the same exact time and text merge into one
+# dated row, and then that row folds, because all three Maryland bills hold
+# the time and no row holds its valid a1 fingerprint.
+COINCIDES = [
+    Copy(MARYLAND, STAMPS[0], _PASSED, hours_in=0, chamber="upper",
+         fingerprint=action_fingerprint(STAMPS[0], _PASSED, undated=True)),
+    *_feed(STAMPS[0], _PASSED, hours_in=1, url="https://example.test/a"),
+]
+
 
 @settings(max_examples=20, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(copies=copies_of_actions, pages=st.sampled_from([1, 2, 3, 1000]))
@@ -565,6 +579,8 @@ ABSORBS = [
 @example(copies=ABSORBS, pages=1000)
 @example(copies=MIXED, pages=1)
 @example(copies=MIXED, pages=1000)
+@example(copies=COINCIDES, pages=1)
+@example(copies=COINCIDES, pages=1000)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture
@@ -590,22 +606,30 @@ def test_the_kept_rows_match_the_model(
 
 @pytest.mark.parametrize("pages", [2, 3])
 def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
-    # Three refreshes of 16 padded rows, several pages each, so every action has
-    # copies in several batches. Later refreshes hold earlier ingest times, so
-    # the last batch, and not the latest ingest, has to decide the metadata.
-    copies = [
-        Copy(bill, moment, "Passed by the General Assembly", hours_in=2 - refresh,
-             url=f"https://example.test/{refresh}")
-        for refresh in range(3)
-        for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
-        for bill in (*MARYLAND_BILLS, OTHER)
-    ]
-    ids = _store(old_table.database, copies)
-    places = _places(old_table.database, ids)
-    batches = {}
-    for copy, (page, _) in zip(copies, places, strict=True):
-        batches.setdefault((copy.bill, copy.occurred), set()).add(page // pages)
-    assert all(len(seen) > 1 for seen in batches.values())
+    # Refreshes of 16 padded rows, at least three, and more until the rows span
+    # more than two batches and every action has copies in several, however
+    # many rows the server's pages hold. Later refreshes hold earlier ingest
+    # times, so the last batch, and not the latest ingest, has to decide the
+    # metadata.
+    copies, ids = [], []
+    for refresh in range(200):
+        batch = [
+            Copy(bill, moment, "Passed by the General Assembly", hours_in=2 - refresh,
+                 url=f"https://example.test/{refresh}")
+            for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
+            for bill in (*MARYLAND_BILLS, OTHER)
+        ]
+        copies += batch
+        ids += _store(old_table.database, batch)
+        places = _places(old_table.database, ids)
+        batches = {}
+        for copy, (page, _) in zip(copies, places, strict=True):
+            batches.setdefault((copy.bill, copy.occurred), set()).add(page // pages)
+        if (refresh >= 2 and max(page for page, _ in places) // pages >= 2
+                and all(len(seen) > 1 for seen in batches.values())):
+            break
+    else:
+        pytest.fail("200 refreshes never spanned three batches")
 
     old_table.through_verify(pages=pages)
     walked = old_table.database.run(
@@ -870,13 +894,82 @@ def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> Non
     assert [row["fingerprint"] for row in old_table.actions()] == [dated]
 
 
-def test_install_refuses_to_resume_a_cleanup_prepared_under_other_rules(old_table) -> None:
+# The stamp e7e39898's copy of the cleanup wrote, before writes stayed blocked
+# until finish.
+EARLIER_RULES = "a1-dated-events-2026-12-08"
+
+
+@pytest.mark.parametrize("rules", [EARLIER_RULES, "an-earlier-rule-set"])
+def test_install_refuses_to_resume_a_cleanup_prepared_under_other_rules(old_table, rules) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
-    old_table.database.run("update bill_action_cleanup.state set rules = 'an-earlier-rule-set'")
+    old_table.database.run(f"update bill_action_cleanup.state set rules = '{rules}'")
 
     with pytest.raises(RuntimeError, match="prepared under other rules is active"):
         old_table.step("install")
+
+
+def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.step("install")
+    waiting = ("select count(*) from pg_locks"
+               " where relation = 'bill_action_cleanup.state'::regclass and not granted")
+    outcome: list[BaseException | None] = []
+
+    def install() -> None:
+        try:
+            old_table.step("install")
+            outcome.append(None)
+        except BaseException as error:  # noqa: BLE001 - handed to the test thread
+            outcome.append(error)
+
+    with _open_psql(old_table.database) as preparer:
+        # An earlier copy's prepare, done but not yet committed.
+        assert preparer.ask(
+            "begin; insert into bill_action_cleanup.state (heap_pages, rules)"
+            f" values (1, '{EARLIER_RULES}'); select 'open';"
+        ) == "open"
+        installer = Thread(target=install)
+        installer.start()
+        # Stops polling as soon as install waits, well inside its 5-second lock timeout.
+        for _ in range(600):
+            if outcome or old_table.database.run(waiting) != "0":
+                break
+            installer.join(0.05)
+        assert not outcome, "install finished without waiting for the prepare"
+        assert old_table.database.run(waiting) == "1"
+        assert preparer.ask("commit; select 'done';") == "done"
+        installer.join(60)
+
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], RuntimeError)
+    assert "prepared under other rules is active" in str(outcome[0])
+
+
+STEPS_BEFORE = {
+    "copy": ("install", "prepare"),
+    "build": ("install", "prepare", "copy"),
+    "verify": ("install", "prepare", "copy", "build"),
+    "swap": ("install", "prepare", "copy", "build", "verify"),
+    "abort": ("install", "prepare", "copy", "build", "verify"),
+    "swap-back": ("install", "prepare", "copy", "build", "verify", "swap"),
+    "finish": ("install", "prepare", "copy", "build", "verify", "swap"),
+}
+
+
+@pytest.mark.parametrize("step", STEPS_BEFORE)
+def test_each_step_refuses_a_cleanup_prepared_under_other_rules(old_table, step) -> None:
+    """A prepare running another copy's code can commit after an install of this one."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
+    for earlier in STEPS_BEFORE[step]:
+        old_table.step(earlier)
+    old_table.database.run(f"update bill_action_cleanup.state set rules = '{EARLIER_RULES}'")
+    before = old_table.step("status")
+
+    with pytest.raises(RuntimeError, match="prepared under other rules is active"):
+        old_table.step(step, retries=1)
+
+    assert old_table.step("status") == before
 
 
 def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:
@@ -979,8 +1072,14 @@ def test_every_scheme_the_sync_writes_lands_in_the_new_table(old_table) -> None:
 
 
 def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
-    copies = [Copy(OTHER, DAYS[0], f"Action {i}", hours_in=i, url="https://example.test/a") for i in range(40)]
-    ids = _store(old_table.database, copies)
+    # 40 rows, or more until they fill more than three pages.
+    copies, ids = [], []
+    while len(copies) < 40 or _heap_pages(old_table.database) <= 3:
+        batch = [Copy(OTHER, DAYS[0], f"Action {i}", hours_in=i, url="https://example.test/a")
+                 for i in range(len(copies), len(copies) + 10)]
+        copies += batch
+        ids += _store(old_table.database, batch)
+        assert len(copies) < 10_000
     places = _places(old_table.database, ids)
     old_table.step("install")
     old_table.step("prepare")
@@ -991,7 +1090,7 @@ def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
         status = old_table.step("copy", pages=1, max_batches=1)
     assert status["copied_through"] == pages
     # Running a finished step again adds nothing.
-    assert old_table.step("copy", pages=1)["rows_read"] == 40
+    assert old_table.step("copy", pages=1)["rows_read"] == len(copies)
 
     old_table.step("build")
     old_table.step("build")
@@ -1210,13 +1309,17 @@ def test_a_transaction_older_than_the_cleanup_cannot_write_after_the_swap(old_ta
     assert _rows_exactly(old_table.database) == rows
 
 
-def test_prepare_gives_up_while_a_write_is_open_then_copies_it(old_table) -> None:
+def test_prepare_gives_up_while_a_write_is_open_then_copies_it(old_table, monkeypatch) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
     with _open_psql(old_table.database) as writer:
         assert writer.ask(f"begin; {AN_INSERT}; select 'open';") == "open"
+        # Without the cleanup's own lock timeout, prepare would wait for the
+        # writer, which waits for the test: this ends it in a minute.
+        monkeypatch.setenv("PGOPTIONS", "-c statement_timeout=60s")
         with pytest.raises(RuntimeError, match="lock timeout"):
             old_table.step("prepare")
+        monkeypatch.delenv("PGOPTIONS")
         assert old_table.step("status")["prepared"] is False
         assert writer.ask("commit; select 'done';") == "done"
 
@@ -1363,9 +1466,10 @@ BREAKS = {
     },
     "rows written while the old table let writes through": (
         "alter table bills.bill_actions disable trigger bill_actions_frozen;"
-        "insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint, source_url)"
-        f" select '{OTHER}', now(), 'Late ' || i, 'late ' || i, repeat('x', 1500 * current_setting('block_size')::int / 8192)"
-        " from generate_series(1, 20) as i;"
+        "do $$ declare i int := 0; pages bigint := pg_relation_size('bills.bill_actions'); begin"
+        " while pg_relation_size('bills.bill_actions') = pages loop i := i + 1;"
+        " insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)"
+        f" values ('{OTHER}', now(), 'Late ' || i, 'late ' || i); end loop; end $$;"
         "alter table bills.bill_actions enable trigger bill_actions_frozen",
         "changed size since prepare",
     ),
