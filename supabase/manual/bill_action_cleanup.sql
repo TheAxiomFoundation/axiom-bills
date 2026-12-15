@@ -468,13 +468,20 @@ begin
 
   with raw as materialized (
     select * from bill_action_cleanup.action_batch(first_page, next_page)
-  ), maryland as (
-    insert into bill_action_cleanup.maryland_times (occurred_at, bill_id)
-    select distinct r.occurred_at, r.bill_id
+  ), maryland_events as materialized (
+    -- A lookup per row: a join could read the whole batch once per Maryland bill.
+    select distinct r.occurred_at, r.bill_id, r.action_text
       from raw r
-      join bills.bills b on b.id = r.bill_id
-     where b.jurisdiction = 'us-md' and r.occurred_at <> date_trunc('minute', r.occurred_at)
-       and not bill_action_cleanup.dated_by_source(r.bill_id, r.occurred_at, r.action_text)
+     where r.occurred_at <> date_trunc('minute', r.occurred_at)
+       and (select b.jurisdiction from bills.bills b where b.id = r.bill_id) = 'us-md'
+  ), maryland as (
+    -- dated_by_source reads every stored copy of an event. So it runs once per
+    -- Maryland event here: called on raw, it would run for every copy, other
+    -- states' included, and the work would grow with the square of the copies.
+    insert into bill_action_cleanup.maryland_times (occurred_at, bill_id)
+    select distinct e.occurred_at, e.bill_id
+      from maryland_events e
+     where not bill_action_cleanup.dated_by_source(e.bill_id, e.occurred_at, e.action_text)
     on conflict do nothing
   ), identified as (
     select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint

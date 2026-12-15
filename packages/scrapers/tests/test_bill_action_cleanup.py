@@ -612,6 +612,27 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
     _assert_matches_the_model(old_table, copies, ids, places, pages=pages)
 
 
+def test_the_copy_checks_source_dates_once_per_maryland_event(old_table) -> None:
+    """Each check reads every stored copy of its event. Checking each copy, or
+    other states' rows, would make the copy's work grow with their square."""
+    copies = [Copy(bill, moment, "Amended", hours_in=refresh)
+              for refresh in range(6) for moment in STAMPS[:2] for bill in (MARYLAND, OTHER)]
+    _store(old_table.database, copies)
+    old_table.database.run("""
+        do $$ begin
+          execute format('alter database %I set track_functions = %L', current_database(), 'all');
+        end $$
+    """)
+
+    old_table.step("install")
+    old_table.step("prepare")
+    old_table.step("copy")
+
+    assert old_table.database.run(
+        "select sum(calls) from pg_stat_user_functions where funcname = 'dated_by_source'"
+    ) == "2"
+
+
 def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
     copies = [
         Copy(OTHER, DAYS[0], "Introduced", hours_in=run, url="https://example.test/a")
