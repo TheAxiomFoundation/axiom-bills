@@ -184,7 +184,9 @@ bill, instant and text, and Maryland's snapshot copies. It builds a replacement
 table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.sql` explains each step and how to reverse it. From
 `prepare` until `finish` or `abort`, `bills.bill_actions` refuses every write,
-so start no refresh in that time. Cleanup
+so start no refresh in that time. A federal refresh that fails then leaves the
+next one's starting point past bills it never finished; the driver says where
+to restart it. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
 bills hold a row at that exact time, and a collapsed row takes the earliest date
@@ -200,6 +202,9 @@ refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size. Every
 cleanup function that changes anything, and `install`, refuses to run at an
 isolation level other than read committed; `status` and `problems` only read.
+`install` waits for a `prepare` under way, and it and every step after
+`prepare` refuse a cleanup that another copy of the file prepared under other
+rules.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
 earlier groups have written. Run the cleanup before refreshing such a state.
