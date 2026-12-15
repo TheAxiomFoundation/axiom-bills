@@ -261,9 +261,11 @@ $$;
 -- just written. At repeatable read or serializable, every statement sees the
 -- snapshot the transaction took at its first statement, before the locks, so
 -- a step could miss a write committed while it waited (swap-back would then
--- drop a post-swap insert). So every function here that changes anything runs
--- only at read committed, where each statement takes a fresh snapshot after
--- the locks. status and problems only read, and run at any level.
+-- drop a post-swap insert). So every step that changes anything runs only at
+-- read committed, where each statement takes a fresh snapshot after the locks.
+-- status and problems only read, and run at any level. The trigger below runs
+-- at its writer's level. At any level, PostgreSQL refuses the second of two
+-- open inserts that claim one retired row.
 create or replace function bill_action_cleanup.require_read_committed() returns void
 language plpgsql as $$
 begin

@@ -1716,10 +1716,16 @@ def test_an_insert_never_replays_onto_a_retired_row_a_live_row_writes_onto_by_ev
     assert {row["id"]: row for row in old_table.actions()} == original
 
 
-def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> None:
-    """The journal's unique index. Two open transactions can't see each
-    other's claim on a retired row, so the second waits on the first's journal
-    entry and the index refuses it once the first commits."""
+@pytest.mark.parametrize(("isolation", "refusal"), [
+    ("read committed", "post_swap_writes_retired_event_id"),
+    ("repeatable read", "post_swap_writes_retired_event_id"),
+    ("serializable", "could not serialize access"),
+])
+def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table, isolation, refusal) -> None:
+    """Two open transactions can't see each other's claim on a retired row, so
+    the second waits on the first's journal entry. Once the first commits, the
+    journal's unique index refuses the second. At serializable, PostgreSQL's
+    own conflict check gets there first."""
     forged = action_fingerprint(DAYS[0], "Referred", undated=True)
     _store(old_table.database, [
         Copy(MARYLAND, DAYS[0], "Amended", hours_in=1, fingerprint=action_fingerprint(DAYS[0], "Amended",
@@ -1740,6 +1746,7 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
         try:
             old_table.database.run(f"""
                 set lock_timeout = '60s';
+                set default_transaction_isolation = '{isolation}';
                 set role service_role;
                 insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
                 values ('{MARYLAND}', '{STAMPS[0].isoformat()}', 'Amended', 'https://example.test/second',
@@ -1751,7 +1758,7 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
     # The first insert claims the retired row by its fingerprint and stays open.
     with _open_psql(old_table.database) as first:
         assert first.ask(f"""
-            begin;
+            begin isolation level {isolation};
             set role service_role;
             insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
             values ('{MARYLAND}', '{DAYS[1].isoformat()}', 'Amended', 'https://example.test/first', '{forged}');
@@ -1771,7 +1778,7 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
         assert code == 0, errors
         writer.join(timeout=120)
 
-    assert len(refusals) == 1 and "post_swap_writes_retired_event_id" in refusals[0], refusals
+    assert len(refusals) == 1 and refusal in refusals[0], refusals
     assert old_table.database.run(
         "select string_agg(retired_event_id::text, ',') from bill_action_cleanup.post_swap_writes") == retired
     old_table.step("swap-back")
@@ -1834,7 +1841,7 @@ def test_swap_back_refuses_a_snapshot_taken_before_a_later_insert(old_table) -> 
 
 
 STRICTER = pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
-# Every function that changes anything.
+# Every function that changes anything, except the trigger, which runs at its writer's level.
 CHANGES = (
     "prepare()", "copy_batch(0, 1)", "build_next()", "collapse_snapshot(now())", "verify_batch(0, 1)",
     "swap()", "swap_back()", "abort()", "finish()",
