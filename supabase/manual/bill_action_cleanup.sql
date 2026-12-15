@@ -638,8 +638,12 @@ begin
   if not bill_action_cleanup.refuses_writes(new_table) then
     found := found || 'the new table no longer refuses writes, so it may differ from what verify read'::text;
   end if;
-  if pg_relation_size(old_table) / current_setting('block_size')::bigint <> pages then
-    found := found || 'the old table changed size since prepare, so it may hold rows the copy never read'::text;
+  -- Only growth can hide rows. Vacuum may cut empty pages off the end at any time,
+  -- and moves no row. A rewrite during the copy, such as vacuum full, can move rows
+  -- to pages the copy has passed; verify then reads the whole table and counts
+  -- them missing.
+  if pg_relation_size(old_table) / current_setting('block_size')::bigint > pages then
+    found := found || 'the old table grew since prepare, so it may hold rows the copy never read'::text;
   end if;
   if (select coalesce(max(next_page), 0) from bill_action_cleanup.copied) < pages then
     found := found || 'the copy has not reached the last page'::text;

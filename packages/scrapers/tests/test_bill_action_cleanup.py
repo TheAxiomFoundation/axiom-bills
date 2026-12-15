@@ -1449,7 +1449,7 @@ BREAKS = {
         " insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)"
         f" values ('{OTHER}', now(), 'Late ' || i, 'late ' || i); end loop; end $$;"
         "alter table bills.bill_actions enable trigger bill_actions_frozen",
-        "changed size since prepare",
+        "grew since prepare",
     ),
     "a view on the old table": ("create view bills.stray as select id from bills.bill_actions", "views depend"),
     "a foreign key to the old table": (
@@ -1481,6 +1481,52 @@ def test_swap_refuses_a_table_that_does_not_match(old_table, name) -> None:
 
     assert old_table.database.run("select to_regclass('bill_action_cleanup_old.bill_actions')") == ""
     assert old_table.database.run("select to_regclass('bill_action_cleanup.bill_actions')") != ""
+
+
+def _leave_dead_pages(database: Database) -> None:
+    """Roll back a large insert, and keep autovacuum away until _vacuum."""
+    database.run("alter table bills.bill_actions set (autovacuum_enabled = false)")
+    database.run(
+        "begin; insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)"
+        f" select '{OTHER}', now(), 'Undone ' || i, 'undone ' || i from generate_series(1, 2000) as i; rollback")
+
+
+def _vacuum(database: Database, how: str) -> None:
+    database.run(f"vacuum ({how}) bills.bill_actions")
+    # The swap compares the two tables' options.
+    database.run("alter table bills.bill_actions reset (autovacuum_enabled)")
+
+
+@pytest.mark.parametrize("before", ["copy", "build", "verify", "swap"])
+def test_the_swap_goes_ahead_after_vacuum_shortens_the_old_table(old_table, before) -> None:
+    copies = [Copy(OTHER, DAYS[run], f"Action {run}", hours_in=again) for again in range(2) for run in range(2)]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    _leave_dead_pages(old_table.database)
+
+    for step in ("install", "prepare", "copy", "build", "verify", "swap"):
+        if step == before:
+            _vacuum(old_table.database, "index_cleanup on, truncate on")
+            assert _heap_pages(old_table.database) < old_table.step("status")["heap_pages"]
+        old_table.step(step)
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+
+
+def test_verify_finds_the_rows_a_rewrite_moved_behind_the_copy(old_table) -> None:
+    _leave_dead_pages(old_table.database)
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[1], "Referred")])
+    old_table.step("install")
+    old_table.step("prepare")
+    assert old_table.step("copy", pages=1, max_batches=1)["rows_read"] == 0
+
+    _vacuum(old_table.database, "full")
+    old_table.step("copy")
+    old_table.step("build")
+
+    assert old_table.step("verify")["rows_missing"] == 2
+    with pytest.raises(RuntimeError, match="not swapping: verify found 2 rows"):
+        old_table.step("swap")
 
 
 def test_swap_refuses_while_the_copy_or_verify_stops_short(old_table) -> None:

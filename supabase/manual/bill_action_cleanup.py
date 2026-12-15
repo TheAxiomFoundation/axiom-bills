@@ -18,7 +18,7 @@ Before you start:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
   Until then bills.bill_actions refuses every write, deletions that cascade
   from bills included, while reads carry on. A refresh fails at its first new
-  or changed action, after writing other tables. The old table never changes, so
+  or changed action, after writing other tables. The old table's rows never change, so
   swap-back returns it as it was.
 - If a federal refresh does fail that way, start the next one where the failed
   one started or earlier: pass the time from its "Refresh since" log line as
