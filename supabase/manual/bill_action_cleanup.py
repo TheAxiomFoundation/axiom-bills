@@ -14,10 +14,16 @@ and problems only read. bill_action_cleanup.sql explains the steps and how to
 reverse them.
 
 Before you start:
-- Confirm no refresh is running, and hold off starting one until the swap:
+- Confirm no refresh is running, and start none until finish:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
-- After swap, refreshes can insert actions and update metadata. Until finish,
-  deletions, including cascades from bills, and changes to stored action
+  From prepare to the swap the old table refuses writes. After the swap, each
+  insert reads every old row of its bill, because prepare dropped the old
+  fingerprint index. So a large refresh may hit the statement timeout, and
+  swap-back, which repeats that read for each inserted row, may outlast the
+  Management API's time limit.
+- Swap-back still keeps the writes of a refresh that runs after the swap. Such
+  a refresh can insert actions and update metadata. Until finish, deletions,
+  including cascades from bills, and changes to stored action
   identities or first-seen timestamps are blocked. Inserts use IDs and
   fingerprints free on both tables, except an insert of the very action a
   retired row holds under that fingerprint. If an insert overlaps a retired
