@@ -20,6 +20,10 @@ Before you start:
   from bills included, while reads carry on. A refresh fails at its first new
   or changed action, after writing other tables. The old table never changes, so
   swap-back returns it as it was.
+- If a federal refresh does fail that way, give the next one full_refresh=true,
+  or a since from before the failed one. By default it starts at the newest
+  last_scraped_at in bills, which the failed one moved past bills whose actions,
+  versions and texts it never stored.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
   refuses a cleanup prepared under other rules.
