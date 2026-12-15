@@ -889,6 +889,45 @@ def test_hydrate_mixed_recovery_only_looks_up_federal_bills(
     ]
 
 
+@pytest.mark.parametrize(
+    ("local_label", "stored_label"),
+    [
+        ("Engrossed in House", "Reported in Senate"),
+        ("Reported in Senate", "Engrossed Amendment Senate"),
+        ("Engrossed in House", "Enrolled Bill"),
+    ],
+)
+def test_hydrate_fetches_higher_stored_federal_edition(
+    tmp_path, monkeypatch, local_label, stored_label
+):
+    db_path = _make_db(tmp_path, _payload(sha="local-sha"))
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO bill_texts (id, bill_id, version_label, source_url, format,"
+            " text, text_sha256) VALUES ('local', 'b1', ?, 'https://example.invalid',"
+            " 'html', 'local text', 'local-sha')",
+            (local_label,),
+        )
+    requests = _mock_mixed_hydration_remote(
+        monkeypatch, "us-dc", None, None,
+        federal_text={
+            "id": "stored", "bill_id": "remote-b1", "version_label": stored_label,
+            "fetched_at": STORED_AS_OF, "text": "stored text", "text_sha256": "stored-sha",
+        },
+    )
+
+    counts = supabase_sync.hydrate_stored_sections(db_path)
+
+    assert counts["bills_hydrated"] == 1
+    assert json.loads(_local_bill(db_path)["diffs"])["source_text_sha256"] == "stored-sha"
+    assert requests == [
+        ("/sessions", "jurisdiction", ("us",)),
+        ("/bills", "jurisdiction", ("us",)),
+        ("/bill_texts", "bill_id", ("remote-b1",)),
+        ("/bill_texts", "id", ("stored",)),
+    ]
+
+
 def test_hydrate_reuses_first_federal_diff_when_remote_changes(tmp_path, monkeypatch):
     from axiom_bills._common import diff_precompute
 
