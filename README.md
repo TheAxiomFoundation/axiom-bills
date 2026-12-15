@@ -196,7 +196,8 @@ for the dated rows it keeps. Other dated rows keep their exact time, so copies
 that older refreshes stored at different times, such as actions dated with the
 refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size. Every
-cleanup step refuses to run at an isolation level other than read committed.
+cleanup step that changes anything, `install` included, refuses to run at an
+isolation level other than read committed; `status` and `problems` only read.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
 earlier groups have written. Run the cleanup before refreshing such a state.

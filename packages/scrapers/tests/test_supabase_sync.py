@@ -97,8 +97,8 @@ def test_tolerate_missing_table_reraises_other_errors() -> None:
 
 
 def test_remote_bill_ids_looks_up_by_jurisdiction_only(monkeypatch) -> None:
-    # Must query by the indexed `jurisdiction` column, never the unindexed
-    # `session_id` (which seq-scanned and timed out as the table grew).
+    # One lookup by jurisdiction returns the exact matches and the rows the
+    # re-keyed-session fallback needs. A lookup by session_id would miss those.
     calls: list[str] = []
 
     def fake_remote_rows_by_in(client, table, *, select, column, values, chunk=100):
@@ -264,6 +264,39 @@ def test_a_read_carries_on_past_a_server_row_cap() -> None:
 
     assert supabase_sync._select_all(client, "bill_actions", {}) == stored
     assert asked == ["0-999", "3-1002", "6-1005", "7-1006"]
+
+
+@pytest.mark.parametrize("cap", [1, 1000])
+@pytest.mark.parametrize("report_first", [True, False])
+@pytest.mark.parametrize(("chamber", "report", "engrossed"), [
+    ("lower", "Reported in Senate", "Engrossed in House"),
+    ("upper", "Reported in House", "Engrossed in Senate"),
+])
+def test_recovery_picks_the_same_federal_edition_whatever_the_row_cap(
+    chamber, report, engrossed, report_first, cap,
+) -> None:
+    # A read that stopped at a short page would see only the first edition.
+    labels = [report, engrossed] if report_first else [engrossed, report]
+    stored = [
+        {"id": str(n), "bill_id": "remote", "version_label": label,
+         "fetched_at": "2026-12-01T00:00:00+00:00", "text": label, "text_sha256": f"sha of {label}"}
+        for n, label in enumerate(labels)
+    ]
+
+    def server(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        column = "id" if "id" in params else "bill_id"
+        wanted = params[column].removeprefix("in.(").removesuffix(")").replace('"', "").split(",")
+        rows = [row for row in stored if row[column] in wanted]
+        start, end = (int(part) for part in request.headers["Range"].split("-"))
+        return httpx.Response(200, json=rows[start:min(end + 1, start + cap)])
+
+    client = httpx.Client(transport=httpx.MockTransport(server), base_url="https://example.test")
+    bill = {"id": "local", "chamber": chamber}
+
+    recovered = supabase_sync._higher_stored_federal_texts(client, {"remote": bill}, {"local": 10})
+
+    assert recovered["local"]["text_sha256"] == f"sha of {report}"
 
 
 def test_a_read_stops_when_the_server_ignores_range() -> None:

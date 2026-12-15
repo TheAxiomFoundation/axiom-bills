@@ -29,7 +29,8 @@ from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 from .models import Bill, BillAction, NormalizedStatus, ScrapeResult, Session, STATUS_ORDER
 
 # Fingerprint prefixes. Rows from before these schemes hold a bare hash of a
-# random local bill id, the time and the text, which no later run reproduces.
+# random local bill id, the time and the text, which only a run on the SQLite
+# file that made the id can reproduce.
 ACTION_SCHEME = "a1:"
 UNDATED_ACTION_SCHEME = "u1:"
 

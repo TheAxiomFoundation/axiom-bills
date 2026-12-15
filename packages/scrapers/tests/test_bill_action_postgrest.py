@@ -6,8 +6,10 @@ file checks what the stand-in assumes, and that these tests can see the bug:
 - Two runs of the old sync store every action twice.
 - A repeat run of the new sync touches no row: id, ingested_at and xmin stay put.
 - An insert takes the defaults for id and ingested_at, and a metadata update keeps
-  them. Concurrent inserts leave the first row intact even if their fingerprints
-  differ, and unrelated inserts in the same batch still succeed.
+  them. A concurrent insert never replaces the first row or its identity: one
+  that loses on the fingerprint changes nothing, and a dated one that loses on
+  the event key updates the first row's metadata. Unrelated inserts in the same
+  batch still succeed.
 - A read pages past PostgREST's 1,000-row limit.
 
 These tests need the Postgres URL the row-level security tests use, plus the
@@ -87,6 +89,11 @@ class LiveRest:
             " select *, xmin::text as stored_by, ctid::text as place from bills.bill_actions"
             ") as row"
         ))
+
+
+def _columns(row: dict) -> dict:
+    """The table's own columns, without the marks any write leaves."""
+    return {name: value for name, value in row.items() if name not in ("stored_by", "place")}
 
 
 @pytest.fixture
@@ -307,8 +314,11 @@ def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
     assert len(stored) == 2
     assert {row["action_text"] for row in stored} == {first.action_text, unrelated.action_text}
     (kept,) = [row for row in stored if row["action_text"] == first.action_text]
-    url = competing_url if first_is_undated else first_rows[0]["source_url"]
-    assert kept == {**first_rows[0], "source_url": url}
+    if first_is_undated and competing_url is not None:
+        assert _columns(kept) == {**_columns(first_rows[0]), "source_url": competing_url}
+    else:
+        # Nothing to change, so no write touched the row.
+        assert kept == first_rows[0]
     assert _ci_run(tmp_path, [both_actions], "repeat")["bill_actions"] == 0
     assert live_rest.actions() == stored
 

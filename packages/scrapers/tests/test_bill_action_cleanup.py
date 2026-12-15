@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import queue
 import re
 import sqlite3
 import subprocess
@@ -555,8 +556,6 @@ ABSORBS = [
 @example(copies=ABSORBS, pages=1000)
 @example(copies=MIXED, pages=1)
 @example(copies=MIXED, pages=1000)
-@example(copies=MIXED, pages=2)
-@example(copies=FOLDS, pages=3)
 def test_the_kept_rows_match_the_model(
     replayable,  # noqa: F811 - a fixture
     bills_schema,  # noqa: F811 - a fixture
@@ -578,6 +577,39 @@ def test_the_kept_rows_match_the_model(
         assert status["rows_read"] == status["rows_verified"] == len(copies)
         assert status["rows_missing"] == 0
         assert status["rows_kept"] == len(_model(copies, ids, places, pages))
+
+
+@pytest.mark.parametrize("pages", [2, 3])
+def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
+    # Three refreshes of 16 padded rows, several pages each, so every action has
+    # copies in several batches. Later refreshes hold earlier ingest times, so
+    # the last batch, and not the latest ingest, has to decide the metadata.
+    copies = [
+        Copy(bill, moment, "Passed by the General Assembly", hours_in=2 - refresh,
+             url=f"https://example.test/{refresh}")
+        for refresh in range(3)
+        for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
+        for bill in (*MARYLAND_BILLS, OTHER)
+    ]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    batches = {}
+    for copy, (page, _) in zip(copies, places, strict=True):
+        batches.setdefault((copy.bill, copy.occurred), set()).add(page // pages)
+    assert all(len(seen) > 1 for seen in batches.values())
+
+    old_table.through_verify(pages=pages)
+    walked = old_table.database.run(
+        "select (select count(*) from bill_action_cleanup.copied) || ' '"
+        " || (select count(*) from bill_action_cleanup.verified)"
+    )
+    old_table.step("swap")
+
+    heap_pages = old_table.step("status")["heap_pages"]
+    expected = -(-heap_pages // pages)
+    assert expected > 2
+    assert walked == f"{expected} {expected}"
+    _assert_matches_the_model(old_table, copies, ids, places, pages=pages)
 
 
 def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
@@ -1431,6 +1463,48 @@ def test_swap_back_preserves_post_swap_inserts_and_metadata_changes(old_table) -
     assert {row["id"]: row for row in old_table.actions()} == original
 
 
+@pytest.mark.parametrize("event_key", [False, True], ids=["no-event-key", "event-key"])
+def test_swap_back_passes_a_folded_rows_change_to_one_copy_of_its_action(old_table, event_key) -> None:
+    """A folded snapshot keeps its latest copy's ID and its first copy's date.
+    The old table's event key names one copy at that date. Without the key,
+    several copies could share it, so the change goes to the copy with the ID.
+    Either way one copy of the same action takes the metadata, nothing else
+    moves, and the next sync of a dated correction reaches the copy at its time."""
+    copies = [Copy(bill, moment, "Amended", hours_in=place)
+              for place, moment in enumerate(STAMPS[:2]) for bill in MARYLAND_BILLS]
+    ids = _store(old_table.database, copies)
+    first, later = ids[0], ids[len(MARYLAND_BILLS)]
+    if event_key:
+        old_table.database.run_file(MIGRATION)
+    original = {row["id"]: row for row in old_table.actions()}
+    old_table.through_verify()
+    old_table.step("swap")
+    (live,) = [row for row in _parsed(old_table.actions()) if row["bill_id"] == MARYLAND]
+    assert (live["id"], live["occurred_at"]) == (later, STAMPS[0])
+    correction = {
+        "bill_id": MARYLAND, "occurred_at": STAMPS[0].isoformat(), "action_text": "Amended",
+        "chamber": None, "normalized_status": None, "source_url": "https://example.test/corrected",
+        "fingerprint": action_fingerprint(STAMPS[0], "Amended"),
+    }
+    (write,) = supabase_sync._action_changes([correction], old_table.actions())
+    old_table.database.run(f"""
+        set role service_role;
+        update bills.bill_actions set source_url = '{write["source_url"]}'
+         where bill_id = '{MARYLAND}' and fingerprint = '{write["fingerprint"]}'
+    """)
+
+    old_table.step("swap-back")
+    _rebuild_the_unique_index(old_table.database)
+    old_table.step("abort")
+
+    took_it = first if event_key else later
+    rows = {row["id"]: row for row in old_table.actions()}
+    assert rows == {**original, took_it: {**original[took_it], "source_url": correction["source_url"]}}
+    again = supabase_sync._action_changes([correction], list(rows.values()))
+    assert [(w["fingerprint"], w["source_url"]) for w in again] == (
+        [] if event_key else [(original[first]["fingerprint"], correction["source_url"])])
+
+
 def test_swap_back_reserves_retired_fingerprints_until_the_key_is_rebuilt(old_table) -> None:
     action = "Amended"
     snapshot = action_fingerprint(STAMPS[0], action, undated=True)
@@ -1507,6 +1581,50 @@ def test_swap_back_never_replays_two_writes_onto_one_retired_row(old_table) -> N
 
     original[retired_snapshot]["source_url"] = "https://example.test/updated"
     assert {row["id"]: row for row in old_table.actions()} == original
+
+
+class OpenPsql:
+    """A psql session that stays open between statements."""
+
+    def __init__(self, database: Database) -> None:
+        self.process = subprocess.Popen(
+            ["psql", database.url, "-At", *PSQL_FLAGS],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self._lines.put(line.strip())
+        self._lines.put(None)
+
+    def send(self, sql: str) -> None:
+        self.process.stdin.write(f"{sql}\n")
+        self.process.stdin.flush()
+
+    def ask(self, sql: str) -> str:
+        """Send SQL and return the next line it prints."""
+        self.send(sql)
+        line = self._lines.get(timeout=60)
+        assert line is not None, f"psql stopped: {self.process.stderr.read()}"
+        return line
+
+    def finish(self) -> tuple[int, str]:
+        """End the input and return psql's exit code and errors."""
+        self.process.stdin.close()
+        return self.process.wait(timeout=60), self.process.stderr.read()
+
+
+@contextmanager
+def _open_psql(database: Database) -> Iterator[OpenPsql]:
+    session = OpenPsql(database)
+    try:
+        yield session
+    finally:
+        if session.process.poll() is None:
+            session.process.kill()
+        session.process.wait(timeout=60)
 
 
 def _insert_as_the_api(database: Database, bill: str, moment: datetime, text: str, fingerprint: str,
@@ -1594,11 +1712,6 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
     old_table.through_verify()
     old_table.step("swap")
 
-    # The first insert claims the retired row by its fingerprint and stays open.
-    first = subprocess.Popen(
-        ["psql", old_table.database.url, "-At", *PSQL_FLAGS],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
     refusals: list[str] = []
 
     def second() -> None:
@@ -1614,16 +1727,15 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
         except PsqlError as error:
             refusals.append(str(error))
 
-    try:
-        first.stdin.write(f"""
+    # The first insert claims the retired row by its fingerprint and stays open.
+    with _open_psql(old_table.database) as first:
+        assert first.ask(f"""
             begin;
             set role service_role;
             insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
             values ('{MARYLAND}', '{DAYS[1].isoformat()}', 'Amended', 'https://example.test/first', '{forged}');
             select 'claimed';
-        """)
-        first.stdin.flush()
-        assert first.stdout.readline().strip() == "claimed"
+        """) == "claimed"
         writer = Thread(target=second)
         writer.start()
         deadline = time.monotonic() + 60
@@ -1633,13 +1745,10 @@ def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table) -> Non
         ) != "1":
             assert time.monotonic() < deadline, "the second insert never waited on the first"
             time.sleep(0.05)
-        first.stdin.write("commit;\n")
-        first.stdin.close()
-        assert first.wait(timeout=60) == 0, first.stderr.read()
+        first.send("commit;")
+        code, errors = first.finish()
+        assert code == 0, errors
         writer.join(timeout=120)
-    finally:
-        if first.poll() is None:
-            first.kill()
 
     assert len(refusals) == 1 and "post_swap_writes_retired_event_id" in refusals[0], refusals
     assert old_table.database.run(
@@ -1678,32 +1787,22 @@ def test_swap_back_refuses_a_snapshot_taken_before_a_later_insert(old_table) -> 
     original = {row["id"]: row for row in old_table.actions()}
     old_table.through_verify()
     old_table.step("swap")
-    rollback = subprocess.Popen(
-        ["psql", old_table.database.url, "-At", *PSQL_FLAGS],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        rollback.stdin.write(f"""
+    with _open_psql(old_table.database) as rollback:
+        assert rollback.ask(f"""
             set role {OWNER};
             begin isolation level repeatable read;
             select bill_action_cleanup.status() ->> 'swapped';
-        """)
-        rollback.stdin.flush()
-        assert rollback.stdout.readline().strip() == "true"
+        """) == "true"
         new_id = old_table.database.run(f"""
             set role service_role;
             insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
             values ('{OTHER}', '{DAYS[1].isoformat()}', 'Referred', '{action_fingerprint(DAYS[1], "Referred")}')
             returning id
         """)
-        rollback.stdin.write("select bill_action_cleanup.swap_back();\n")
-        rollback.stdin.close()
-        assert rollback.wait(timeout=60) != 0
-        refusal = rollback.stderr.read()
-    finally:
-        if rollback.poll() is None:
-            rollback.kill()
+        rollback.send("select bill_action_cleanup.swap_back();")
+        code, refusal = rollback.finish()
 
+    assert code != 0
     assert "run this step at read committed isolation, not repeatable read" in refusal
     assert old_table.step("status")["swapped"] is True
     new_row = next(row for row in old_table.actions() if row["id"] == new_id)
@@ -1713,29 +1812,61 @@ def test_swap_back_refuses_a_snapshot_taken_before_a_later_insert(old_table) -> 
     assert {row["id"]: row for row in old_table.actions()} == {**original, new_id: new_row}
 
 
-@pytest.mark.parametrize(("isolation", "call"), [
-    *(("repeatable read", call) for call in (
-        "prepare()", "copy_batch(0, 1)", "build_next()", "verify_batch(0, 1)",
-        "swap()", "swap_back()", "abort()", "finish()",
-    )),
-    ("serializable", "swap_back()"),
-])
-def test_every_step_refuses_a_stricter_isolation_before_it_reads_anything(old_table, isolation, call) -> None:
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
-    old_table.step("install")
-    status = old_table.step("status")
-    rows = _rows_exactly(old_table.database)
+STRICTER = pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+# Every function that changes anything.
+CHANGES = (
+    "prepare()", "copy_batch(0, 1)", "build_next()", "collapse_snapshot(now())", "verify_batch(0, 1)",
+    "swap()", "swap_back()", "abort()", "finish()",
+)
 
-    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
-        old_table.database.run(f"""
-            set role {OWNER};
-            begin isolation level {isolation};
-            select bill_action_cleanup.{call};
-            commit;
-        """)
+
+@STRICTER
+def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_table, isolation) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    old_table.through_verify()
+    status, rows = old_table.step("status"), _rows_exactly(old_table.database)
+    installed = old_table.database.run(
+        "select proname from pg_proc where pronamespace = 'bill_action_cleanup'::regnamespace"
+        " and provolatile = 'v' and prorettype <> 'trigger'::regtype"
+    ).split()
+    assert {call.split("(")[0] for call in CHANGES} == {*installed} - {"require_read_committed"}
+
+    with _open_psql(old_table.database) as holder:
+        # A step that read or locked any of these first would wait, then fail on
+        # the lock timeout instead of the isolation level.
+        assert holder.ask("""
+            begin;
+            lock table bill_action_cleanup.state, bill_action_cleanup.copied, bill_action_cleanup.verified,
+              bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_times,
+              bill_action_cleanup.post_swap_writes, bill_action_cleanup.bill_actions, bills.bill_actions
+              in access exclusive mode;
+            select 'locked';
+        """) == "locked"
+        for sql in (driver.SQL_FILE.read_text(encoding="utf-8"),
+                    *(f"select bill_action_cleanup.{call}" for call in CHANGES)):
+            with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
+                old_table.database.run(f"""
+                    set role {OWNER};
+                    set lock_timeout = '1s';
+                    set default_transaction_isolation = '{isolation}';
+                    {sql};
+                """)
 
     assert old_table.step("status") == status
     assert _rows_exactly(old_table.database) == rows
+    old_table.step("swap")
+
+
+@STRICTER
+def test_a_first_install_at_a_stricter_isolation_leaves_nothing(old_table, isolation) -> None:
+    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
+        old_table.database.run(f"""
+            set role {OWNER};
+            set default_transaction_isolation = '{isolation}';
+            {driver.SQL_FILE.read_text(encoding="utf-8")}
+        """)
+
+    assert old_table.database.run("select count(*) from pg_namespace where nspname like 'bill_action_cleanup%'") == "0"
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:

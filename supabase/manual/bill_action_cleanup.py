@@ -8,9 +8,10 @@ prints the rebuild statements again. prepare and swap refuse a second run, so
 if one stops without a reply, run status: its prepared or swapped field says
 whether the step committed. A rerun of finish reports the row count again
 until the driver drops the cleanup's schema; after that it fails because the
-cleanup's functions are gone, which means finish completed. Every step
-refuses to run at an isolation level other than read committed.
-bill_action_cleanup.sql explains the steps and how to reverse them.
+cleanup's functions are gone, which means finish completed. Every step that
+changes anything refuses an isolation level other than read committed; status
+and problems only read. bill_action_cleanup.sql explains the steps and how to
+reverse them.
 
 Before you start:
 - Confirm no refresh is running, and hold off starting one until the swap:
@@ -27,6 +28,10 @@ Before you start:
   insert or by a live row with that row's ID, or, with the old table's event
   key, when another live row holds that row's exact event, so each retired
   row takes at most one write.
+- A metadata update goes back onto one old copy of its action: the copy at its
+  exact event when the old table has the event key, and otherwise the copy
+  whose ID the live row kept, which for a folded Maryland snapshot can be a
+  later copy than the date it shows.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
   refuses a cleanup prepared under other rules. Never install a copy of the

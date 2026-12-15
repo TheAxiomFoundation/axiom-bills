@@ -75,7 +75,11 @@
 -- - After swap, before finish: bill_action_cleanup.py swap-back puts the old table
 --   back with the new actions and metadata changes made since the swap. If the
 --   old event key already represents a new action, its original row receives
---   the new metadata and retains its identity and first-seen fields. Rebuild
+--   the new metadata and retains its identity and first-seen fields. A row
+--   that stands for several old copies passes its changes to one of them: the
+--   copy at its exact event when the old table has the event key, and
+--   otherwise the copy whose ID it kept. For a folded snapshot that can be a
+--   later copy than the date it shows; see swap_back. Rebuild
 --   the original fingerprint key, then run abort to discard the replacement
 --   and lift the write freeze. Refreshes can resume after abort. Between swap
 --   and swap-back, the journal trigger refuses an insert that swap-back
@@ -83,6 +87,17 @@
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
+-- Check here as require_read_committed() does below, which a first install
+-- hasn't created yet. A snapshot from before the locks could hide a cleanup
+-- another session just prepared under other rules.
+do $$
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'run this step at read committed isolation, not %',
+      current_setting('transaction_isolation');
+  end if;
+end
+$$;
 set local lock_timeout = '5s';
 
 create schema if not exists bill_action_cleanup;
@@ -246,8 +261,9 @@ $$;
 -- just written. At repeatable read or serializable, every statement sees the
 -- snapshot the transaction took at its first statement, before the locks, so
 -- a step could miss a write committed while it waited (swap-back would then
--- drop a post-swap insert). Steps run only at read committed, where each
--- statement takes a fresh snapshot after the locks.
+-- drop a post-swap insert). So every function here that changes anything runs
+-- only at read committed, where each statement takes a fresh snapshot after
+-- the locks. status and problems only read, and run at any level.
 create or replace function bill_action_cleanup.require_read_committed() returns void
 language plpgsql as $$
 begin
@@ -535,6 +551,7 @@ declare
   removed bigint;
   changed bigint;
 begin
+  perform bill_action_cleanup.require_read_committed();
   with folded as (
     delete from bill_action_cleanup.bill_actions n
      using bill_action_cleanup.maryland_times m
@@ -919,6 +936,10 @@ begin
   end if;
   -- The locks exclude refreshes while we restore the journal. Existing rows keep
   -- their legacy fingerprints and timestamps when their metadata is reconciled.
+  -- Without the old event key, one event can have several old copies, so a live
+  -- row's changes go to the copy whose ID it kept: the same bill and text, but
+  -- for a folded snapshot perhaps a later time than the live row shows. If the
+  -- change was to a dated action, its next sync writes it to the copy at its time.
   -- Check journals written before the reservation trigger was installed.
   if exists (
     select from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)

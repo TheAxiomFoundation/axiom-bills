@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common import db as bills_db
@@ -237,6 +237,12 @@ actions = st.lists(
 )
 
 
+# A busy machine can take longer than Hypothesis's default limits to draw these
+# inputs or write them to SQLite, and these properties say nothing about speed.
+unhurried = settings(deadline=None, suppress_health_check=[HealthCheck.too_slow])
+
+
+@unhurried
 @given(scraped=actions)
 def test_writing_a_bill_twice_adds_nothing_and_loses_nothing(scraped) -> None:
     conn = _local_actions_table()
@@ -283,7 +289,7 @@ def _local_actions(*writes: list[BillAction]) -> list[tuple]:
     )]
 
 
-@settings(deadline=None)
+@unhurried
 @given(
     actions_seen=st.lists(st.tuples(moments, st.sampled_from(["Referred", "Passed"]), st.booleans()),
                           min_size=1, max_size=3),
@@ -435,12 +441,14 @@ def test_the_sync_plan_keeps_the_furthest_status_among_copies() -> None:
 # --- The sync's plan -------------------------------------------------------
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_a_repeat_sync_writes_nothing(local, remote) -> None:
     after_first = _apply(remote, supabase_sync._action_changes(local, remote))
     assert supabase_sync._action_changes(local, after_first) == []
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_every_distinct_action_survives(local, remote) -> None:
     after = _apply(remote, supabase_sync._action_changes(local, remote))
@@ -457,6 +465,7 @@ def test_every_distinct_action_survives(local, remote) -> None:
             assert (bill, supabase_sync._instant(row["occurred_at"]), row["action_text"]) in stored_events
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_an_action_already_stored_gains_no_row(local, remote) -> None:
     held_events = {
@@ -474,6 +483,7 @@ def test_an_action_already_stored_gains_no_row(local, remote) -> None:
     assert len(after) == len(remote) + new
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_a_stored_row_keeps_its_identity(local, remote) -> None:
     after = _apply(remote, supabase_sync._action_changes(local, remote))
@@ -482,6 +492,7 @@ def test_a_stored_row_keeps_its_identity(local, remote) -> None:
             assert now[column] == before[column]
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_an_undated_observation_changes_no_dated_row(local, remote) -> None:
     dated_events = {_action_key(row) for row in local if not is_undated_fingerprint(row["fingerprint"])}
@@ -491,6 +502,7 @@ def test_an_undated_observation_changes_no_dated_row(local, remote) -> None:
             assert _action_key(before) in dated_events
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows, data=st.data())
 def test_row_order_changes_nothing(local, remote, data) -> None:
     shuffled_local = data.draw(st.permutations(local))
@@ -504,6 +516,7 @@ def test_row_order_changes_nothing(local, remote, data) -> None:
     )
 
 
+@unhurried
 @given(local=local_rows, data=st.data())
 def test_local_order_changes_nothing_before_anything_is_stored(local, data) -> None:
     # With nothing stored, an undated action's first date and metadata reach
@@ -518,6 +531,7 @@ def test_local_order_changes_nothing_before_anything_is_stored(local, data) -> N
     )
 
 
+@unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_no_upsert_hits_one_row_twice(local, remote) -> None:
     """Postgres refuses ON CONFLICT DO UPDATE on one row twice in a statement."""
