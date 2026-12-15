@@ -16,7 +16,8 @@ They check that:
   counts or folds;
 - a stop anywhere loses nothing, and a batch out of order fails;
 - the driver reads each kind of reply the real Management API gives;
-- the old table refuses every write from prepare on, and API roles read it as
+- bills.bill_actions refuses every write from prepare until finish or abort, and
+  the new table from the end of build, while API roles read the same actions as
   before and can't reach the cleanup's schemas;
 - after the swap, the table's columns, constraints, indexes, policies and grants
   match what it held before prepare, plus the event key;
@@ -35,7 +36,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -143,6 +143,7 @@ class Cleanup:
 def owner_role(replayable: Server) -> Iterator[str]:  # noqa: F811 - a fixture
     if replayable.admin.run(f"select count(*) from pg_roles where rolname = '{OWNER}'") == "0":
         replayable.admin.run(f"create role {OWNER} nologin")
+    _pad_rows_for(replayable)
     yield OWNER
     # The databases that gave the role anything went when their tests ended.
     replayable.admin.run(f"drop role if exists {OWNER}")
@@ -219,6 +220,14 @@ class Copy:
 FIRST_REFRESH = datetime(2026, 6, 2, tzinfo=UTC)
 # A long URL fills the page, so a few rows span several heap pages and batches.
 PADDING = "x" * 1500
+
+
+def _pad_rows_for(server_: Server) -> None:
+    """Fit as many rows on a page, whatever page size Postgres was built with."""
+    global PADDING
+    PADDING = "x" * (1500 * int(server_.admin.run("show block_size")) // 8192)
+
+
 METADATA = ("chamber", "normalized_status", "source_url")
 
 
@@ -613,8 +622,8 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
 
 
 def test_the_copy_checks_source_dates_once_per_maryland_event(old_table) -> None:
-    """Each check reads every stored copy of its event. Checking each copy, or
-    other states' rows, would make the copy's work grow with their square."""
+    """Each check reads every stored copy of its event, so a batch makes one per
+    Maryland event, and none for its other copies or for other states' rows."""
     copies = [Copy(bill, moment, "Amended", hours_in=refresh)
               for refresh in range(6) for moment in STAMPS[:2] for bill in (MARYLAND, OTHER)]
     _store(old_table.database, copies)
@@ -772,6 +781,7 @@ def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
         earlier, later = sorted(action_instant(action.occurred_at) for action in amended)
         undated = action_fingerprint(earlier, "Amended", undated=True)
         old_table.database.run(f"""
+            {PAST_THE_BLOCK}
             delete from {NEW} where occurred_at = {_sql_text(later.isoformat())}::timestamptz;
             update {NEW} set fingerprint = {_sql_text(undated)};
         """)
@@ -860,21 +870,12 @@ def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> Non
     assert [row["fingerprint"] for row in old_table.actions()] == [dated]
 
 
-@pytest.mark.parametrize("earlier_rules", ["undated_bills", "registered_snapshots", "unversioned", "other_version"])
-def test_install_refuses_to_resume_a_cleanup_prepared_under_earlier_rules(old_table, earlier_rules) -> None:
+def test_install_refuses_to_resume_a_cleanup_prepared_under_other_rules(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
-    if earlier_rules == "undated_bills":
-        old_table.database.run("create table bill_action_cleanup.undated_bills (bill_id uuid primary key)")
-    elif earlier_rules == "registered_snapshots":
-        old_table.database.run("drop table bill_action_cleanup.maryland_times")
-    elif earlier_rules == "unversioned":
-        # 4ce2fe45 and earlier: no rules column, so a reinstall finds it null.
-        old_table.database.run("alter table bill_action_cleanup.state drop column rules")
-    else:
-        old_table.database.run("update bill_action_cleanup.state set rules = 'an-earlier-rule-set'")
+    old_table.database.run("update bill_action_cleanup.state set rules = 'an-earlier-rule-set'")
 
-    with pytest.raises(RuntimeError, match="previous cleanup is active"):
+    with pytest.raises(RuntimeError, match="prepared under other rules is active"):
         old_table.step("install")
 
 
@@ -1087,15 +1088,13 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
     action,
     hours_later,
 ) -> None:
-    first = STAMPS[0]
-    retired = first + timedelta(hours=hours_later)
-    copies = [copy for run, stamp in enumerate((first, retired)) for copy in _feed(stamp, action, hours_in=run)]
+    stamps = (STAMPS[0], STAMPS[0] + timedelta(hours=hours_later))
+    copies = [copy for run, stamp in enumerate(stamps) for copy in _feed(stamp, action, hours_in=run)]
     with _fresh_old_table(replayable, bills_schema) as cleanup:
         ids = _store(cleanup.database, copies)
         places = _places(cleanup.database, ids)
         cleanup.database.run_file(MIGRATION)
-        catalog = _catalog(cleanup.database)
-        original = {row["id"]: row for row in cleanup.actions()}
+        catalog, rows = _catalog(cleanup.database), _rows_exactly(cleanup.database)
         assert "bill_actions_event_key" in catalog["indexes"]
 
         cleanup.through_verify()
@@ -1103,27 +1102,57 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
 
         _assert_matches_the_model(cleanup, copies, ids, places)
         # The kept row has the latest snapshot's id and the first snapshot's time.
-        first_id, retired_id = ids[0], ids[len(MARYLAND_BILLS)]
-        assert cleanup.actions()[0]["id"] == retired_id
-        fingerprint = action_fingerprint(retired, action)
-        snapshot_url = "https://example.test/updated-snapshot"
-        source_url = "https://example.test/new-milestone"
-        new_id = cleanup.database.run(f"""
-            set role service_role;
-            update bills.bill_actions set source_url = '{snapshot_url}' where id = '{retired_id}';
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint, source_url)
-            values ('{MARYLAND}', '{retired.isoformat()}', {_sql_text(action)}, '{fingerprint}', '{source_url}')
-            returning id
-        """)
-        assert new_id not in original
+        assert cleanup.actions()[0]["id"] == ids[len(MARYLAND_BILLS)]
         cleanup.step("swap-back")
         _rebuild_the_unique_index(cleanup.database)
         cleanup.step("abort")
 
         assert _catalog(cleanup.database) == catalog
-        original[first_id]["source_url"] = snapshot_url
-        original[retired_id]["source_url"] = source_url
-        assert {row["id"]: row for row in cleanup.actions()} == original
+        assert _rows_exactly(cleanup.database) == rows
+
+
+class OpenPsql:
+    """A psql session that stays open between statements."""
+
+    def __init__(self, database: Database) -> None:
+        self.process = subprocess.Popen(
+            ["psql", database.url, "-At", *PSQL_FLAGS],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self._lines.put(line.strip())
+        self._lines.put(None)
+
+    def send(self, sql: str) -> None:
+        self.process.stdin.write(f"{sql}\n")
+        self.process.stdin.flush()
+
+    def ask(self, sql: str) -> str:
+        """Send SQL and return the next line it prints."""
+        self.send(sql)
+        line = self._lines.get(timeout=60)
+        assert line is not None, f"psql stopped: {self.process.stderr.read()}"
+        return line
+
+    def finish(self) -> tuple[int, str]:
+        """End the input and return psql's exit code and errors."""
+        self.process.stdin.close()
+        return self.process.wait(timeout=60), self.process.stderr.read()
+
+
+@contextmanager
+def _open_psql(database: Database) -> Iterator[OpenPsql]:
+    session = OpenPsql(database)
+    try:
+        yield session
+    finally:
+        if session.process.poll() is None:
+            session.process.kill()
+        session.process.wait(timeout=60)
 
 
 @pytest.mark.parametrize(
@@ -1137,50 +1166,73 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
     ],
     ids=["insert", "update", "delete", "truncate"],
 )
-@pytest.mark.parametrize("phase", ["prepare", "verify", "swap"])
-def test_the_old_table_refuses_writes_from_prepare_until_finish(old_table, write, phase) -> None:
+@pytest.mark.parametrize("phase", ["prepare", "build", "verify", "swap", "swap-back"])
+def test_both_tables_refuse_writes_until_finish_or_abort(old_table, write, phase) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
-    if phase == "prepare":
-        old_table.step("install")
-        old_table.step("prepare")
-    else:
-        old_table.through_verify()
-    if phase == "swap":
-        old_table.step("swap")
-    # Swap moves the old table aside, out of the API's reach.
-    write = write.format(table="bill_action_cleanup_old.bill_actions" if phase == "swap" else "bills.bill_actions")
+    old_table.step("install")
+    steps = ["prepare", "copy", "build", "verify", "swap", "swap-back"]
+    for step in steps[:steps.index(phase) + 1]:
+        old_table.step(step)
+    others = {"prepare": [], "swap": ["bill_action_cleanup_old.bill_actions"]}.get(phase, [NEW])
+    before = old_table.actions()
 
-    with pytest.raises(PsqlError, match="frozen"):
-        old_table.database.run(write)
-    if phase != "swap":
+    for table in ("bills.bill_actions", *others):
         with pytest.raises(PsqlError, match="frozen"):
-            old_table.database.as_role("service_role", write)
+            old_table.database.run(write.format(table=table))
+    with pytest.raises(PsqlError, match="frozen"):
+        old_table.database.as_role("service_role", write.format(table="bills.bill_actions"))
+
+    assert old_table.actions() == before
 
 
-def test_a_bill_delete_fails_loudly_while_the_old_table_stays(old_table) -> None:
+AN_INSERT = f"""
+    insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
+    values ('{OTHER}', '{DAYS[1].isoformat()}', 'Amended', 'another hash')
+"""
+
+
+@pytest.mark.parametrize("isolation", ["read committed", "repeatable read", "serializable"])
+def test_a_transaction_older_than_the_cleanup_cannot_write_after_the_swap(old_table, isolation) -> None:
+    """Its snapshot predates the write block, which stops it all the same."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    rows = _rows_exactly(old_table.database)
+    with _open_psql(old_table.database) as early:
+        assert early.ask(f"begin isolation level {isolation}; select count(*) from bills.sessions;") == "1"
+        old_table.through_verify()
+        old_table.step("swap")
+        kept = old_table.actions()
+        early.send(f"{AN_INSERT}; commit;")
+        code, errors = early.finish()
+    assert code != 0 and "frozen" in errors, errors
+
+    assert old_table.actions() == kept
+    old_table.step("swap-back")
+    assert _rows_exactly(old_table.database) == rows
+
+
+def test_prepare_gives_up_while_a_write_is_open_then_copies_it(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.step("install")
+    with _open_psql(old_table.database) as writer:
+        assert writer.ask(f"begin; {AN_INSERT}; select 'open';") == "open"
+        with pytest.raises(RuntimeError, match="lock timeout"):
+            old_table.step("prepare")
+        assert old_table.step("status")["prepared"] is False
+        assert writer.ask("commit; select 'done';") == "done"
+
+    old_table.through_verify()
+    old_table.step("swap")
+
+    assert [row["action_text"] for row in old_table.actions()] == ["Introduced", "Amended"]
+
+
+def test_a_bill_delete_fails_loudly_until_finish(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     old_table.step("swap")
 
     with pytest.raises(PsqlError, match="frozen"):
         old_table.database.run(f"delete from bills.bills where id = '{OTHER}'")
-
-
-@pytest.mark.parametrize("write", [
-    "delete from bills.bill_actions",
-    "truncate bills.bill_actions",
-    "update bills.bill_actions set occurred_at = occurred_at + interval '1 day'",
-])
-def test_the_replacement_refuses_destructive_writes_until_finish(old_table, write) -> None:
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
-    old_table.through_verify()
-    old_table.step("swap")
-    before = old_table.actions()
-
-    with pytest.raises(PsqlError, match="frozen"):
-        old_table.database.as_role("service_role", write)
-
-    assert old_table.actions() == before
 
 
 # --- Who can read what ---------------------------------------------------------
@@ -1231,7 +1283,7 @@ def test_the_api_reads_the_same_actions_through_every_step(old_table, role) -> N
     assert read() == before
 
 
-ROLLBACK_TRIGGERS = ["bill_actions_freeze_destructive", "bill_actions_record_post_swap_write"]
+WRITE_BLOCK = ["bill_actions_frozen", "bill_actions_frozen_truncate"]
 
 
 def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table) -> None:
@@ -1244,15 +1296,16 @@ def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table) -> No
     after = _catalog(old_table.database)
     event_key = after["indexes"].pop("bill_actions_event_key")
     assert "md5(action_text)" in event_key and "UNIQUE" in event_key
-    assert after["triggers"] == ROLLBACK_TRIGGERS
+    assert after["triggers"] == WRITE_BLOCK
     after["triggers"] = []
     assert after == before
 
 
-def test_the_table_after_the_swap_refuses_a_second_copy_of_an_action(old_table) -> None:
+def test_the_table_after_finish_refuses_a_second_copy_of_an_action(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     old_table.step("swap")
+    old_table.step("finish")
 
     with pytest.raises(PsqlError, match="bill_actions_event_key"):
         old_table.database.run(f"""
@@ -1265,6 +1318,8 @@ def test_the_table_after_the_swap_refuses_a_second_copy_of_an_action(old_table) 
 
 
 NEW = "bill_action_cleanup.bill_actions"
+# Skips the write block that build adds, to stage damage the block would stop.
+PAST_THE_BLOCK = "set session_replication_role = replica;"
 BREAKS = {
     "a missing grant": (f"revoke select on {NEW} from anon", "grants differ"),
     "an extra grant": (f"grant insert on {NEW} to anon", "grants differ"),
@@ -1297,12 +1352,15 @@ BREAKS = {
                             "constraints only on the new table"),
     "an extra column": (f"alter table {NEW} add column stray text", "columns differ"),
     "a changed default": (f"alter table {NEW} alter column ingested_at drop default", "columns differ"),
-    "a lost row": (f"delete from {NEW}", "different number of rows"),
-    "a stray fingerprint": (f"update {NEW} set fingerprint = 'bare'", "outside the current schemes"),
-    "writes let through to the old table": (
-        "alter table bills.bill_actions disable trigger bill_actions_frozen",
-        "no longer refuses writes",
-    ),
+    "a lost row": (f"{PAST_THE_BLOCK} delete from {NEW}", "different number of rows"),
+    "a stray fingerprint": (f"{PAST_THE_BLOCK} update {NEW} set fingerprint = 'bare'", "outside the current schemes"),
+    **{
+        f"the {table} table's {trigger} {state}": (
+            f"alter table {name} {change} {trigger}", f"the {table} table no longer refuses writes")
+        for table, name in (("old", "bills.bill_actions"), ("new", NEW))
+        for trigger in ("bill_actions_frozen", "bill_actions_frozen_truncate")
+        for state, change in (("off", "disable trigger"), ("only for replicas", "enable replica trigger"))
+    },
     "rows written while the old table let writes through": (
         "alter table bills.bill_actions disable trigger bill_actions_frozen;"
         "insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint, source_url)"
@@ -1360,7 +1418,7 @@ def test_verify_finds_an_action_the_new_table_lost(old_table) -> None:
         Copy(OTHER, DAYS[1], "Referred"),
     ])
     old_table.through_build()
-    old_table.database.run(f"delete from {NEW} where action_text in ('Introduced', 'Passed')")
+    old_table.database.run(f"{PAST_THE_BLOCK} delete from {NEW} where action_text in ('Introduced', 'Passed')")
 
     status = old_table.step("verify")
 
@@ -1370,7 +1428,7 @@ def test_verify_finds_an_action_the_new_table_lost(old_table) -> None:
 def test_verify_finds_a_maryland_row_dated_after_the_old_one(old_table) -> None:
     _store(old_table.database, _feed(STAMPS[0], "Passed"))
     old_table.through_build()
-    old_table.database.run(f"update {NEW} set occurred_at = occurred_at + interval '1 day'")
+    old_table.database.run(f"{PAST_THE_BLOCK} update {NEW} set occurred_at = occurred_at + interval '1 day'")
 
     assert old_table.step("verify")["rows_missing"] == len(MARYLAND_BILLS)
 
@@ -1383,7 +1441,7 @@ def test_problems_counts_the_rows_build_removed(old_table) -> None:
     assert status["snapshot_rows_removed"] == len(MARYLAND_BILLS)
     assert status["rows_kept"] == len(MARYLAND_BILLS)
 
-    old_table.database.run(f"delete from {NEW} where bill_id = '{MARYLAND}'")
+    old_table.database.run(f"{PAST_THE_BLOCK} delete from {NEW} where bill_id = '{MARYLAND}'")
 
     problems = old_table.step("problems")
     assert any("the copy added and build kept" in problem for problem in problems)
@@ -1454,339 +1512,35 @@ def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
     assert _rows_exactly(old_table.database) == rows
 
 
-def test_swap_back_preserves_post_swap_inserts_and_metadata_changes(old_table) -> None:
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=i) for i in range(2)])
-    original = {row["id"]: row for row in old_table.actions()}
+def test_abort_after_a_swap_back_waits_for_the_fingerprint_key(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
     old_table.through_verify()
     old_table.step("swap")
-    (kept,) = old_table.actions()
-    fingerprint = action_fingerprint(DAYS[1], "Referred")
-    updated_url = "https://example.test/updated"
-    new_id = old_table.database.run(f"""
-        set role service_role;
-        insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
-        values ('{OTHER}', '{DAYS[1].isoformat()}', 'Referred', '{fingerprint}')
-        returning id
-    """)
-    old_table.database.run(f"""
-        set role service_role;
-        update bills.bill_actions set source_url = '{updated_url}'
-        where id in ('{kept["id"]}', '{new_id}')
-    """)
-    new_row = next(row for row in old_table.actions() if row["id"] == new_id)
-
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    original[kept["id"]]["source_url"] = updated_url
-    original[new_id] = new_row
-    assert {row["id"]: row for row in old_table.actions()} == original
-
-
-@pytest.mark.parametrize("event_key", [False, True], ids=["no-event-key", "event-key"])
-def test_swap_back_passes_a_folded_rows_change_to_one_copy_of_its_action(old_table, event_key) -> None:
-    """A folded snapshot keeps its latest copy's ID and its first copy's date.
-    The old table's event key names one copy at that date. Without the key,
-    several copies could share it, so the change goes to the copy with the ID.
-    Either way one copy of the same action takes the metadata, nothing else
-    moves, and the next sync of a dated correction reaches the copy at its time."""
-    copies = [Copy(bill, moment, "Amended", hours_in=place)
-              for place, moment in enumerate(STAMPS[:2]) for bill in MARYLAND_BILLS]
-    ids = _store(old_table.database, copies)
-    first, later = ids[0], ids[len(MARYLAND_BILLS)]
-    if event_key:
-        old_table.database.run_file(MIGRATION)
-    original = {row["id"]: row for row in old_table.actions()}
-    old_table.through_verify()
-    old_table.step("swap")
-    (live,) = [row for row in _parsed(old_table.actions()) if row["bill_id"] == MARYLAND]
-    assert (live["id"], live["occurred_at"]) == (later, STAMPS[0])
-    correction = {
-        "bill_id": MARYLAND, "occurred_at": STAMPS[0].isoformat(), "action_text": "Amended",
-        "chamber": None, "normalized_status": None, "source_url": "https://example.test/corrected",
-        "fingerprint": action_fingerprint(STAMPS[0], "Amended"),
-    }
-    (write,) = supabase_sync._action_changes([correction], old_table.actions())
-    old_table.database.run(f"""
-        set role service_role;
-        update bills.bill_actions set source_url = '{write["source_url"]}'
-         where bill_id = '{MARYLAND}' and fingerprint = '{write["fingerprint"]}'
-    """)
-
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    took_it = first if event_key else later
-    rows = {row["id"]: row for row in old_table.actions()}
-    assert rows == {**original, took_it: {**original[took_it], "source_url": correction["source_url"]}}
-    again = supabase_sync._action_changes([correction], list(rows.values()))
-    assert [(w["fingerprint"], w["source_url"]) for w in again] == (
-        [] if event_key else [(original[first]["fingerprint"], correction["source_url"])])
-
-
-def test_swap_back_reserves_retired_fingerprints_until_the_key_is_rebuilt(old_table) -> None:
-    action = "Amended"
-    snapshot = action_fingerprint(STAMPS[0], action, undated=True)
-    dated = action_fingerprint(STAMPS[0], action)
-    _store(old_table.database, [
-        Copy(MARYLAND, STAMPS[0], action, fingerprint=snapshot),
-        Copy(MARYLAND, STAMPS[0], action, hours_in=1, fingerprint=dated),
-    ])
-    original = {row["id"]: row for row in old_table.actions()}
-    retired_snapshot = next(row_id for row_id, row in original.items() if row["fingerprint"] == snapshot)
-    old_table.through_verify()
-    old_table.step("swap")
-    assert [row["fingerprint"] for row in old_table.actions()] == [dated]
-
-    # Another action can't take a retired fingerprint.
-    with pytest.raises(PsqlError, match="fingerprint is reserved for swap-back"):
-        old_table.database.as_role("service_role", f"""
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
-            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', 'Not amended', '{snapshot}')
-        """)
-    # The same undated action maps to its retired row, which swap-back updates.
-    old_table.database.run(f"""
-        set role service_role;
-        insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
-        values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'https://example.test/later', '{snapshot}')
-    """)
-    assert old_table.database.run(
-        "select count(*) from bill_action_cleanup.post_swap_writes"
-        f" where inserted and retired_event_id = '{retired_snapshot}'"
-    ) == "1"
     old_table.step("swap-back")
 
     with pytest.raises(RuntimeError, match="rebuild the original fingerprint key before abort"):
         old_table.step("abort")
-    assert old_table.database.run("select count(*) from bill_action_cleanup.bill_actions") == "2"
+    assert old_table.database.run(f"select count(*) from {NEW}") == "1"
+
     _rebuild_the_unique_index(old_table.database)
     old_table.step("abort")
-    assert old_table.database.run("select to_regclass('bill_action_cleanup.bill_actions')") == ""
-    original[retired_snapshot]["source_url"] = "https://example.test/later"
-    assert {row["id"]: row for row in old_table.actions()} == original
+    assert old_table.database.run(f"select to_regclass('{NEW}')") == ""
 
 
-def test_swap_back_never_replays_two_writes_onto_one_retired_row(old_table) -> None:
-    action = "Amended"
-    snapshot = action_fingerprint(STAMPS[0], action, undated=True)
-    dated = action_fingerprint(STAMPS[0], action)
-    # The undated copy has the later ingest, so the live dated row keeps its ID.
-    _store(old_table.database, [
-        Copy(MARYLAND, STAMPS[0], action, hours_in=1, fingerprint=snapshot),
-        Copy(MARYLAND, STAMPS[0], action, fingerprint=dated),
-    ])
-    original = {row["id"]: row for row in old_table.actions()}
-    retired_snapshot = next(row_id for row_id, row in original.items() if row["fingerprint"] == snapshot)
+@pytest.mark.parametrize("trigger", WRITE_BLOCK)
+@pytest.mark.parametrize("table", ["bills.bill_actions", "bill_action_cleanup_old.bill_actions"])
+def test_swap_back_refuses_once_a_table_lets_writes_through(old_table, table, trigger) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     old_table.step("swap")
-    assert [(row["id"], row["fingerprint"]) for row in old_table.actions()] == [(retired_snapshot, dated)]
+    old_table.database.run(f"alter table {table} disable trigger {trigger}")
 
-    old_table.database.run(f"""
-        set role service_role;
-        update bills.bill_actions set source_url = 'https://example.test/updated' where id = '{retired_snapshot}'
-    """)
-    # This insert would map onto the retired row the update already replays onto.
-    with pytest.raises(PsqlError, match="could not keep this action apart"):
-        old_table.database.run(f"""
-            set role service_role;
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
-            values ('{MARYLAND}', '{STAMPS[1].isoformat()}', '{action}', 'https://example.test/inserted',
-                    '{snapshot}')
-        """)
-    assert old_table.database.run("select count(*) from bill_action_cleanup.post_swap_writes") == "1"
+    with pytest.raises(RuntimeError, match="not swapping back"):
+        old_table.step("swap-back")
+
+    assert old_table.step("status")["swapped"] is True
+    old_table.database.run(f"alter table {table} enable trigger {trigger}")
     old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    original[retired_snapshot]["source_url"] = "https://example.test/updated"
-    assert {row["id"]: row for row in old_table.actions()} == original
-
-
-class OpenPsql:
-    """A psql session that stays open between statements."""
-
-    def __init__(self, database: Database) -> None:
-        self.process = subprocess.Popen(
-            ["psql", database.url, "-At", *PSQL_FLAGS],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        self._lines: queue.Queue[str | None] = queue.Queue()
-        Thread(target=self._read, daemon=True).start()
-
-    def _read(self) -> None:
-        for line in self.process.stdout:
-            self._lines.put(line.strip())
-        self._lines.put(None)
-
-    def send(self, sql: str) -> None:
-        self.process.stdin.write(f"{sql}\n")
-        self.process.stdin.flush()
-
-    def ask(self, sql: str) -> str:
-        """Send SQL and return the next line it prints."""
-        self.send(sql)
-        line = self._lines.get(timeout=60)
-        assert line is not None, f"psql stopped: {self.process.stderr.read()}"
-        return line
-
-    def finish(self) -> tuple[int, str]:
-        """End the input and return psql's exit code and errors."""
-        self.process.stdin.close()
-        return self.process.wait(timeout=60), self.process.stderr.read()
-
-
-@contextmanager
-def _open_psql(database: Database) -> Iterator[OpenPsql]:
-    session = OpenPsql(database)
-    try:
-        yield session
-    finally:
-        if session.process.poll() is None:
-            session.process.kill()
-        session.process.wait(timeout=60)
-
-
-def _insert_as_the_api(database: Database, bill: str, moment: datetime, text: str, fingerprint: str,
-                       url: str) -> None:
-    database.run(f"""
-        set role service_role;
-        insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
-        values ('{bill}', '{moment.isoformat()}', {_sql_text(text)}, '{url}', '{fingerprint}')
-    """)
-
-
-def test_an_insert_never_replays_onto_a_retired_row_an_earlier_insert_claimed(old_table) -> None:
-    """The journal check, which takes a retired row whose fingerprint names
-    another text: real fingerprints never get this far."""
-    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
-    _store(old_table.database, [
-        Copy(MARYLAND, DAYS[0], "Amended", hours_in=1, fingerprint=action_fingerprint(DAYS[0], "Amended",
-                                                                                   undated=True)),
-        Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=forged),
-        *(Copy(bill, STAMPS[0], "Status") for bill in (MARYLAND_B, MARYLAND_C)),
-    ])
-    old_table.database.run_file(MIGRATION)
-    original = {row["id"]: row for row in old_table.actions()}
-    retired = next(row_id for row_id, row in original.items() if row["fingerprint"] == forged)
-    old_table.through_verify()
-    old_table.step("swap")
-    assert retired not in {row["id"] for row in old_table.actions()}
-
-    # The forged fingerprint names the retired row's action by its text.
-    _insert_as_the_api(old_table.database, MARYLAND, DAYS[1], "Amended", forged, "https://example.test/first")
-    # The dated action at the retired row's exact event maps there too.
-    with pytest.raises(PsqlError, match="could not keep this action apart"):
-        _insert_as_the_api(old_table.database, MARYLAND, STAMPS[0], "Amended",
-                           action_fingerprint(STAMPS[0], "Amended"), "https://example.test/second")
-    assert old_table.database.run(
-        "select string_agg(retired_event_id::text, ',') from bill_action_cleanup.post_swap_writes") == retired
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    original[retired]["source_url"] = "https://example.test/first"
-    assert {row["id"]: row for row in old_table.actions()} == original
-
-
-def test_an_insert_never_replays_onto_a_retired_row_a_live_row_writes_onto_by_event(old_table) -> None:
-    """With the retired event key, swap-back writes a live row's changes onto
-    the retired row at its exact event, so an insert can't map there too."""
-    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
-    [retired] = _store(old_table.database, [Copy(MARYLAND, DAYS[0], "Amended", fingerprint=forged)])
-    old_table.database.run_file(MIGRATION)
-    original = {row["id"]: row for row in old_table.actions()}
-    old_table.through_verify()
-    old_table.step("swap")
-    # The one live row keeps the retired row's ID and exact event.
-    assert [row["id"] for row in old_table.actions()] == [retired]
-
-    with pytest.raises(PsqlError, match="could not keep this action apart"):
-        _insert_as_the_api(old_table.database, MARYLAND, DAYS[1], "Amended", forged, "https://example.test/insert")
-    old_table.database.run(f"""
-        set role service_role;
-        update bills.bill_actions set source_url = 'https://example.test/updated' where id = '{retired}'
-    """)
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    original[retired]["source_url"] = "https://example.test/updated"
-    assert {row["id"]: row for row in old_table.actions()} == original
-
-
-@pytest.mark.parametrize(("isolation", "refusal"), [
-    ("read committed", "post_swap_writes_retired_event_id"),
-    ("repeatable read", "post_swap_writes_retired_event_id"),
-    ("serializable", "could not serialize access"),
-])
-def test_two_inserts_at_once_never_replay_onto_one_retired_row(old_table, isolation, refusal) -> None:
-    """Two open transactions can't see each other's claim on a retired row, so
-    the second waits on the first's journal entry. Once the first commits, the
-    journal's unique index refuses the second. At serializable, PostgreSQL's
-    own conflict check gets there first."""
-    forged = action_fingerprint(DAYS[0], "Referred", undated=True)
-    _store(old_table.database, [
-        Copy(MARYLAND, DAYS[0], "Amended", hours_in=1, fingerprint=action_fingerprint(DAYS[0], "Amended",
-                                                                                   undated=True)),
-        Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=forged),
-        *(Copy(bill, STAMPS[0], "Status") for bill in (MARYLAND_B, MARYLAND_C)),
-    ])
-    old_table.database.run_file(MIGRATION)
-    original = {row["id"]: row for row in old_table.actions()}
-    retired = next(row_id for row_id, row in original.items() if row["fingerprint"] == forged)
-    old_table.through_verify()
-    old_table.step("swap")
-
-    refusals: list[str] = []
-
-    def second() -> None:
-        # The dated action at the retired row's exact event claims it by event.
-        try:
-            old_table.database.run(f"""
-                set lock_timeout = '60s';
-                set default_transaction_isolation = '{isolation}';
-                set role service_role;
-                insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
-                values ('{MARYLAND}', '{STAMPS[0].isoformat()}', 'Amended', 'https://example.test/second',
-                        '{action_fingerprint(STAMPS[0], "Amended")}')
-            """, timeout=120)
-        except PsqlError as error:
-            refusals.append(str(error))
-
-    # The first insert claims the retired row by its fingerprint and stays open.
-    with _open_psql(old_table.database) as first:
-        assert first.ask(f"""
-            begin isolation level {isolation};
-            set role service_role;
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, source_url, fingerprint)
-            values ('{MARYLAND}', '{DAYS[1].isoformat()}', 'Amended', 'https://example.test/first', '{forged}');
-            select 'claimed';
-        """) == "claimed"
-        writer = Thread(target=second)
-        writer.start()
-        deadline = time.monotonic() + 60
-        while writer.is_alive() and old_table.database.run(
-            "select count(*) from pg_stat_activity where datname = current_database() "
-            "and wait_event_type = 'Lock' and wait_event = 'transactionid'"
-        ) != "1":
-            assert time.monotonic() < deadline, "the second insert never waited on the first"
-            time.sleep(0.05)
-        first.send("commit;")
-        code, errors = first.finish()
-        assert code == 0, errors
-        writer.join(timeout=120)
-
-    assert len(refusals) == 1 and refusal in refusals[0], refusals
-    assert old_table.database.run(
-        "select string_agg(retired_event_id::text, ',') from bill_action_cleanup.post_swap_writes") == retired
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-
-    original[retired]["source_url"] = "https://example.test/first"
-    assert {row["id"]: row for row in old_table.actions()} == original
 
 
 def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) -> None:
@@ -1807,41 +1561,8 @@ def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) 
     assert _rows_exactly(old_table.database) == rows
 
 
-def test_swap_back_refuses_a_snapshot_taken_before_a_later_insert(old_table) -> None:
-    """At repeatable read, swap-back would replay from the snapshot its
-    transaction took first and miss an insert committed after it. It refuses
-    before changing anything, and at read committed it keeps the insert."""
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=i) for i in range(2)])
-    original = {row["id"]: row for row in old_table.actions()}
-    old_table.through_verify()
-    old_table.step("swap")
-    with _open_psql(old_table.database) as rollback:
-        assert rollback.ask(f"""
-            set role {OWNER};
-            begin isolation level repeatable read;
-            select bill_action_cleanup.status() ->> 'swapped';
-        """) == "true"
-        new_id = old_table.database.run(f"""
-            set role service_role;
-            insert into bills.bill_actions (bill_id, occurred_at, action_text, fingerprint)
-            values ('{OTHER}', '{DAYS[1].isoformat()}', 'Referred', '{action_fingerprint(DAYS[1], "Referred")}')
-            returning id
-        """)
-        rollback.send("select bill_action_cleanup.swap_back();")
-        code, refusal = rollback.finish()
-
-    assert code != 0
-    assert "run this step at read committed isolation, not repeatable read" in refusal
-    assert old_table.step("status")["swapped"] is True
-    new_row = next(row for row in old_table.actions() if row["id"] == new_id)
-    old_table.step("swap-back")
-    _rebuild_the_unique_index(old_table.database)
-    old_table.step("abort")
-    assert {row["id"]: row for row in old_table.actions()} == {**original, new_id: new_row}
-
-
 STRICTER = pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
-# Every function that changes anything, except the trigger, which runs at its writer's level.
+# Every function that changes anything.
 CHANGES = (
     "prepare()", "copy_batch(0, 1)", "build_next()", "collapse_snapshot(now())", "verify_batch(0, 1)",
     "swap()", "swap_back()", "abort()", "finish()",
@@ -1866,7 +1587,7 @@ def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_ta
             begin;
             lock table bill_action_cleanup.state, bill_action_cleanup.copied, bill_action_cleanup.verified,
               bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_times,
-              bill_action_cleanup.post_swap_writes, bill_action_cleanup.bill_actions, bills.bill_actions
+              bill_action_cleanup.bill_actions, bills.bill_actions
               in access exclusive mode;
             select 'locked';
         """) == "locked"
@@ -1914,7 +1635,7 @@ def test_finish_leaves_only_the_new_table(old_table) -> None:
 
     assert old_table.step("finish") == {"rows_now": 1}
 
-    assert catalog["triggers"] == ROLLBACK_TRIGGERS
+    assert catalog["triggers"] == WRITE_BLOCK
     catalog["triggers"] = []
     assert _catalog(old_table.database) == catalog
     assert old_table.database.run(
@@ -2216,6 +1937,11 @@ def test_a_sync_after_the_swap_adds_nothing(
     fresh = ACTIONS[0].model_copy(update={
         "action_text": "A new action", "occurred_at": datetime(2026, 7, 1, tzinfo=UTC),
     })
+    # Until finish, a sync that brings a new action fails and stores no action.
+    with pytest.raises(RuntimeError, match="frozen"):
+        _ci_run(tmp_path, [_bill([*ACTIONS, fresh])], "too-early")
+    assert live_rest.actions() == kept
+    cleanup.step("finish")
     counts = _ci_run(tmp_path, [_bill([*ACTIONS, fresh])], "new-action")
 
     assert counts["bill_actions"] == 1
@@ -2223,7 +1949,7 @@ def test_a_sync_after_the_swap_adds_nothing(
 
 
 @pytest.mark.parametrize("scheme", ["bare", "a1"])
-def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
+def test_a_sync_after_finish_writes_a_dated_overlap_and_an_unrelated_action(
     tmp_path, live_rest, owner_role, scheme,  # noqa: F811 - fixtures
 ) -> None:
     def maryland_bill(actions, number="HB1"):
@@ -2246,9 +1972,9 @@ def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
     retired_id = ids[len(numbers)]
     live_rest.database.run_file(MIGRATION)
     cleanup = _owned_by_a_plain_role(live_rest.database)
-    original = {row["id"]: row for row in cleanup.actions()}
     cleanup.through_verify()
     cleanup.step("swap")
+    cleanup.step("finish")
 
     dated = ACTIONS[0].model_copy(update={
         "action_text": action,
@@ -2269,16 +1995,8 @@ def test_sync_writes_dated_overlap_and_unrelated_action_before_swap_back(
                    if row["bill_id"] == bill_id and row["fingerprint"] == action_fingerprint(STAMPS[1], action))
     # A bare hash's fold leaves the later event to a new row; an a1 row takes the update.
     assert (overlap["id"] == retired_id) is (scheme == "a1")
-    unrelated_row = next(row for row in after_sync if row["action_text"] == unrelated.action_text)
+    assert unrelated.action_text in {row["action_text"] for row in after_sync}
     assert overlap["source_url"] == dated.source_url
-
-    cleanup.step("swap-back")
-    _rebuild_the_unique_index(cleanup.database)
-    cleanup.step("abort")
-
-    original[retired_id].update(chamber=dated.chamber, source_url=dated.source_url)
-    original[unrelated_row["id"]] = unrelated_row
-    assert {row["id"]: row for row in cleanup.actions()} == original
     assert _ci_run(tmp_path, [bill], "repeat", jurisdiction="us-md")["bill_actions"] == 0
 
 

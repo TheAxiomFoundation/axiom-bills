@@ -11,7 +11,7 @@
 --
 -- The steps:
 --
---   prepare    Refuses all writes to the old table and drops its unique index on
+--   prepare    Blocks all writes to the old table and drops its unique index on
 --              (bill_id, fingerprint) to free its disk space. It keeps the
 --              bill page's idx_actions_bill_occurred index for reads and the
 --              event key if already installed. Creates
@@ -22,8 +22,8 @@
 --              commits with its place in the ledger, so a stop loses nothing and
 --              a rerun picks up where it stopped.
 --   build      Adds the remaining indexes and the foreign key to the new table,
---              one statement each, and collapses Maryland's snapshot actions,
---              one snapshot time per call.
+--              one statement each, collapses Maryland's snapshot actions, one
+--              snapshot time per call, and blocks all writes to the new table.
 --   verify     Reads the old table again and checks that every row has its action
 --              in the new table, by date, text and identity scheme. It counts
 --              any row it can't find in rows_missing, and swap refuses while
@@ -32,9 +32,13 @@
 --              constraints, indexes, policies and grants, then moves the old
 --              table out of the bills schema and the new one in, in one
 --              transaction.
---   finish     Drops the old table and staging schemas. Only this step can't be
---              undone from here. Run it once the bill pages look right, about a
---              week later.
+--   finish     Drops the old table and lifts the write block. Only this step can't
+--              be undone from here. Run it once the bill pages look right.
+--
+-- bills.bill_actions refuses every write from prepare until finish or abort, and
+-- the new table from the end of build, so both tables stay as verify read them.
+-- Reads carry on throughout. A refresh in that time fails at its first new or
+-- changed action, after writing other tables, so start none.
 --
 -- What each kept row holds:
 -- - Its action: bill, moment and text. An action's copies share these.
@@ -65,25 +69,16 @@
 -- times with seconds or fractions, build picks the snapshot times among them
 -- and collapses each snapshot by bill and text to its earliest date, and
 -- verify checks against the same times. A dated row that fails the test keeps
--- its exact time and text. A stored u1 row absorbs the snapshots of its
--- text and takes the earliest of their dates.
+-- its exact time and text. A stored u1 row that stays undated absorbs the
+-- snapshots of its text and takes the earliest of their dates.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
 --   write block. The old table then needs its unique index back before any sync
 --   can write. Run the statements printed by abort over a direct connection.
--- - After swap, before finish: bill_action_cleanup.py swap-back puts the old table
---   back with the new actions and metadata changes made since the swap. If the
---   old event key already represents a new action, its original row receives
---   the new metadata and retains its identity and first-seen fields. A row
---   that stands for several old copies passes its changes to one of them: the
---   copy at its exact event when the old table has the event key, and
---   otherwise the copy whose ID it kept. For a folded snapshot that can be a
---   later copy than the date it shows; see swap_back. Rebuild
---   the original fingerprint key, then run abort to discard the replacement
---   and lift the write freeze. Refreshes can resume after abort. Between swap
---   and swap-back, the journal trigger refuses an insert that swap-back
---   couldn't replay onto a retired row of its own.
+-- - After swap, before finish: bill_action_cleanup.py swap-back moves the old
+--   table back as it was. Rebuild the original fingerprint key, then run abort
+--   to drop the new table and lift the write block.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
@@ -111,30 +106,18 @@ create table if not exists bill_action_cleanup.state (
   only_row boolean primary key default true check (only_row),
   heap_pages bigint not null,
   prepared_at timestamptz not null default now(),
+  -- The rules the cleanup was prepared under; see bill_action_cleanup.rules().
+  rules text not null,
+  snapshots_found_at timestamptz,
   built_at timestamptz,
-  swapped_at timestamptz
+  swapped_at timestamptz,
+  rolled_back_at timestamptz
 );
 
-alter table bill_action_cleanup.state add column if not exists rolled_back_at timestamptz;
--- The rules the cleanup was prepared under; see bill_action_cleanup.rules().
-alter table bill_action_cleanup.state add column if not exists rules text;
-
--- Names the rules copy, build and verify apply. Change it whenever a step would
--- treat a stored row differently: install refuses a cleanup prepared under
--- other rules, or before this stamp existed. Only a file that has the stamp
--- checks it, so run install from this file again after updating the checkout.
--- Never install a copy of this file without rules() over a cleanup in
--- progress: it replaces these steps and the rollback trigger with its own, and
--- its trigger can let swap-back lose a write.
+-- Names the rules the steps apply. Change it whenever a step would treat a stored
+-- row or a write differently: install refuses a cleanup prepared under other rules.
 create or replace function bill_action_cleanup.rules() returns text
-language sql immutable as $$ select 'a1-dated-events-2026-12-08' $$;
-
-create table if not exists bill_action_cleanup.post_swap_writes (
-  id uuid primary key,
-  inserted boolean not null
-);
-
-alter table bill_action_cleanup.post_swap_writes add column if not exists retired_event_id uuid;
+language sql immutable as $$ select 'frozen-until-finish-2026-12-15' $$;
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -156,27 +139,14 @@ create table if not exists bill_action_cleanup.verified (
   done_at timestamptz not null default now()
 );
 
-alter table bill_action_cleanup.state add column if not exists snapshots_found_at timestamptz;
-
--- An earlier install may have copied or verified rows under its old rules. One
--- prepared before state.rules existed has a null there.
 do $$
 begin
   if exists (select from bill_action_cleanup.state
-              where rules is distinct from bill_action_cleanup.rules())
-     or ((to_regclass('bill_action_cleanup.undated_bills') is not null
-          or to_regclass('bill_action_cleanup.maryland_times') is null)
-         and exists (select from bill_action_cleanup.state)) then
-    raise exception 'previous cleanup is active: before swap, abort it before reinstalling; after swap, reconcile both tables before continuing';
+              where rules is distinct from bill_action_cleanup.rules()) then
+    raise exception 'a cleanup prepared under other rules is active: end it with the functions already installed (abort, swap-back then abort, or finish) before installing this file';
   end if;
 end
 $$;
-drop table if exists bill_action_cleanup.undated_bills;
-
--- Swap-back writes each mapped insert onto its own retired row. After the
--- guard, so a journal an earlier install filled reaches the guard's message.
-create unique index if not exists post_swap_writes_retired_event_id
-  on bill_action_cleanup.post_swap_writes (retired_event_id);
 
 -- Each Maryland bill seen at each time with seconds or fractions, as the copy reads them.
 create table if not exists bill_action_cleanup.maryland_times (
@@ -257,15 +227,21 @@ begin
 end
 $$;
 
+-- Whether both of a table's write-block triggers are there and enabled.
+create or replace function bill_action_cleanup.refuses_writes(target regclass) returns boolean
+language sql stable as $$
+  select count(*) = 2 from pg_trigger
+   where tgrelid = $1 and tgenabled in ('O', 'A')
+     and tgname in ('bill_actions_frozen', 'bill_actions_frozen_truncate')
+$$;
+
 -- Each step takes its locks and then reads rows that other sessions may have
 -- just written. At repeatable read or serializable, every statement sees the
--- snapshot the transaction took at its first statement, before the locks, so
--- a step could miss a write committed while it waited (swap-back would then
--- drop a post-swap insert). So every step that changes anything runs only at
--- read committed, where each statement takes a fresh snapshot after the locks.
--- status and problems only read, and run at any level. The trigger below runs
--- at its writer's level. At any level, PostgreSQL refuses the second of two
--- open inserts that claim one retired row.
+-- snapshot the transaction took at its first statement, before the locks, so a
+-- step could act on the cleanup's progress as it stood before it waited. So every
+-- function here that changes anything runs only at read committed, where each
+-- statement takes a fresh snapshot after the locks. status and problems only
+-- read, and run at any level.
 create or replace function bill_action_cleanup.require_read_committed() returns void
 language plpgsql as $$
 begin
@@ -275,90 +251,6 @@ begin
   end if;
 end
 $$;
-
--- Record the first operation on each changed ID in the same transaction as the
--- write. The trigger owner can reach the journal when the API role cannot.
-create or replace function bill_action_cleanup.record_post_swap_write() returns trigger
-language plpgsql security definer set search_path = pg_catalog as $$
-declare
-  replay_event_id uuid;
-  same_action boolean;
-  same_action_text boolean;
-begin
-  if tg_op = 'INSERT' then
-    -- Reserve the retired IDs and fingerprints for journal replay.
-    if exists (select from bill_action_cleanup_old.bill_actions where id = new.id) then
-      raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
-    end if;
-    -- A retired row with this fingerprint keeps it. When that row records the
-    -- same action (a u1 row by its text, any other by its time and text),
-    -- swap-back writes this insert's metadata onto it instead.
-    select o.id, o.action_text = new.action_text
-                 and (o.fingerprint like 'u1:%' or o.occurred_at = new.occurred_at)
-      into replay_event_id, same_action
-      from bill_action_cleanup_old.bill_actions o
-     where o.bill_id = new.bill_id and o.fingerprint = new.fingerprint
-     limit 1;
-    if same_action is false then
-      raise unique_violation using message = 'action ID or fingerprint is reserved for swap-back';
-    end if;
-    if replay_event_id is null
-       and to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
-      select o.id, o.action_text = new.action_text into replay_event_id, same_action_text
-        from bill_action_cleanup_old.bill_actions o
-       where o.bill_id = new.bill_id and o.occurred_at = new.occurred_at
-         and md5(o.action_text) = md5(new.action_text);
-      if same_action_text is false then
-        raise unique_violation using message = 'action text hash conflicts with a retired event';
-      end if;
-    end if;
-    -- Swap-back writes a live row's changes onto the retired row at its exact
-    -- event when the retired table has the event key and such a row exists, and
-    -- otherwise onto the retired row with its ID. So this insert can't take a
-    -- retired row that another insert claimed, that a live row with its ID
-    -- writes onto, or, with the retired event key, whose exact event another
-    -- live row holds. That last check counts an inserted row too, which
-    -- swap-back never writes onto that retired row, so it can refuse more than
-    -- it must. Unless a retired row holds an a1 or u1 fingerprint of another
-    -- time or text, sync never sends an insert these checks refuse. A stored row
-    -- with an undated action's text counts as present, so sync's u1 inserts
-    -- map onto no retired row. A dated insert maps onto one only at an event no
-    -- live row holds, and no other write can claim that row: a second insert at
-    -- the event hits the live event key, and a valid fingerprint's own row is
-    -- live. The unique index on the journal refuses the later of two inserts
-    -- whose open transactions claim one retired row at once.
-    if replay_event_id is not null and (
-         exists (select from bill_action_cleanup.post_swap_writes w
-                  where w.retired_event_id = replay_event_id)
-         or exists (
-           select from bills.bill_actions a
-            where a.id = replay_event_id
-              and (to_regclass('bill_action_cleanup_old.bill_actions_event_key') is null
-                   or not exists (select from bill_action_cleanup_old.bill_actions e
-                                   where e.bill_id = a.bill_id and e.occurred_at = a.occurred_at
-                                     and e.action_text = a.action_text)))
-         or (to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null
-             and exists (select from bills.bill_actions a
-                           join bill_action_cleanup_old.bill_actions o on o.id = replay_event_id
-                          where a.id <> new.id and a.bill_id = o.bill_id
-                            and a.occurred_at = o.occurred_at and a.action_text = o.action_text))) then
-      raise unique_violation using message = 'swap-back could not keep this action apart from a retired row another live row already claims';
-    end if;
-  end if;
-  if tg_op = 'UPDATE' and
-     (new.id, new.bill_id, new.occurred_at, new.action_text, new.fingerprint, new.ingested_at)
-       is distinct from
-     (old.id, old.bill_id, old.occurred_at, old.action_text, old.fingerprint, old.ingested_at) then
-    raise exception 'action identity and first-seen timestamps are frozen until finish';
-  end if;
-  insert into bill_action_cleanup.post_swap_writes (id, inserted, retired_event_id)
-    values (new.id, tg_op = 'INSERT', replay_event_id)
-    on conflict (id) do nothing;
-  return null;
-end
-$$;
-
-revoke all on function bill_action_cleanup.record_post_swap_write() from public;
 
 -- Where the steps stand.
 create or replace function bill_action_cleanup.status() returns jsonb
@@ -477,9 +369,9 @@ begin
      where r.occurred_at <> date_trunc('minute', r.occurred_at)
        and (select b.jurisdiction from bills.bills b where b.id = r.bill_id) = 'us-md'
   ), maryland as (
-    -- dated_by_source reads every stored copy of an event. So it runs once per
-    -- Maryland event here: called on raw, it would run for every copy, other
-    -- states' included, and the work would grow with the square of the copies.
+    -- dated_by_source reads every stored copy of an event. So each batch calls it
+    -- once per Maryland event: called on raw, it would run for every copy in the
+    -- batch, other states' included.
     insert into bill_action_cleanup.maryland_times (occurred_at, bill_id)
     select distinct e.occurred_at, e.bill_id
       from maryland_events e
@@ -652,6 +544,13 @@ begin
       add constraint bill_actions_bill_id_fkey foreign key (bill_id) references bills.bills (id) on delete cascade;
     return 'bill_actions_bill_id_fkey';
   end if;
+  if not bill_action_cleanup.refuses_writes('bill_action_cleanup.bill_actions') then
+    create trigger bill_actions_frozen before insert or update or delete on bill_action_cleanup.bill_actions
+      for each statement execute function bill_action_cleanup.refuse_write();
+    create trigger bill_actions_frozen_truncate before truncate on bill_action_cleanup.bill_actions
+      for each statement execute function bill_action_cleanup.refuse_write();
+    return 'write block';
+  end if;
   analyze bill_action_cleanup.bill_actions;
   update bill_action_cleanup.state set built_at = now();
   return 'statistics';
@@ -726,11 +625,11 @@ begin
   if (select rolled_back_at from bill_action_cleanup.state) is not null then
     found := found || 'swap-back already ran; run abort before preparing again'::text;
   end if;
-  if not exists (select from pg_trigger
-                  where tgrelid = old_table and tgname = 'bill_actions_frozen' and tgenabled <> 'D')
-     or not exists (select from pg_trigger
-                     where tgrelid = old_table and tgname = 'bill_actions_frozen_truncate' and tgenabled <> 'D') then
+  if not bill_action_cleanup.refuses_writes(old_table) then
     found := found || 'the old table no longer refuses writes, so it may hold rows the copy never read'::text;
+  end if;
+  if not bill_action_cleanup.refuses_writes(new_table) then
+    found := found || 'the new table no longer refuses writes, so it may differ from what verify read'::text;
   end if;
   if pg_relation_size(old_table) / current_setting('block_size')::bigint <> pages then
     found := found || 'the old table changed size since prepare, so it may hold rows the copy never read'::text;
@@ -908,16 +807,13 @@ begin
   end if;
   alter table bills.bill_actions set schema bill_action_cleanup_old;
   alter table bill_action_cleanup.bill_actions set schema bills;
-  create trigger bill_actions_record_post_swap_write after insert or update on bills.bill_actions
-    for each row execute function bill_action_cleanup.record_post_swap_write();
-  create trigger bill_actions_freeze_destructive before delete or truncate on bills.bill_actions
-    for each statement execute function bill_action_cleanup.refuse_write();
   update bill_action_cleanup.state set swapped_at = now();
   notify pgrst, 'reload schema';
   return bill_action_cleanup.status();
 end
 $$;
 
+-- Moves the tables back. Both still refuse writes until abort.
 create or replace function bill_action_cleanup.swap_back() returns jsonb
 language plpgsql as $$
 begin
@@ -937,56 +833,11 @@ begin
     raise exception 'finish already dropped the old table';
   end if;
   lock table bills.bill_actions, bill_action_cleanup_old.bill_actions in share row exclusive mode;
-  if (select count(*) from pg_trigger
-       where tgrelid = 'bills.bill_actions'::regclass
-         and tgname in ('bill_actions_record_post_swap_write', 'bill_actions_freeze_destructive')
-         and tgenabled in ('O', 'A')) <> 2 then
-    raise exception 'cannot swap back without the post-swap write journal and its guards';
+  -- The write block is what makes the old table complete, so this only moves tables.
+  if not (bill_action_cleanup.refuses_writes('bills.bill_actions')
+          and bill_action_cleanup.refuses_writes('bill_action_cleanup_old.bill_actions')) then
+    raise exception 'not swapping back: a table no longer refuses writes, so the new one may hold rows the old one lacks';
   end if;
-  -- The locks exclude refreshes while we restore the journal. Existing rows keep
-  -- their legacy fingerprints and timestamps when their metadata is reconciled.
-  -- Without the old event key, one event can have several old copies, so a live
-  -- row's changes go to the copy whose ID it kept: the same bill and text, but
-  -- for a folded snapshot perhaps a later time than the live row shows. If the
-  -- change was to a dated action, its next sync writes it to the copy at its time.
-  -- Check journals written before the reservation trigger was installed.
-  if exists (
-    select from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-     where w.inserted and w.retired_event_id is null and exists (
-       select from bill_action_cleanup_old.bill_actions o
-        where o.bill_id = a.bill_id and o.fingerprint = a.fingerprint)
-  ) then
-    raise exception 'post-swap writes conflict with the original fingerprint key';
-  end if;
-  if to_regclass('bill_action_cleanup_old.bill_actions_event_key') is not null then
-    -- A retained snapshot can carry the ID of a later copy while its time
-    -- comes from the first copy. Replay both writes at their exact events.
-    update bill_action_cleanup.post_swap_writes w
-       set retired_event_id = o.id
-      from bills.bill_actions a
-      join bill_action_cleanup_old.bill_actions o
-        on o.bill_id = a.bill_id and o.occurred_at = a.occurred_at
-       and md5(o.action_text) = md5(a.action_text) and o.action_text = a.action_text
-     where not w.inserted and w.id = a.id;
-  end if;
-  alter table bill_action_cleanup_old.bill_actions disable trigger bill_actions_frozen;
-  insert into bill_action_cleanup_old.bill_actions
-    (id, bill_id, occurred_at, chamber, action_text, normalized_status, source_url, fingerprint, ingested_at)
-  select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text, a.normalized_status,
-         a.source_url, a.fingerprint, a.ingested_at
-    from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-   where w.inserted and w.retired_event_id is null;
-  update bill_action_cleanup_old.bill_actions o
-     set chamber = a.chamber, normalized_status = a.normalized_status, source_url = a.source_url
-    from bill_action_cleanup.post_swap_writes w join bills.bill_actions a using (id)
-   where (not w.inserted or w.retired_event_id is not null)
-     and o.id = coalesce(w.retired_event_id, w.id);
-  alter table bill_action_cleanup_old.bill_actions enable trigger bill_actions_frozen;
-  drop trigger bill_actions_record_post_swap_write on bills.bill_actions;
-  drop trigger bill_actions_freeze_destructive on bills.bill_actions;
-  create trigger bill_actions_frozen_after_swap_back
-    before insert or update or delete or truncate on bills.bill_actions
-    for each statement execute function bill_action_cleanup.refuse_write();
   alter table bills.bill_actions set schema bill_action_cleanup;
   alter table bill_action_cleanup_old.bill_actions set schema bills;
   update bill_action_cleanup.state set swapped_at = null, rolled_back_at = now();
@@ -1028,7 +879,6 @@ begin
   delete from bill_action_cleanup.snapshot_times;
   delete from bill_action_cleanup.copied;
   delete from bill_action_cleanup.verified;
-  delete from bill_action_cleanup.post_swap_writes;
   delete from bill_action_cleanup.state;
   return bill_action_cleanup.status()
     || jsonb_build_object('fingerprint_key_needs_rebuild', not fingerprint_key_valid);
@@ -1051,8 +901,8 @@ begin
   kept := (select count(*) from bills.bill_actions);
   drop table if exists bill_action_cleanup_old.bill_actions;
   drop schema if exists bill_action_cleanup_old;
-  drop trigger if exists bill_actions_record_post_swap_write on bills.bill_actions;
-  drop trigger if exists bill_actions_freeze_destructive on bills.bill_actions;
+  drop trigger if exists bill_actions_frozen on bills.bill_actions;
+  drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
   return jsonb_build_object('rows_now', kept);
 end
 $$;

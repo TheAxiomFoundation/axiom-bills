@@ -8,46 +8,22 @@ prints the rebuild statements again. prepare and swap refuse a second run, so
 if one stops without a reply, run status: its prepared or swapped field says
 whether the step committed. A rerun of finish reports the row count again
 until the driver drops the cleanup's schema; after that it fails because the
-cleanup's functions are gone, which means finish completed. Every step that
-changes anything refuses an isolation level other than read committed; status
-and problems only read. bill_action_cleanup.sql explains the steps and how to
-reverse them.
+cleanup's functions are gone, which means finish completed. Every cleanup
+function that changes anything refuses an isolation level other than read
+committed; status and problems only read. bill_action_cleanup.sql explains the
+steps and how to reverse them.
 
 Before you start:
-- Confirm no refresh is running, and start none until finish:
+- Confirm no refresh is running, and start none until finish or abort:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
-  From prepare to the swap the old table refuses writes. After the swap, each
-  insert reads every old row of its bill, because prepare dropped the old
-  fingerprint index. So a large refresh may hit the statement timeout, and
-  swap-back, which repeats that read for each inserted row, may outlast the
-  Management API's time limit.
-- Swap-back still keeps the writes of a refresh that runs after the swap. Such
-  a refresh can insert actions and update metadata. Until finish, deletions,
-  including cascades from bills, and changes to stored action
-  identities or first-seen timestamps are blocked. Inserts use IDs and
-  fingerprints free on both tables, except an insert of the very action a
-  retired row holds under that fingerprint. If an insert overlaps a retired
-  exact event, or is such an action, swap-back applies its metadata to the
-  original row: by fingerprint always, and by exact event when the old table
-  has the event key. Otherwise it puts the insert back as another row. An
-  insert is refused when its retired row is already claimed by another
-  insert or by a live row with that row's ID, or, with the old table's event
-  key, when another live row holds that row's exact event, so each retired
-  row takes at most one write.
-- A metadata update goes back onto one old copy of its action: the copy at its
-  exact event when the old table has the event key, and otherwise the copy
-  whose ID the live row kept, which for a folded Maryland snapshot can be a
-  later copy than the date it shows.
+  Until then bills.bill_actions refuses every write, deletions that cascade
+  from bills included, while reads carry on. A refresh fails at its first new
+  or changed action, after writing other tables. The old table never changes, so
+  swap-back returns it as it was.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
-  refuses a cleanup prepared under other rules. Never install a copy of the
-  SQL without bill_action_cleanup.rules() over a cleanup in progress: it
-  doesn't check the rules, it replaces the steps and the rollback trigger
-  with its own, and its trigger can let swap-back lose a write.
+  refuses a cleanup prepared under other rules.
 - Check available disk space in Studio's Compute and Disk page.
-- Until the swap, a refresh reads every stored copy of its bills' actions, so
-  one for a state with many copies may hit the statement timeout after earlier
-  groups have written.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the
 environment), from the repository root:
@@ -59,7 +35,7 @@ environment), from the repository root:
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> verify --pause 1
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> problems
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap
-    # Look at some bill pages. About a week later:
+    # Look at some bill pages, then:
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> finish
 
 To go back before swap:
@@ -76,7 +52,7 @@ To go back after swap, before finish:
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort
 
 Either way, refreshes can resume once the key is back and abort has lifted
-the write freeze.
+the write block.
 
 Against any other Postgres, use --url <connection string> in place of --ref, with
 psql on PATH and no token.
@@ -270,7 +246,7 @@ def run_step(
         return database.call("select bill_action_cleanup.swap()")
     if step == "swap-back":
         status = database.call("select bill_action_cleanup.swap_back()")
-        say("Post-swap writes are reconciled. Rebuild the original fingerprint key, then run abort.")
+        say("The old table is back, and still refuses writes. Rebuild its fingerprint key, then run abort.")
         say(REBUILD_UNIQUE_INDEX)
         return status
     if step == "abort":

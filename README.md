@@ -182,7 +182,9 @@ refreshes stored keep their identities.
 `supabase/manual/bill_action_cleanup.py` removes stored copies that share a
 bill, instant and text, and Maryland's snapshot copies. It builds a replacement
 table in batches, verifies it against the old table and swaps it in.
-`bill_action_cleanup.sql` explains each step and how to reverse it. Cleanup
+`bill_action_cleanup.sql` explains each step and how to reverse it. From
+`prepare` until `finish` or `abort`, `bills.bill_actions` refuses every write,
+so start no refresh in that time. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
 bills hold a row at that exact time, and a collapsed row takes the earliest date
@@ -196,7 +198,7 @@ for the dated rows it keeps. Other dated rows keep their exact time, so copies
 that older refreshes stored at different times, such as actions dated with the
 refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size. Every
-cleanup step that changes anything, `install` included, refuses to run at an
+cleanup function that changes anything, and `install`, refuses to run at an
 isolation level other than read committed; `status` and `problems` only read.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
