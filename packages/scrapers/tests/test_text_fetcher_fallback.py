@@ -45,6 +45,7 @@ def _create_bill_db(
     session_id="session",
     session_name="test",
     jurisdiction="us",
+    chamber="lower",
 ):
     db_path = str(path)
     with closing(sqlite3.connect(db_path)) as conn:
@@ -57,10 +58,11 @@ def _create_bill_db(
             "INSERT INTO sessions (id, jurisdiction, name) VALUES (?, ?, ?)",
             (session_id, jurisdiction, session_name),
         )
+        number = "S1" if chamber == "upper" else "HR1"
         conn.execute(
             "INSERT INTO bills (id, jurisdiction, session_id, chamber, number, source_url)"
-            " VALUES (?, ?, ?, 'lower', 'HR1', ?)",
-            (bill_id, jurisdiction, session_id, HTML_URL),
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (bill_id, jurisdiction, session_id, chamber, number, HTML_URL),
         )
         conn.executemany(
             "INSERT INTO bill_versions (id, bill_id, label, source_url, format)"
@@ -361,18 +363,30 @@ def test_federal_refresh_preserves_public_law_during_pdf_outage(
 
 
 @pytest.mark.parametrize(
-    ("jurisdiction", "local_label", "remote_label"),
+    ("jurisdiction", "chamber", "local_label", "remote_label"),
     [
-        pytest.param("us", HTML_LABEL, HTML_LABEL, id="equal-federal-rank"),
+        pytest.param("us", "lower", HTML_LABEL, HTML_LABEL, id="equal-federal-rank"),
         pytest.param(
-            "us", HTML_LABEL, "introduced-in-house-html", id="lower-federal-rank"
+            "us", "lower", HTML_LABEL, "introduced-in-house-html", id="lower-federal-rank"
         ),
-        pytest.param("us-dc", HTML_LABEL, PDF_LABEL, id="dc-with-cached-text"),
-        pytest.param("us-dc", None, PDF_LABEL, id="dc-without-cached-text"),
+        pytest.param(
+            "us", "lower", "reported-in-senate-html", "engrossed-in-house-pdf",
+            id="keep-senate-report",
+        ),
+        pytest.param(
+            "us", "upper", "reported-in-house-html", "engrossed-in-senate-pdf",
+            id="keep-house-report",
+        ),
+        pytest.param(
+            "us", "joint", "engrossed-in-house-html", "reported-in-senate-pdf",
+            id="joint-keeps-default-order",
+        ),
+        pytest.param("us-dc", "lower", HTML_LABEL, PDF_LABEL, id="dc-with-cached-text"),
+        pytest.param("us-dc", "lower", None, PDF_LABEL, id="dc-without-cached-text"),
     ],
 )
 def test_hydration_keeps_local_diffs_without_higher_federal_edition(
-    tmp_path, monkeypatch, remote_tables, jurisdiction, local_label, remote_label
+    tmp_path, monkeypatch, remote_tables, jurisdiction, chamber, local_label, remote_label
 ):
     _block_corpus_access(monkeypatch)
     previous = _create_bill_db(
@@ -380,8 +394,11 @@ def test_hydration_keeps_local_diffs_without_higher_federal_edition(
         bill_id="remote-bill",
         session_id="remote-session",
         jurisdiction=jurisdiction,
+        chamber=chamber,
     )
-    current = _create_bill_db(tmp_path / "current.sqlite", jurisdiction=jurisdiction)
+    current = _create_bill_db(
+        tmp_path / "current.sqlite", jurisdiction=jurisdiction, chamber=chamber
+    )
 
     for db_path, label, text in (
         (previous, remote_label, PDF_TEXT),
@@ -407,6 +424,10 @@ def test_hydration_keeps_local_diffs_without_higher_federal_edition(
     diff_precompute.precompute_all(db_path=current, jurisdiction=jurisdiction)
     with connect(current) as conn:
         before = conn.execute("SELECT diffs FROM bills").fetchone()[0]
+    if jurisdiction == "us":
+        assert json.loads(before)["source_text_sha256"] == hashlib.sha256(
+            HTML_TEXT.encode()
+        ).hexdigest()
 
     counts = supabase_sync.hydrate_stored_sections(current)
 

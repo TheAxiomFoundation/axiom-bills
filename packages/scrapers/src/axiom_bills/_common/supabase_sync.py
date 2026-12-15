@@ -1161,12 +1161,12 @@ def _federal_fallback_ranks(
         if row["jurisdiction"] == "us"
         and not (row["diffs"] or {}).get("source_text_sha256")
     }
-    for bill_id, label in local.execute("""
-        SELECT t.bill_id, t.version_label
+    for bill_id, label, chamber in local.execute("""
+        SELECT t.bill_id, t.version_label, b.chamber
           FROM bill_texts AS t JOIN bills AS b ON b.id = t.bill_id
          WHERE b.jurisdiction = 'us' AND b.diffs IS NOT NULL
     """):
-        rank = stage_rank(label, jurisdiction="us")
+        rank = stage_rank(label, jurisdiction="us", origin_chamber=chamber)
         local_ranks[bill_id] = max(rank, local_ranks.get(bill_id, -1))
 
     # A version can disappear from the source listing during an outage.
@@ -1177,7 +1177,7 @@ def _federal_fallback_ranks(
 
 def _higher_stored_federal_texts(
     client: httpx.Client,
-    bill_id_map: dict[str, str],
+    bills_by_remote_id: dict[str, dict],
     fallback_ranks: dict[str, int],
 ) -> dict[str, dict]:
     """Select by stage, then fetch only the winning stored text bodies."""
@@ -1187,19 +1187,22 @@ def _higher_stored_federal_texts(
         "bill_texts",
         select="id,bill_id,version_label,fetched_at",
         column="bill_id",
-        values=(bill_id_map[bill_id] for bill_id in fallback_ranks),
+        values=bills_by_remote_id,
     ):
-        rank = stage_rank(row["version_label"], jurisdiction="us")
+        remote_id = row["bill_id"]
+        bill = bills_by_remote_id[remote_id]
+        rank = stage_rank(
+            row["version_label"], jurisdiction="us", origin_chamber=bill["chamber"]
+        )
         edition = (rank, row["fetched_at"] or "", row["id"])
-        bill_id = row["bill_id"]
-        if bill_id not in best or edition > best[bill_id]:
-            best[bill_id] = edition
+        if remote_id not in best or edition > best[remote_id]:
+            best[remote_id] = edition
 
     selected = {}
-    for bill_id, local_rank in fallback_ranks.items():
-        stored = best.get(bill_id_map[bill_id])
-        if stored and stored[0] > local_rank:
-            selected[bill_id] = stored[2]
+    for remote_id, bill in bills_by_remote_id.items():
+        stored = best.get(remote_id)
+        if stored and stored[0] > fallback_ranks[bill["id"]]:
+            selected[bill["id"]] = stored[2]
     bodies = {
         row["id"]: row
         for row in _remote_rows_by_in(
@@ -1337,12 +1340,14 @@ def _recover_higher_federal_editions(
         ], known_remote_sessions)
         # Bill numbers repeat each Congress. Require a session match before
         # using the bill ID map to look up stored federal text.
-        matched_ranks = {
-            r["id"]: fallback_ranks[r["id"]]
+        bills_by_remote_id = {
+            bill_id_map[r["id"]]: r
             for r in candidates
             if r["session_id"] in session_id_map
         }
-        higher_texts = _higher_stored_federal_texts(client, bill_id_map, matched_ranks)
+        higher_texts = _higher_stored_federal_texts(
+            client, bills_by_remote_id, fallback_ranks
+        )
         if not higher_texts:
             return {}
 

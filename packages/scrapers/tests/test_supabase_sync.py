@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import httpx
 import pytest
 
@@ -195,6 +198,26 @@ def test_remote_bill_ids_does_not_fall_back_to_ambiguous_bill_number(monkeypatch
     assert supabase_sync._remote_bill_ids(object(), rows) == {
         "local-bill-id": "local-bill-id"
     }
+
+
+def test_federal_fallback_ranks_by_origin_chamber() -> None:
+    # Include missing and unrecognized origins alongside both chambers.
+    with closing(sqlite3.connect(":memory:")) as local:
+        local.row_factory = sqlite3.Row
+        local.executescript("""
+            CREATE TABLE bills (id, jurisdiction, chamber, diffs);
+            INSERT INTO bills VALUES
+                ('hr1', 'us', 'lower', '{}'), ('s1', 'us', 'upper', '{}'),
+                ('missing', 'us', NULL, '{}'), ('unknown', 'us', 'unknown', '{}');
+            CREATE TABLE bill_texts (bill_id, version_label);
+            INSERT INTO bill_texts SELECT id, 'Reported in Senate' FROM bills;
+            INSERT INTO bill_texts SELECT id, 'Engrossed in House' FROM bills;
+        """)
+        bills = [dict(row, diffs={}) for row in local.execute("SELECT * FROM bills")]
+
+        ranks = supabase_sync._federal_fallback_ranks(local, bills)
+
+    assert ranks == {"hr1": 65, "s1": 60, "missing": 60, "unknown": 60}
 
 
 def test_remote_rows_by_in_orders_by_filter_column_not_id(monkeypatch) -> None:
