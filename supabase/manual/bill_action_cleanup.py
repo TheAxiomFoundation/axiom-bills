@@ -30,9 +30,11 @@ Before you start:
   Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
-  waits for a prepare under way, and refuses a cleanup prepared under other
-  rules. Run no step from another copy while it runs: a prepare that hasn't yet
-  read the cleanup's state goes on with its own code.
+  waits up to 5 seconds for a prepare under way, and refuses a cleanup prepared
+  under other rules. Run no step from another copy while it runs: a prepare that
+  hasn't yet read the cleanup's state goes on with its own code.
+- Run no vacuum full or cluster on bills.bill_actions until swap: either can move
+  rows past the copy or verify. Plain vacuum, autovacuum included, is safe.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the

@@ -145,10 +145,10 @@ create table if not exists bill_action_cleanup.verified (
 );
 
 -- A prepare under way read state first and holds that lock until it commits, so
--- this waits for it and then sees its row. A prepare from another copy that has
--- yet to read state when this takes the lock goes on with its own code once this
--- commits, so run no step from another copy while this file installs. No other
--- copy was ever released.
+-- this waits for it, up to the lock timeout above, and then sees its row. A
+-- prepare from another copy that has yet to read state when this takes the lock
+-- goes on with its own code once this commits, so run no step from another copy
+-- while this file installs. No other copy was ever released.
 lock table bill_action_cleanup.state in access exclusive mode;
 do $$
 begin
@@ -642,10 +642,11 @@ begin
   if not bill_action_cleanup.refuses_writes(new_table) then
     found := found || 'the new table no longer refuses writes, so it may differ from what verify read'::text;
   end if;
-  -- Only growth can hide rows. Vacuum may cut empty pages off the end at any time,
-  -- and moves no row. A rewrite during the copy, such as vacuum full, can move rows
-  -- to pages the copy has passed; verify then reads the whole table and counts
-  -- them missing.
+  -- Rows past the last page prepare counted are ones the copy never read. Plain
+  -- vacuum may cut empty pages off the end at any time, and moves no row. A rewrite
+  -- during the copy, such as vacuum full, can move rows to pages the copy has
+  -- passed. Verify counts their actions missing, unless another rewrite moves the
+  -- rows while it runs. So run no rewrite before swap.
   if pg_relation_size(old_table) / current_setting('block_size')::bigint > pages then
     found := found || 'the old table grew since prepare, so it may hold rows the copy never read'::text;
   end if;
