@@ -185,7 +185,10 @@ table in batches, verifies it against the old table and swaps it in.
 `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
 updates and deletes, so start no refresh in that time. A federal refresh that fails in that time can
 leave the next one's starting point past bills it never finished; the driver says how
-to catch up. Cleanup
+to note that starting point first and pass it back afterwards. The cleanup's checks
+assume one cleanup at a time and no other change to the tables while it runs.
+`finish` takes the id `prepare` prints, so a retried `finish` can't end a later
+cleanup. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions in UTC and at least 3 Maryland
 bills hold a row at that exact time, and the row that stays takes the earliest

@@ -7,22 +7,27 @@ on: each resumes, or reports what already ran. A swap-back that already ran
 prints the rebuild statements again. prepare and swap refuse a second run, so
 if one stops without a reply, check that pg_stat_activity no longer shows its
 query, then run status: its prepared or swapped field says whether the step
-committed. finish drops the cleanup's schema in its own transaction, so if it
-stops without a reply, rerun it: it runs again if the first one never
-committed, and fails because the cleanup's functions are gone if it did.
-install and every
-cleanup function that changes anything refuse an isolation level other than
-read committed; status and problems only read. bill_action_cleanup.sql explains the
-steps and how to reverse them.
+committed. prepare prints the cleanup's id, which status shows as cleanup.
+finish needs it, so a finish retried after a lost reply can't end a later
+cleanup. finish drops the cleanup's schema in its own transaction, so if it
+stops without a reply, rerun it with the same id: it runs again if the first
+one never committed, and fails because the cleanup's functions are gone if it
+did. install and every cleanup function that changes anything refuse an
+isolation level other than read committed; status and problems only read.
+bill_action_cleanup.sql explains the steps and how to reverse them. Its checks
+assume one cleanup at a time and no other change to the tables or the
+cleanup's schema while it runs.
 
 Before you start:
 - Right before prepare, disable each refresh workflow that is enabled, then
-  confirm that neither has a run left. A disabled workflow starts no new run,
-  so two empty lists settle it:
+  confirm that neither has a run left. A disabled workflow starts no new run.
+  Each loop asks GitHub for every run of one workflow in each unfinished
+  status, so go on only when both print nothing: any line names a run that may
+  still write, or a status the check couldn't read.
     gh workflow disable refresh-federal-bills.yml -R TheAxiomFoundation/axiom-bills
     gh workflow disable refresh-state-bills.yml -R TheAxiomFoundation/axiom-bills
-    gh run list -R TheAxiomFoundation/axiom-bills -w refresh-federal-bills.yml -L 20 --json status,databaseId -q '.[] | select(.status != "completed")'
-    gh run list -R TheAxiomFoundation/axiom-bills -w refresh-state-bills.yml -L 20 --json status,databaseId -q '.[] | select(.status != "completed")'
+    for s in requested queued pending waiting in_progress; do gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-federal-bills.yml/runs?status=$s&per_page=100" -q '.workflow_runs[] | [.id, .status] | @tsv' || echo "could not list $s runs"; done
+    for s in requested queued pending waiting in_progress; do gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-state-bills.yml/runs?status=$s&per_page=100" -q '.workflow_runs[] | [.id, .status] | @tsv' || echo "could not list $s runs"; done
   Enable only the workflows you disabled, and only after finish or abort.
   Until then bills.bill_actions refuses inserts, updates and deletes, deletions
   that cascade from bills included. A refresh fails at its first new or changed
@@ -30,22 +35,27 @@ Before you start:
   swap-back returns it as it was.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
-- If a federal refresh runs anyway before finish or abort, it can move the
-  default starting point, the newest last_scraped_at (issue #95), past bills
-  whose actions, versions and texts it never stored. After finish or abort, run
-  the federal workflow with full_refresh=true and no limit once for each
-  Congress any such run covered, naming it with congress: the default
-  Congress follows the calendar year, so it changes on 1 January. A full
-  refresh ignores that starting point.
-  State refreshes keep none: a rerun stores what the source still shows, but
-  not a Maryland status or Oregon location the source has since replaced.
+- Right before prepare, note where a federal refresh starts unless given
+  since: the newest last_scraped_at among federal bills (issue #95).
+    select max(last_scraped_at) from bills.bills where jurisdiction = 'us';
+  Run it again after finish or abort. A different answer means a federal
+  refresh ran during the cleanup, and it may have moved that starting point
+  past bills whose actions, versions and texts it never stored. Then pass the
+  value you noted as since to the next federal runs: one with no congress, for
+  the default Congress, and one naming each other Congress such a refresh
+  covered. The default Congress follows the calendar year, so it changes on 1
+  January. Only the workflow's last step, sync-supabase, writes bills, so a run
+  stopped earlier, by the workflow's 60-minute limit for instance, moves no
+  starting point. This doesn't promise a catch-up the limit allows; issue #95
+  tracks the starting point itself.
+  State refreshes keep no starting point: a rerun stores what the source still
+  shows, but not a Maryland status or Oregon location the source has since
+  replaced.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
   refuses while a copy of the file with other rules is installed: finish or
-  reverse that cleanup as the notes of the checkout that installed it say, run
-  drop schema if exists bill_action_cleanup cascade, then install this one.
-  Never install an older copy over a newer one: copies older than the
-  schema-comment rule don't check it.
+  abort that cleanup with the checkout that installed it, and remove that copy
+  as its notes say, then install this one.
 - Run no vacuum full or cluster on bills.bill_actions until swap: swap refuses
   after either, so you would have to abort and start again. Plain vacuum,
   autovacuum included, is safe.
@@ -56,13 +66,14 @@ environment), from the repository root:
 
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> install
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> prepare
+    # Keep the cleanup id it prints: finish needs it.
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> copy --pause 1
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> build
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> verify --pause 1
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> problems
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap
     # Look at some bill pages, then:
-    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> finish
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> finish --cleanup <id>
 
 To go back before swap:
 
@@ -95,6 +106,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -240,6 +252,7 @@ def run_step(
     pause: float = 0,
     max_batches: int | None = None,
     retries: int = 5,
+    cleanup: str | None = None,
     say: Callable[[str], None] = print,
 ) -> dict | list:
     if step == "install":
@@ -248,7 +261,9 @@ def run_step(
     if step == "status":
         return database.call("select bill_action_cleanup.status()")
     if step == "prepare":
-        return database.call("select bill_action_cleanup.prepare()")
+        status = database.call("select bill_action_cleanup.prepare()")
+        say(f"cleanup id {status['cleanup']}: finish needs it")
+        return status
     if step == "copy":
         return _walk(database, function="copy_batch", through="copied_through", pages=pages,
                      pause=pause, max_batches=max_batches, retries=retries, say=say)
@@ -283,7 +298,9 @@ def run_step(
         say(DROP_STAGING_SCHEMAS)
         return status
     if step == "finish":
-        return database.call("select bill_action_cleanup.finish()")
+        if not cleanup:
+            raise ValueError("finish needs --cleanup, the id prepare printed")
+        return database.call(f"select bill_action_cleanup.finish('{uuid.UUID(cleanup)}'::uuid)")
     raise ValueError(f"unknown step {step}")
 
 
@@ -297,6 +314,7 @@ def main() -> None:
     parser.add_argument("--pages", type=int, default=1000, help="heap pages per batch")
     parser.add_argument("--pause", type=float, default=0, help="seconds to wait between batches")
     parser.add_argument("--max-batches", type=int, help="stop after this many batches")
+    parser.add_argument("--cleanup", help="the cleanup's id, which prepare and status print; finish needs it")
     args = parser.parse_args()
     if args.ref:
         token = os.environ.get("SUPABASE_ACCESS_TOKEN")
@@ -305,7 +323,8 @@ def main() -> None:
         database: Database = ManagementApi(args.ref, token)
     else:
         database = Psql(args.url)
-    result = run_step(database, args.step, pages=args.pages, pause=args.pause, max_batches=args.max_batches)
+    result = run_step(database, args.step, pages=args.pages, pause=args.pause, max_batches=args.max_batches,
+                      cleanup=args.cleanup)
     print(json.dumps(result, indent=2))
 
 

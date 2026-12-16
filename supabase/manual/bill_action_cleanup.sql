@@ -33,8 +33,10 @@
 --              table out of the bills schema and the new one in, in one
 --              transaction.
 --   finish     Drops the old table, lifts the write block and drops this file's
---              schema, in one transaction. Only this step can't be undone from
---              here. Run it once the bill pages look right.
+--              schema with anything built on it, in one transaction. It takes
+--              the id prepare returned, so a retried finish can't end a later
+--              cleanup. Only this step can't be undone from here. Run it once
+--              the bill pages look right.
 --
 -- Triggers on bills.bill_actions refuse inserts, updates, deletes and truncates
 -- from prepare until finish or abort, and on the new table from the end of build,
@@ -42,6 +44,11 @@
 -- while prepare drops the unique index and while swap or swap-back moves the
 -- tables. A refresh in that time fails at its
 -- first new or changed action, after writing other tables, so start none.
+
+-- The checks assume one cleanup at a time, from install to finish or abort, and
+-- no change but the steps' own to either table's columns, grants, policies or
+-- triggers, or to this file's schema. They catch such a change that lasts until
+-- swap, not one made and reversed before it.
 --
 -- What each kept row holds:
 -- - Its action: bill, moment and text. An action's copies share these.
@@ -109,15 +116,13 @@ revoke all on schema bill_action_cleanup from public;
 -- Change the name whenever a step would treat a stored row or a write differently,
 -- or a working table or what prepare stores changes. A copy with other rules may
 -- lack what these steps need, so this file installs only over its own rules.
--- Copies older than this rule don't check the comment: never install one over
--- a newer copy.
 do $$
 declare
-  rules constant text := 'utc-snapshot-minutes-2026-12-16';
+  rules constant text := 'finish-by-id-2026-12-16';
 begin
   if to_regclass('bill_action_cleanup.state') is not null
      and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
-    raise exception 'a copy of this file with other rules is installed: finish or reverse its cleanup as the notes of the checkout that installed it say, run "drop schema if exists bill_action_cleanup cascade", then install this file';
+    raise exception 'a copy of this file with other rules is installed: finish or abort its cleanup with the checkout that installed it, and remove that copy as its notes say, then install this file';
   end if;
   execute format('comment on schema bill_action_cleanup is %L', rules);
 end
@@ -129,6 +134,8 @@ revoke all on schema bill_action_cleanup_old from public;
 
 create table if not exists bill_action_cleanup.state (
   only_row boolean primary key default true check (only_row),
+  -- Names this cleanup, so finish can tell it from a later one.
+  cleanup_id uuid not null default gen_random_uuid(),
   heap_pages bigint not null,
   -- The old table's file, which every rewrite replaces.
   heap_file oid not null,
@@ -248,7 +255,7 @@ language sql stable as $$
                          'normalized_status', 'source_url', 'fingerprint', 'ingested_at')
 $$;
 
--- A table's grants, in a fixed order.
+-- A table's table-level grants, in a fixed order. Column grants aren't compared.
 create or replace function bill_action_cleanup.grants(target oid) returns text[]
 language sql stable as $$
   select array_agg(item::text order by item::text) from pg_class c, unnest(c.relacl) item where c.oid = $1
@@ -291,6 +298,7 @@ create or replace function bill_action_cleanup.status() returns jsonb
 language sql stable as $$
   select jsonb_build_object(
     'prepared', exists (select from bill_action_cleanup.state),
+    'cleanup', (select cleanup_id from bill_action_cleanup.state),
     'heap_pages', (select heap_pages from bill_action_cleanup.state),
     'copied_through', (select coalesce(max(next_page), 0) from bill_action_cleanup.copied),
     'rows_read', (select coalesce(sum(rows_read), 0) from bill_action_cleanup.copied),
@@ -321,6 +329,8 @@ declare
 begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
+  -- Like every step that changes the state, before it touches either table.
+  lock table bill_action_cleanup.state in exclusive mode;
   if exists (select from bill_action_cleanup.state) then
     raise exception 'prepare already ran';
   end if;
@@ -392,9 +402,10 @@ set enable_bitmapscan = off
 as $$
 begin
   perform bill_action_cleanup.require_read_committed();
-  -- abort and every other step that changes the state lock it in exclusive mode,
-  -- which waits for this lock. So a batch that passed its checks writes before
-  -- an abort can clear the cleanup, and no batch writes into a later one.
+  -- Every step that changes the state, prepare and abort included, first locks
+  -- it in exclusive mode, which waits for this lock. So a batch that passed its
+  -- checks writes before an abort can clear the cleanup, and no batch writes
+  -- into a later one.
   lock table bill_action_cleanup.state in row share mode;
   if not exists (select from bill_action_cleanup.state) then
     raise exception 'run prepare first';
@@ -618,9 +629,10 @@ set enable_bitmapscan = off
 as $$
 begin
   perform bill_action_cleanup.require_read_committed();
-  -- abort and every other step that changes the state lock it in exclusive mode,
-  -- which waits for this lock. So a batch that passed its checks writes before
-  -- an abort can clear the cleanup, and no batch writes into a later one.
+  -- Every step that changes the state, prepare and abort included, first locks
+  -- it in exclusive mode, which waits for this lock. So a batch that passed its
+  -- checks writes before an abort can clear the cleanup, and no batch writes
+  -- into a later one.
   lock table bill_action_cleanup.state in row share mode;
   if (select built_at from bill_action_cleanup.state) is null then
     raise exception 'run build first';
@@ -699,14 +711,14 @@ begin
     found := found || 'verify has not reached the last page'::text;
   end if;
   -- Each batch starts where the last one ended, so the ranges run from page 0
-  -- with no gap. A gap means pages that were never read.
+  -- end to end. A gap means pages that were never read, an overlap pages read twice.
   if exists (select from (select first_page, lag(next_page, 1, 0::bigint) over (order by first_page) as previous
                             from bill_action_cleanup.copied) c where c.first_page <> c.previous) then
-    found := found || 'the copy skipped pages: its batches leave a gap'::text;
+    found := found || 'the copy''s batches leave a gap or overlap'::text;
   end if;
   if exists (select from (select first_page, lag(next_page, 1, 0::bigint) over (order by first_page) as previous
                             from bill_action_cleanup.verified) v where v.first_page <> v.previous) then
-    found := found || 'verify skipped pages: its batches leave a gap'::text;
+    found := found || 'verify''s batches leave a gap or overlap'::text;
   end if;
   if (select coalesce(sum(rows_missing), 0) from bill_action_cleanup.verified) > 0 then
     found := found || format('verify found %s rows with no action in the new table',
@@ -741,21 +753,24 @@ begin
     found := found || format('foreign keys reference the old table: %s', extra);
   end if;
 
-  -- The columns: same names, order, types, nullability and defaults.
+  -- The columns: same names, order, types, nullability and defaults. Position
+  -- counts live columns, since a dropped one keeps its number on the old table.
   select string_agg(x, '; ') into extra from (
     select coalesce(o.c, n.c) as x from (
-      select a.attnum, a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+      select row_number() over (order by a.attnum) as position,
+             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
                || case when a.attnotnull then ' not null' else '' end
                || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
         from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
        where a.attrelid = old_table and a.attnum > 0 and not a.attisdropped
     ) o full join (
-      select a.attnum, a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+      select row_number() over (order by a.attnum) as position,
+             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
                || case when a.attnotnull then ' not null' else '' end
                || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
         from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
        where a.attrelid = new_table and a.attnum > 0 and not a.attisdropped
-    ) n using (attnum)
+    ) n using (position)
     where o.c is distinct from n.c
   ) differing;
   if extra is not null then
@@ -834,7 +849,7 @@ begin
     found := found || format('missing or invalid keys on the new table: %s', extra);
   end if;
 
-  -- Who can read it, and through what.
+  -- Who can read it, and through what. Grants here are table-level ones.
   if (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = old_table)
      is distinct from
      (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = new_table) then
@@ -967,8 +982,9 @@ begin
 end
 $$;
 
--- The one step this file can't undo.
-create or replace function bill_action_cleanup.finish() returns jsonb
+-- The one step this file can't undo. It takes the id prepare returned, so a
+-- request retried after a lost reply can't finish a later cleanup.
+create or replace function bill_action_cleanup.finish(cleanup uuid) returns jsonb
 language plpgsql as $$
 declare
   kept bigint;
@@ -976,6 +992,9 @@ begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
   lock table bill_action_cleanup.state in exclusive mode;
+  if not exists (select from bill_action_cleanup.state where cleanup_id = cleanup) then
+    raise exception 'not finishing: no cleanup has id %; status shows the current one', cleanup;
+  end if;
   if (select swapped_at from bill_action_cleanup.state) is null then
     raise exception 'swap has not run';
   end if;
@@ -987,6 +1006,7 @@ begin
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
   -- In this same transaction: a separate request to drop the schema could
   -- arrive after the next install, and take that cleanup's write block with it.
+  -- The cascade also drops anything built on this schema's tables or functions.
   drop schema bill_action_cleanup cascade;
   return jsonb_build_object('rows_now', kept);
 end
