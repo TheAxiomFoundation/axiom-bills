@@ -5,34 +5,40 @@ Each command does one step and prints where things stand. A stop at any point
 loses nothing. Rerun install, copy, build, verify, swap-back or abort to carry
 on: each resumes, or reports what already ran. A swap-back that already ran
 prints the rebuild statements again. prepare and swap refuse a second run, so
-if one stops without a reply, run status: its prepared or swapped field says
-whether the step committed. A rerun of finish reports the row count again
+if one stops without a reply, check that pg_stat_activity no longer shows its
+query, then run status: its prepared or swapped field says whether the step
+committed. A rerun of finish reports the row count again
 until the driver drops the cleanup's schema; after that it fails because the
-cleanup's functions are gone, which means finish completed. Every cleanup
-function that changes anything refuses an isolation level other than read
-committed; status and problems only read. bill_action_cleanup.sql explains the
+cleanup's functions are gone, which means finish completed. install and every
+cleanup function that changes anything refuse an isolation level other than
+read committed; status and problems only read. bill_action_cleanup.sql explains the
 steps and how to reverse them.
 
 Before you start:
-- Confirm no refresh is running, and start none until finish or abort:
+- Confirm no refresh is running or queued, and dispatch none until finish or
+  abort:
     gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
-  Until then bills.bill_actions refuses every write, deletions that cascade
-  from bills included, while reads carry on. A refresh fails at its first new
-  or changed action, after writing other tables. The old table's rows never change, so
+    gh run list --repo TheAxiomFoundation/axiom-bills --status queued
+  Until then bills.bill_actions refuses inserts, updates and deletes, deletions
+  that cascade from bills included. A refresh fails at its first new or changed
+  action, after writing other tables. The old table's rows never change, so
   swap-back returns it as it was.
-- If a federal refresh does fail that way, start the next one where the failed
-  one started or earlier, with the same congress and no limit: pass the time
-  from its "Refresh since" log line as since, or set full_refresh=true. Rerun a
-  bills= backfill with the same bills and congress. By default a refresh starts at the newest
-  last_scraped_at in bills, which the failed one moved past bills whose
-  actions, versions and texts it never stored. State refreshes keep no such
-  starting point: a rerun stores what the source still shows, but not a
+- Confirm in Studio's Backups page that a backup exists from after the last
+  refresh: only a backup can undo finish.
+- Note the newest last_scraped_at of the federal bills (jurisdiction us)
+  before prepare. A default federal refresh starts there, and any federal run
+  before finish or abort, a bills= backfill included (see issue #95), moves it
+  past bills whose actions, versions and texts it never stored. If one runs,
+  start the next default refresh with the noted time as since, the same
+  congress and no limit, and rerun any bills= backfill with the same bills and
+  congress. State refreshes keep no such starting point: a rerun stores what the source still shows, but not a
   Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
-  refuses while a copy of the file with other rules is installed. Then end any
-  cleanup with that copy's own steps, drop schema bill_action_cleanup and
-  install this one.
+  refuses while a copy of the file with other rules is installed: finish or
+  reverse that cleanup as the notes of the checkout that installed it say, run
+  drop schema bill_action_cleanup cascade, then install this one. Never install
+  an older copy over a newer one: older copies don't check.
 - Run no vacuum full or cluster on bills.bill_actions until swap: swap refuses
   after either, so you would have to abort and start again. Plain vacuum,
   autovacuum included, is safe.
@@ -91,7 +97,8 @@ REBUILD_UNIQUE_INDEX = """\
 -- Run these over a direct connection, one at a time, before any sync writes.
 -- If an earlier attempt stopped partway: when the index exists but is invalid,
 -- first run drop index concurrently bills.bill_actions_bill_id_fingerprint_key;
--- when it is valid, run only the alter table statement.
+-- when it is valid, run only the alter table statement; when the constraint
+-- already exists, the key is back, so run abort.
 set statement_timeout = 0;
 create unique index concurrently bill_actions_bill_id_fingerprint_key
   on bills.bill_actions (bill_id, fingerprint);

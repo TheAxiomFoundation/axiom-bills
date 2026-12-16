@@ -168,8 +168,7 @@ CI runs them on `postgres:17`.
 Earlier refreshes could store another copy of an action already in Supabase,
 because the action fingerprint hashed a new local bill ID on each run. Sync now
 names an action by its moment and text (`a1:`), or by its text alone (`u1:`)
-when its scraper marks it undated, because the source gives it no date of its
-own. An unchanged repeat sync writes no action rows. An undated action updates only a `u1:` row, and any stored row with
+when its scraper marks it undated. An unchanged repeat sync writes no action rows. An undated action updates only a `u1:` row, and any stored row with
 its text counts as present. Sync refuses a local SQLite file that still holds
 the older fingerprints: delete it and scrape again (`make reset-db` deletes and
 remigrates `db/axiom_bills.sqlite`).
@@ -183,14 +182,14 @@ refreshes stored keep their identities.
 bill, instant and text, and Maryland's snapshot copies. It builds a replacement
 table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.sql` explains each step and how to reverse it. From
-`prepare` until `finish` or `abort`, `bills.bill_actions` refuses every write,
-so start no refresh in that time. A federal refresh that fails then leaves the
+`prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
+updates and deletes, so start no refresh in that time. A federal refresh that fails then leaves the
 next one's starting point past bills it never finished; the driver says where
 to restart it. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
-bills hold a row at that exact time, and a collapsed row takes the earliest date
-among the rows it replaces. The rule assumes what this repository's one-bill
+bills hold a row at that exact time, and the row that stays takes the earliest
+date among the rows it replaces and its own. The rule assumes what this repository's one-bill
 Maryland fixture can't show: that `StatusCurrentAsOf` is one time for the whole
 file, and that milestone times carry only dates or whole minutes. A row whose
 event already has a stored row under that time and text's valid `a1:`
@@ -201,8 +200,8 @@ that older refreshes stored at different times, such as actions dated with the
 refresh's clock or Oregon locations dated by a record's modified time, stay.
 Which copy's metadata a kept row takes can depend on the batch size. `prepare`
 lists Maryland's bills once, so correcting a bill's jurisdiction later doesn't
-change that cleanup. Every cleanup function that changes anything refuses to run
-at an isolation level other than read committed; `status` and `problems` only
+change that cleanup. `install` and every cleanup function that changes anything
+refuse to run at an isolation level other than read committed; `status` and `problems` only
 read. `install` refuses while a copy of the file with other rules is installed.
 Run no `vacuum full` or `cluster` on
 `bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is

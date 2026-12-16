@@ -11,7 +11,7 @@
 --
 -- The steps:
 --
---   prepare    Blocks all writes to the old table and drops its unique index on
+--   prepare    Blocks writes to the old table and drops its unique index on
 --              (bill_id, fingerprint) to free its disk space. It keeps the
 --              bill page's idx_actions_bill_occurred index for reads and the
 --              event key if already installed. Creates
@@ -23,7 +23,7 @@
 --              a rerun picks up where it stopped.
 --   build      Adds the remaining indexes and the foreign key to the new table,
 --              one statement each, collapses Maryland's snapshot actions, one
---              snapshot time per call, and blocks all writes to the new table.
+--              snapshot time per call, and blocks writes to the new table.
 --   verify     Reads the old table again and checks that every row has its action
 --              in the new table, by date, text and identity scheme. It counts
 --              any row it can't find in rows_missing, and swap refuses while
@@ -35,17 +35,20 @@
 --   finish     Drops the old table and lifts the write block. Only this step can't
 --              be undone from here. Run it once the bill pages look right.
 --
--- bills.bill_actions refuses every write from prepare until finish or abort, and
--- the new table from the end of build, so both tables stay as verify read them.
--- Reads carry on throughout. A refresh in that time fails at its first new or
--- changed action, after writing other tables, so start none.
+-- Triggers on bills.bill_actions refuse inserts, updates, deletes and truncates
+-- from prepare until finish or abort, and on the new table from the end of build,
+-- so both tables stay as verify read them. Reads carry on, though they wait
+-- while swap or swap-back moves the tables. A refresh in that time fails at its
+-- first new or changed action, after writing other tables, so start none.
 --
 -- What each kept row holds:
 -- - Its action: bill, moment and text. An action's copies share these.
 -- - ingested_at: the earliest copy's, so it still says when we first stored it.
--- - chamber, normalized_status, source_url: those of a copy in the last batch that
---   holds one: within that batch the latest ingest, then the later heap place. A
---   later sync updates these
+-- - chamber, normalized_status, source_url: among an action's copies, those of a
+--   copy in the last batch that holds one: within that batch the latest ingest,
+--   then the later heap place. A folded Maryland snapshot row keeps those of its
+--   bill's undated row of that text, or else of its latest snapshot. A later sync
+--   updates these
 --   fields when the source values change, except on a dated row whose action
 --   the scrapers now leave undated, such as a Delaware row dated with the
 --   refresh's clock or an Oregon location dated by its record's ModifiedDate:
@@ -72,18 +75,29 @@
 -- verify checks against the same times. Prepare lists Maryland's bills once, and
 -- every step goes by that list. A dated row that fails the test keeps its exact
 -- time and text. A stored u1 row that stays undated absorbs the
--- snapshots of its text and takes the earliest of their dates.
+-- snapshots of its text and takes the earliest of its own date and theirs.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
---   write block. The old table then needs its unique index back before any sync
---   can write. Run the statements printed by abort over a direct connection.
+--   write block. The old table then needs its unique index back before a sync
+--   can write actions again. Run the statements printed by abort over a direct connection.
 -- - After swap, before finish: bill_action_cleanup.py swap-back moves the old
 --   table back as it was. Rebuild the original fingerprint key, then run abort
 --   to drop the new table and lift the write block.
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
+-- Check here as require_read_committed() does below, which a first install
+-- hasn't created yet. An older snapshot could miss the comment that another
+-- session's install of this same file just wrote, and refuse it.
+do $$
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception 'run this step at read committed isolation, not %',
+      current_setting('transaction_isolation');
+  end if;
+end
+$$;
 set local lock_timeout = '5s';
 
 create schema if not exists bill_action_cleanup;
@@ -92,13 +106,15 @@ revoke all on schema bill_action_cleanup from public;
 -- Change the name whenever a step would treat a stored row or a write differently,
 -- or a working table or what prepare stores changes. A copy with other rules may
 -- lack what these steps need, so this file installs only over its own rules.
+-- Copies older than this rule don't check the comment: never install one over
+-- a newer copy.
 do $$
 declare
   rules constant text := 'maryland-listed-at-prepare-2026-12-16';
 begin
   if to_regclass('bill_action_cleanup.state') is not null
      and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
-    raise exception 'a copy of this file with other rules is installed: end any cleanup with that copy''s own steps (abort, swap-back then abort, or finish), run "drop schema bill_action_cleanup cascade", then install this file';
+    raise exception 'a copy of this file with other rules is installed: finish or reverse its cleanup as the notes of the checkout that installed it say, run "drop schema bill_action_cleanup cascade", then install this file';
   end if;
   execute format('comment on schema bill_action_cleanup is %L', rules);
 end
@@ -371,7 +387,7 @@ begin
      where r.occurred_at <> date_trunc('minute', r.occurred_at)
        and (select true from bill_action_cleanup.maryland_bills b where b.bill_id = r.bill_id)
   ), maryland as (
-    -- dated_by_source reads every stored copy of an event. So each batch calls it
+    -- dated_by_source may read every stored copy of an event. So each batch calls it
     -- once per Maryland event: called on raw, it would run for every copy in the
     -- batch, other states' included.
     insert into bill_action_cleanup.maryland_times (occurred_at, bill_id)

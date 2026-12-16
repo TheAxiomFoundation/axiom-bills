@@ -16,9 +16,10 @@ They check that:
   counts or folds;
 - a stop anywhere loses nothing, and a batch out of order fails;
 - the driver reads each kind of reply the real Management API gives;
-- bills.bill_actions refuses every write from prepare until finish or abort, and
-  the new table from the end of build, while API roles read the same actions as
-  before and can't reach the cleanup's schemas;
+- bills.bill_actions refuses inserts, updates, deletes and truncates from
+  prepare until finish or abort, and the new table from the end of build, while
+  API roles read the same actions as before and can't reach the cleanup's
+  schemas;
 - after the swap, the table's columns, constraints, indexes, policies and grants
   match what it held before prepare, plus the event key;
 - swap refuses a new table or an old table that doesn't match, naming the problem;
@@ -977,7 +978,7 @@ def test_install_refuses_over_an_earlier_copy_until_its_schema_is_dropped(old_ta
     _assert_matches_the_model(old_table, copies, ids, places)
 
 
-def test_install_refuses_over_other_rules_while_one_of_their_steps_runs(old_table) -> None:
+def test_install_refuses_over_other_rules_while_one_of_their_steps_runs(old_table, monkeypatch) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     old_table.database.run("comment on schema bill_action_cleanup is 'other rules'")
@@ -990,8 +991,12 @@ def test_install_refuses_over_other_rules_while_one_of_their_steps_runs(old_tabl
     with _open_psql(old_table.database) as step:
         assert step.ask(
             "begin; lock table bill_action_cleanup.state in access exclusive mode; select 'locked';") == "locked"
+        # An install that went ahead would wait on the lock to read status,
+        # while the lock waits for the test: this ends it in a minute.
+        monkeypatch.setenv("PGOPTIONS", "-c statement_timeout=60s")
         with pytest.raises(RuntimeError, match=OTHER_RULES):
             old_table.step("install")
+        monkeypatch.delenv("PGOPTIONS")
 
     assert old_table.database.run(functions) == before
     assert old_table.step("status") == status
@@ -1814,18 +1819,31 @@ def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_ta
               in access exclusive mode;
             select 'locked';
         """) == "locked"
-        for call in CHANGES:
+        for sql in (driver.SQL_FILE.read_text(encoding="utf-8"),
+                    *(f"select bill_action_cleanup.{call}" for call in CHANGES)):
             with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
                 old_table.database.run(f"""
                     set role {OWNER};
                     set lock_timeout = '1s';
                     set default_transaction_isolation = '{isolation}';
-                    select bill_action_cleanup.{call};
+                    {sql};
                 """)
 
     assert old_table.step("status") == status
     assert _rows_exactly(old_table.database) == rows
     old_table.step("swap")
+
+
+@STRICTER
+def test_a_first_install_at_a_stricter_isolation_leaves_nothing(old_table, isolation) -> None:
+    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
+        old_table.database.run(f"""
+            set role {OWNER};
+            set default_transaction_isolation = '{isolation}';
+            {driver.SQL_FILE.read_text(encoding="utf-8")}
+        """)
+
+    assert old_table.database.run("select count(*) from pg_namespace where nspname like 'bill_action_cleanup%'") == "0"
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:
