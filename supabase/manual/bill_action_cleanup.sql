@@ -95,8 +95,9 @@ begin
 end
 $$;
 set local lock_timeout = '5s';
--- Every other step waits while this holds the lock on state below, so a client
--- that stalls partway loses its session.
+-- Steps that read state block or time out while this holds the lock on it below,
+-- so the server ends this session once it sits idle partway for 5 seconds. That
+-- doesn't bound a statement that keeps running.
 set local idle_in_transaction_session_timeout = '5s';
 
 create schema if not exists bill_action_cleanup;

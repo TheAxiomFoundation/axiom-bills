@@ -956,13 +956,17 @@ def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table)
     assert "prepared under other rules is active" in str(outcome[0])
 
 
-def test_an_install_that_stalls_holding_its_lock_soon_lets_other_steps_go_on(old_table) -> None:
+def test_an_install_idle_while_it_holds_its_lock_soon_lets_other_steps_go_on(old_table) -> None:
     old_table.step("install")
     lock = "lock table bill_action_cleanup.state in access exclusive mode;"
     before, _ = driver.SQL_FILE.read_text(encoding="utf-8").split(lock)
 
     with _open_psql(old_table.database) as installer:
-        assert installer.ask(f"{before}{lock} select 'locked';") == "locked"
+        # Without the reset, a server's own idle timeout could stand in for the file's.
+        assert installer.ask(
+            f"set idle_in_transaction_session_timeout = 0;\n{before}{lock}"
+            " show idle_in_transaction_session_timeout;"
+        ) == "5s"
         status = json.loads(old_table.database.run(
             "set lock_timeout = '30s'; select bill_action_cleanup.status()"))
 
