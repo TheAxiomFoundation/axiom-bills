@@ -33,8 +33,9 @@ Before you start:
   waits up to 5 seconds for a prepare under way, and refuses a cleanup prepared
   under other rules. Run no step from another copy while it runs: a prepare that
   hasn't yet read the cleanup's state goes on with its own code.
-- Run no vacuum full or cluster on bills.bill_actions until swap: either can move
-  rows past the copy or verify. Plain vacuum, autovacuum included, is safe.
+- Run no vacuum full or cluster on bills.bill_actions until swap: swap refuses
+  after either, so you would have to abort and start again. Plain vacuum,
+  autovacuum included, is safe.
 - Check available disk space in Studio's Compute and Disk page.
 
 On production, through the Management API (SUPABASE_ACCESS_TOKEN in the

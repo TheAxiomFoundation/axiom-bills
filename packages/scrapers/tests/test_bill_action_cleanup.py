@@ -946,8 +946,8 @@ def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table)
             installer.join(0.05)
         assert waiting, f"install didn't wait for the prepare: {outcome}"
         assert preparer.ask(
-            "insert into bill_action_cleanup.state (heap_pages, rules)"
-            f" values (1, '{EARLIER_RULES}'); commit; select 'done';"
+            "insert into bill_action_cleanup.state (heap_pages, heap_file, rules)"
+            f" values (1, 1, '{EARLIER_RULES}'); commit; select 'done';"
         ) == "done"
         installer.join(60)
 
@@ -1548,8 +1548,49 @@ def test_verify_finds_the_rows_a_rewrite_moved_behind_the_copy(old_table) -> Non
     old_table.step("build")
 
     assert old_table.step("verify")["rows_missing"] == 2
-    with pytest.raises(RuntimeError, match="not swapping: verify found 2 rows"):
+    with pytest.raises(RuntimeError, match="not swapping: .*verify found 2 rows"):
         old_table.step("swap")
+
+
+REWRITTEN = "the old table was rewritten since prepare, so the copy or verify may have missed rows"
+
+
+@pytest.mark.parametrize("rewrite", ["vacuum full bills.bill_actions",
+                                     "cluster bills.bill_actions using idx_actions_bill_occurred"])
+@pytest.mark.parametrize("before", ["copy", "build", "verify", "swap"])
+def test_swap_refuses_an_old_table_rewritten_since_prepare(old_table, before, rewrite) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[1], "Referred")])
+
+    for step in ("install", "prepare", "copy", "build", "verify"):
+        if step == before:
+            old_table.database.run(rewrite)
+        old_table.step(step)
+    if before == "swap":
+        old_table.database.run(rewrite)
+
+    assert old_table.step("problems") == [REWRITTEN]
+    with pytest.raises(RuntimeError, match="not swapping: the old table was rewritten"):
+        old_table.step("swap")
+
+
+def test_a_rewrite_that_reorders_rows_during_the_copy_cannot_pass(old_table) -> None:
+    """The copy skips the earliest copy of an action and reads another row twice,
+    so the counts agree and verify misses nothing."""
+    late, early = (Copy(OTHER, DAYS[0], "Introduced", hours_in=hours, url="https://example.test/a") for hours in (9, 1))
+    others = [Copy(OTHER, DAYS[0] - timedelta(days=day), f"Action {day}", hours_in=9, url="https://example.test/a")
+              for day in range(1, 60)]
+    _store(old_table.database, [late, *others, early])
+    old_table.step("install")
+    old_table.step("prepare")
+    old_table.step("copy", pages=_heap_pages(old_table.database) // 2, max_batches=1)
+
+    old_table.database.run("cluster bills.bill_actions using idx_actions_bill_occurred")
+    old_table.step("copy")
+    old_table.step("build")
+    status = old_table.step("verify")
+
+    assert (status["rows_read"], status["rows_verified"], status["rows_missing"]) == (61, 61, 0)
+    assert old_table.step("problems") == [REWRITTEN]
 
 
 def test_swap_refuses_while_the_copy_or_verify_stops_short(old_table) -> None:

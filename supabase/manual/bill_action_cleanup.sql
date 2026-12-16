@@ -110,6 +110,8 @@ revoke all on schema bill_action_cleanup_old from public;
 create table if not exists bill_action_cleanup.state (
   only_row boolean primary key default true check (only_row),
   heap_pages bigint not null,
+  -- The old table's file, which every rewrite replaces.
+  heap_file oid not null,
   prepared_at timestamptz not null default now(),
   -- The rules the cleanup was prepared under; see bill_action_cleanup.rules().
   rules text not null,
@@ -120,9 +122,10 @@ create table if not exists bill_action_cleanup.state (
 );
 
 -- Names the rules the steps apply. Change it whenever a step would treat a stored
--- row or a write differently: install refuses a cleanup prepared under other rules.
+-- row or a write differently, or needs something more from prepare: install
+-- refuses a cleanup prepared under other rules.
 create or replace function bill_action_cleanup.rules() returns text
-language sql immutable as $$ select 'frozen-until-finish-2026-12-15' $$;
+language sql immutable as $$ select 'frozen-until-finish-2026-12-16' $$;
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -339,8 +342,9 @@ begin
     alter table bill_action_cleanup.bill_actions enable row level security;
   end if;
 
-  insert into bill_action_cleanup.state (heap_pages, rules)
+  insert into bill_action_cleanup.state (heap_pages, heap_file, rules)
     values (pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint,
+            pg_relation_filenode('bills.bill_actions'),
             bill_action_cleanup.rules());
   return bill_action_cleanup.status();
 end
@@ -620,6 +624,7 @@ language plpgsql stable set search_path = pg_catalog as $$
 declare
   found text[] := '{}';
   pages bigint;
+  file oid;
   extra text;
   old_table constant oid := 'bills.bill_actions'::regclass;
   new_table constant oid := to_regclass('bill_action_cleanup.bill_actions');
@@ -627,7 +632,7 @@ begin
   if new_table is null then
     return array['the new table does not exist'];
   end if;
-  select heap_pages into pages from bill_action_cleanup.state;
+  select heap_pages, heap_file into pages, file from bill_action_cleanup.state;
   if (select built_at from bill_action_cleanup.state) is null then
     found := found || 'build has not run'::text;
   elsif exists (select from bill_action_cleanup.snapshot_times where rows_changed is null) then
@@ -642,13 +647,14 @@ begin
   if not bill_action_cleanup.refuses_writes(new_table) then
     found := found || 'the new table no longer refuses writes, so it may differ from what verify read'::text;
   end if;
-  -- Rows past the last page prepare counted are ones the copy never read. Plain
-  -- vacuum may cut empty pages off the end at any time, and moves no row. A rewrite
-  -- during the copy, such as vacuum full, can move rows to pages the copy has
-  -- passed. Verify counts their actions missing, unless another rewrite moves the
-  -- rows while it runs. So run no rewrite before swap.
+  -- The copy and verify read the old table by page. Growth adds pages they never
+  -- read, and a rewrite, such as vacuum full or cluster, moves rows between pages.
+  -- Plain vacuum may cut empty pages off the end at any time, and moves no row.
   if pg_relation_size(old_table) / current_setting('block_size')::bigint > pages then
     found := found || 'the old table grew since prepare, so it may hold rows the copy never read'::text;
+  end if;
+  if pg_relation_filenode(old_table) is distinct from file then
+    found := found || 'the old table was rewritten since prepare, so the copy or verify may have missed rows'::text;
   end if;
   if (select coalesce(max(next_page), 0) from bill_action_cleanup.copied) < pages then
     found := found || 'the copy has not reached the last page'::text;

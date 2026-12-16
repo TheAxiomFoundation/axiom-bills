@@ -206,8 +206,8 @@ isolation level other than read committed; `status` and `problems` only read.
 that another copy of the file prepared under other rules. Run no step from
 another copy while it runs: a `prepare` that hasn't yet read the cleanup's state
 goes on with its own code. Run no `vacuum full` or `cluster` on
-`bills.bill_actions` until `swap`: either can move rows past the copy or
-`verify`. Plain vacuum is safe.
+`bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is
+safe.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
 earlier groups have written. Run the cleanup before refreshing such a state.
