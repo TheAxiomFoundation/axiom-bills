@@ -916,8 +916,14 @@ def test_install_refuses_to_resume_a_cleanup_prepared_under_other_rules(old_tabl
 def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
-    waiting = ("select count(*) from pg_locks"
-               " where relation = 'bill_action_cleanup.state'::regclass and not granted")
+    # A weaker lock would pass the read below, and install would see an empty table.
+    waits = (
+        "select count(*) from pg_locks"
+        " where database = (select oid from pg_database where datname = current_database())"
+        " and relation = 'bill_action_cleanup.state'::regclass"
+        " and mode = 'AccessExclusiveLock' and not granted"
+    )
+    waiting = False
     outcome: list[BaseException | None] = []
 
     def install() -> None:
@@ -928,26 +934,39 @@ def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table)
             outcome.append(error)
 
     with _open_psql(old_table.database) as preparer:
-        # An earlier copy's prepare, done but not yet committed.
-        assert preparer.ask(
-            "begin; insert into bill_action_cleanup.state (heap_pages, rules)"
-            f" values (1, '{EARLIER_RULES}'); select 'open';"
-        ) == "open"
+        # An earlier copy's prepare, which has read state and not yet written its row.
+        assert preparer.ask("begin; select count(*) from bill_action_cleanup.state;") == "0"
         installer = Thread(target=install)
         installer.start()
         # Stops polling as soon as install waits, well inside its 5-second lock timeout.
         for _ in range(600):
-            if outcome or old_table.database.run(waiting) != "0":
+            waiting = old_table.database.run(waits) == "1"
+            if waiting or outcome:
                 break
             installer.join(0.05)
-        assert not outcome, "install finished without waiting for the prepare"
-        assert old_table.database.run(waiting) == "1"
-        assert preparer.ask("commit; select 'done';") == "done"
+        assert waiting, f"install didn't wait for the prepare: {outcome}"
+        assert preparer.ask(
+            "insert into bill_action_cleanup.state (heap_pages, rules)"
+            f" values (1, '{EARLIER_RULES}'); commit; select 'done';"
+        ) == "done"
         installer.join(60)
 
     assert len(outcome) == 1
     assert isinstance(outcome[0], RuntimeError)
     assert "prepared under other rules is active" in str(outcome[0])
+
+
+def test_an_install_that_stalls_holding_its_lock_soon_lets_other_steps_go_on(old_table) -> None:
+    old_table.step("install")
+    lock = "lock table bill_action_cleanup.state in access exclusive mode;"
+    before, _ = driver.SQL_FILE.read_text(encoding="utf-8").split(lock)
+
+    with _open_psql(old_table.database) as installer:
+        assert installer.ask(f"{before}{lock} select 'locked';") == "locked"
+        status = json.loads(old_table.database.run(
+            "set lock_timeout = '30s'; select bill_action_cleanup.status()"))
+
+    assert status["prepared"] is False
 
 
 def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:

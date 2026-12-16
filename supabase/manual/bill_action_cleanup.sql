@@ -95,6 +95,9 @@ begin
 end
 $$;
 set local lock_timeout = '5s';
+-- Every other step waits while this holds the lock on state below, so a client
+-- that stalls partway loses its session.
+set local idle_in_transaction_session_timeout = '5s';
 
 create schema if not exists bill_action_cleanup;
 revoke all on schema bill_action_cleanup from public;
@@ -141,10 +144,10 @@ create table if not exists bill_action_cleanup.verified (
 );
 
 -- A prepare under way read state first and holds that lock until it commits, so
--- this waits for it and then sees its row. One case is left: a prepare from
--- another copy, called just before this lock and yet to read state, goes on
--- with its own code once this commits. No other copy of this file was ever
--- released.
+-- this waits for it and then sees its row. A prepare from another copy that has
+-- yet to read state when this takes the lock goes on with its own code once this
+-- commits, so run no step from another copy while this file installs. No other
+-- copy was ever released.
 lock table bill_action_cleanup.state in access exclusive mode;
 do $$
 begin
