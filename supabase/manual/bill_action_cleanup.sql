@@ -80,7 +80,8 @@
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
 --   write block. The old table then needs its unique index back before a sync
---   can write actions again. Run the statements printed by abort over a direct connection.
+--   can insert actions again, so keep refreshes off until it is. Run the
+--   statements printed by abort over a direct connection.
 -- - After swap, before finish: bill_action_cleanup.py swap-back moves the old
 --   table back as it was. Rebuild the original fingerprint key, then run abort
 --   to drop the new table and lift the write block.
@@ -114,7 +115,7 @@ declare
 begin
   if to_regclass('bill_action_cleanup.state') is not null
      and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
-    raise exception 'a copy of this file with other rules is installed: finish or reverse its cleanup as the notes of the checkout that installed it say, run "drop schema bill_action_cleanup cascade", then install this file';
+    raise exception 'a copy of this file with other rules is installed: finish or reverse its cleanup as the notes of the checkout that installed it say, run "drop schema if exists bill_action_cleanup cascade", then install this file';
   end if;
   execute format('comment on schema bill_action_cleanup is %L', rules);
 end

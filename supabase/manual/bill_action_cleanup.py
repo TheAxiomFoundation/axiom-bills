@@ -15,30 +15,37 @@ read committed; status and problems only read. bill_action_cleanup.sql explains 
 steps and how to reverse them.
 
 Before you start:
-- Confirm no refresh is running or queued, and dispatch none until finish or
-  abort:
-    gh run list --repo TheAxiomFoundation/axiom-bills --status in_progress
-    gh run list --repo TheAxiomFoundation/axiom-bills --status queued
+- Right before prepare, disable each refresh workflow that is enabled, then
+  confirm that no refresh run is left. A disabled workflow starts no new run,
+  so one empty list settles it:
+    gh workflow disable "Refresh federal bills" --repo TheAxiomFoundation/axiom-bills
+    gh workflow disable "Refresh state bills" --repo TheAxiomFoundation/axiom-bills
+    gh run list --repo TheAxiomFoundation/axiom-bills --limit 100 \
+      --json status,workflowName,databaseId \
+      --jq '.[] | select(.status != "completed" and (.workflowName | startswith("Refresh")))'
+  Enable only the workflows you disabled, and only after finish or abort.
   Until then bills.bill_actions refuses inserts, updates and deletes, deletions
   that cascade from bills included. A refresh fails at its first new or changed
   action, after writing other tables. The old table's rows never change, so
   swap-back returns it as it was.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
-- Note the newest last_scraped_at of the federal bills (jurisdiction us)
-  before prepare. A default federal refresh starts there, and any federal run
-  before finish or abort, a bills= backfill included (see issue #95), moves it
-  past bills whose actions, versions and texts it never stored. If one runs,
-  start the next default refresh with the noted time as since, the same
-  congress and no limit, and rerun any bills= backfill with the same bills and
-  congress. State refreshes keep no such starting point: a rerun stores what the source still shows, but not a
-  Maryland status or Oregon location the source has since replaced.
+- If a federal refresh runs anyway before finish or abort, it can move the
+  default starting point, the newest last_scraped_at (issue #95), past bills
+  whose actions, versions and texts it never stored. After finish or abort, run
+  the federal workflow with full_refresh=true and no limit once for each
+  Congress any such run covered, naming it with congress: the default
+  Congress follows the calendar year, so it changes on 1 January. A full
+  refresh ignores that starting point.
+  State refreshes keep none: a rerun stores what the source still shows, but
+  not a Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
   refuses while a copy of the file with other rules is installed: finish or
   reverse that cleanup as the notes of the checkout that installed it say, run
-  drop schema bill_action_cleanup cascade, then install this one. Never install
-  an older copy over a newer one: older copies don't check.
+  drop schema if exists bill_action_cleanup cascade, then install this one.
+  Never install an older copy over a newer one: copies older than the
+  schema-comment rule don't check it.
 - Run no vacuum full or cluster on bills.bill_actions until swap: swap refuses
   after either, so you would have to abort and start again. Plain vacuum,
   autovacuum included, is safe.

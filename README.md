@@ -183,9 +183,9 @@ bill, instant and text, and Maryland's snapshot copies. It builds a replacement
 table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.sql` explains each step and how to reverse it. From
 `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
-updates and deletes, so start no refresh in that time. A federal refresh that fails then leaves the
-next one's starting point past bills it never finished; the driver says where
-to restart it. Cleanup
+updates and deletes, so start no refresh in that time. A federal refresh that fails in that time can
+leave the next one's starting point past bills it never finished; the driver says how
+to catch up. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
 and text when the row's time has seconds or fractions and at least 3 Maryland
 bills hold a row at that exact time, and the row that stays takes the earliest

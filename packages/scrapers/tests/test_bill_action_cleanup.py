@@ -1846,6 +1846,30 @@ def test_a_first_install_at_a_stricter_isolation_leaves_nothing(old_table, isola
     assert old_table.database.run("select count(*) from pg_namespace where nspname like 'bill_action_cleanup%'") == "0"
 
 
+@STRICTER
+def test_install_at_a_stricter_isolation_refuses_on_it_before_reading_the_rules(old_table, isolation) -> None:
+    # A stricter snapshot could miss the comment another session's install just
+    # wrote, so the isolation check has to come before the comment is read.
+    old_table.step("install")
+    old_table.database.run("comment on schema bill_action_cleanup is 'other rules'")
+    functions = (
+        "select string_agg(oid || ' ' || xmin, ', ' order by oid) from pg_proc"
+        " where pronamespace = 'bill_action_cleanup'::regnamespace"
+    )
+    before = old_table.database.run(functions)
+
+    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
+        old_table.database.run(f"""
+            set role {OWNER};
+            set default_transaction_isolation = '{isolation}';
+            {driver.SQL_FILE.read_text(encoding="utf-8")}
+        """)
+
+    assert old_table.database.run(functions) == before
+    assert old_table.database.run(
+        "select obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace')") == "other rules"
+
+
 def test_abort_refuses_after_the_swap(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
