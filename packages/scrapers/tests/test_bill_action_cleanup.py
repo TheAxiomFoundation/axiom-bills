@@ -882,6 +882,49 @@ def test_a_parser_dated_event_does_not_count_toward_a_snapshot_time(old_table) -
     assert {row["fingerprint"] for row in old_table.actions()} == {action_fingerprint(moment, text)}
 
 
+PASSED = "Passed by the General Assembly"
+CORRECTED = {
+    # Two Maryland bills share the time, so nothing folds. Counted as the batches
+    # read them, the corrected bills would make three.
+    "a time two Maryland bills share": [
+        Copy(MARYLAND, DAYS[0], PASSED, url="https://example.test/a",
+             fingerprint=action_fingerprint(DAYS[0], PASSED, undated=True)),
+        Copy(MARYLAND, STAMPS[0], PASSED, url="https://example.test/a"),
+        Copy(MARYLAND_B, STAMPS[0], PASSED, url="https://example.test/a"),
+    ],
+    "a time three Maryland bills share": _feed(STAMPS[0], PASSED, url="https://example.test/a"),
+}
+
+
+@pytest.mark.parametrize("before", ["the second batch", "build", "verify", "swap"])
+@pytest.mark.parametrize("name", CORRECTED)
+def test_a_corrected_jurisdiction_changes_nothing_once_prepare_has_run(old_table, name, before) -> None:
+    copies = [
+        *CORRECTED[name],
+        *[Copy(MARYLAND, DAYS[1], f"Action {i}", url="https://example.test/a") for i in range(20)],
+        Copy(OTHER, STAMPS[0], PASSED, url="https://example.test/a"),
+    ]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    half = _heap_pages(old_table.database) // 2
+    assert places[2][0] < half <= places[-1][0]
+    old_table.step("install")
+    old_table.step("prepare")
+    old_table.step("copy", pages=half, max_batches=1)
+
+    for step in ("the second batch", "build", "verify", "swap"):
+        if step == before:
+            old_table.database.run(
+                f"begin; update bills.bills set jurisdiction = 'zz' where id = '{MARYLAND_B}';"
+                f" update bills.bills set jurisdiction = 'us-md' where id = '{OTHER}'; commit")
+        if step == "the second batch":
+            old_table.step("copy", pages=half)
+        else:
+            old_table.step(step)
+
+    _assert_matches_the_model(old_table, copies, ids, places, pages=half)
+
+
 def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> None:
     moment = STAMPS[0]
     text = "Passed by the General Assembly"
@@ -898,79 +941,61 @@ def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> Non
     assert [row["fingerprint"] for row in old_table.actions()] == [dated]
 
 
-# The stamp e7e39898's copy of the cleanup wrote, before writes stayed blocked
-# until finish.
-EARLIER_RULES = "a1-dated-events-2026-12-08"
+# The state table of the last copy that left no rules in the schema's comment.
+EARLIER_INSTALL = """
+    create schema bill_action_cleanup;
+    create table bill_action_cleanup.state (
+      only_row boolean primary key default true check (only_row),
+      heap_pages bigint not null,
+      heap_file oid not null,
+      prepared_at timestamptz not null default now(),
+      rules text not null,
+      snapshots_found_at timestamptz,
+      built_at timestamptz,
+      swapped_at timestamptz,
+      rolled_back_at timestamptz
+    );
+"""
+OTHER_RULES = "a copy of this file with other rules is installed"
 
 
-@pytest.mark.parametrize("rules", [EARLIER_RULES, "an-earlier-rule-set"])
-def test_install_refuses_to_resume_a_cleanup_prepared_under_other_rules(old_table, rules) -> None:
+def test_install_refuses_over_an_earlier_copy_until_its_schema_is_dropped(old_table) -> None:
+    copies = [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    old_table.connection.run(EARLIER_INSTALL)
+
+    with pytest.raises(RuntimeError, match=OTHER_RULES):
+        old_table.step("install")
+    assert old_table.database.run(
+        "select string_agg(relname, ' ') from pg_class"
+        " where relnamespace = 'bill_action_cleanup'::regnamespace and relkind = 'r'") == "state"
+
+    old_table.database.run("drop schema bill_action_cleanup cascade")
+    old_table.through_verify()
+    old_table.step("swap")
+    _assert_matches_the_model(old_table, copies, ids, places)
+
+
+def test_install_refuses_over_other_rules_while_one_of_their_steps_runs(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
-    old_table.database.run(f"update bill_action_cleanup.state set rules = '{rules}'")
-
-    with pytest.raises(RuntimeError, match="prepared under other rules is active"):
-        old_table.step("install")
-
-
-def test_install_waits_for_a_prepare_under_way_then_refuses_its_rules(old_table) -> None:
-    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
-    old_table.step("install")
-    # A weaker lock would pass the read below, and install would see an empty table.
-    waits = (
-        "select count(*) from pg_locks"
-        " where database = (select oid from pg_database where datname = current_database())"
-        " and relation = 'bill_action_cleanup.state'::regclass"
-        " and mode = 'AccessExclusiveLock' and not granted"
+    old_table.database.run("comment on schema bill_action_cleanup is 'other rules'")
+    functions = (
+        "select string_agg(oid || ' ' || xmin, ', ' order by oid) from pg_proc"
+        " where pronamespace = 'bill_action_cleanup'::regnamespace"
     )
-    waiting = False
-    outcome: list[BaseException | None] = []
+    before, status = old_table.database.run(functions), old_table.step("status")
 
-    def install() -> None:
-        try:
+    with _open_psql(old_table.database) as step:
+        assert step.ask(
+            "begin; lock table bill_action_cleanup.state in access exclusive mode; select 'locked';") == "locked"
+        with pytest.raises(RuntimeError, match=OTHER_RULES):
             old_table.step("install")
-            outcome.append(None)
-        except BaseException as error:  # noqa: BLE001 - handed to the test thread
-            outcome.append(error)
 
-    with _open_psql(old_table.database) as preparer:
-        # An earlier copy's prepare, which has read state and not yet written its row.
-        assert preparer.ask("begin; select count(*) from bill_action_cleanup.state;") == "0"
-        installer = Thread(target=install)
-        installer.start()
-        # Stops polling as soon as install waits, well inside its 5-second lock timeout.
-        for _ in range(600):
-            waiting = old_table.database.run(waits) == "1"
-            if waiting or outcome:
-                break
-            installer.join(0.05)
-        assert waiting, f"install didn't wait for the prepare: {outcome}"
-        assert preparer.ask(
-            "insert into bill_action_cleanup.state (heap_pages, heap_file, rules)"
-            f" values (1, 1, '{EARLIER_RULES}'); commit; select 'done';"
-        ) == "done"
-        installer.join(60)
-
-    assert len(outcome) == 1
-    assert isinstance(outcome[0], RuntimeError)
-    assert "prepared under other rules is active" in str(outcome[0])
-
-
-def test_an_install_idle_while_it_holds_its_lock_soon_lets_other_steps_go_on(old_table) -> None:
-    old_table.step("install")
-    lock = "lock table bill_action_cleanup.state in access exclusive mode;"
-    before, _ = driver.SQL_FILE.read_text(encoding="utf-8").split(lock)
-
-    with _open_psql(old_table.database) as installer:
-        # Without the reset, a server's own idle timeout could stand in for the file's.
-        assert installer.ask(
-            f"set idle_in_transaction_session_timeout = 0;\n{before}{lock}"
-            " show idle_in_transaction_session_timeout;"
-        ) == "5s"
-        status = json.loads(old_table.database.run(
-            "set lock_timeout = '30s'; select bill_action_cleanup.status()"))
-
-    assert status["prepared"] is False
+    assert old_table.database.run(functions) == before
+    assert old_table.step("status") == status
+    old_table.step("swap")
 
 
 def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> None:
@@ -981,7 +1006,6 @@ def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> N
     old_table.step("install")
 
     assert old_table.step("status") == before
-    assert old_table.database.run("select rules = bill_action_cleanup.rules() from bill_action_cleanup.state") == "t"
     old_table.step("swap")
 
 
@@ -1582,10 +1606,15 @@ def test_a_rewrite_that_reorders_rows_during_the_copy_cannot_pass(old_table) -> 
     _store(old_table.database, [late, *others, early])
     old_table.step("install")
     old_table.step("prepare")
-    old_table.step("copy", pages=_heap_pages(old_table.database) // 2, max_batches=1)
+    status = old_table.step("copy", pages=_heap_pages(old_table.database) // 2, max_batches=1)
+    assert 0 < status["copied_through"] < status["heap_pages"]
 
     old_table.database.run("cluster bills.bill_actions using idx_actions_bill_occurred")
     old_table.step("copy")
+    # The earliest copy arrived 1 hour in.
+    assert old_table.database.run(
+        f"select ingested_at = '{(FIRST_REFRESH + timedelta(hours=9)).isoformat()}'"
+        " from bill_action_cleanup.bill_actions where action_text = 'Introduced'") == "t"
     old_table.step("build")
     status = old_table.step("verify")
 
@@ -1780,35 +1809,23 @@ def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_ta
             begin;
             lock table bill_action_cleanup.state, bill_action_cleanup.copied, bill_action_cleanup.verified,
               bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_times,
+              bill_action_cleanup.maryland_bills,
               bill_action_cleanup.bill_actions, bills.bill_actions
               in access exclusive mode;
             select 'locked';
         """) == "locked"
-        for sql in (driver.SQL_FILE.read_text(encoding="utf-8"),
-                    *(f"select bill_action_cleanup.{call}" for call in CHANGES)):
+        for call in CHANGES:
             with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
                 old_table.database.run(f"""
                     set role {OWNER};
                     set lock_timeout = '1s';
                     set default_transaction_isolation = '{isolation}';
-                    {sql};
+                    select bill_action_cleanup.{call};
                 """)
 
     assert old_table.step("status") == status
     assert _rows_exactly(old_table.database) == rows
     old_table.step("swap")
-
-
-@STRICTER
-def test_a_first_install_at_a_stricter_isolation_leaves_nothing(old_table, isolation) -> None:
-    with pytest.raises(PsqlError, match=f"run this step at read committed isolation, not {isolation}"):
-        old_table.database.run(f"""
-            set role {OWNER};
-            set default_transaction_isolation = '{isolation}';
-            {driver.SQL_FILE.read_text(encoding="utf-8")}
-        """)
-
-    assert old_table.database.run("select count(*) from pg_namespace where nspname like 'bill_action_cleanup%'") == "0"
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:

@@ -30,9 +30,9 @@ Before you start:
   Maryland status or Oregon location the source has since replaced.
 - After updating this checkout partway through a cleanup, run install again
   before the next step, so the installed functions match this file. Install
-  waits up to 5 seconds for a prepare under way, and refuses a cleanup prepared
-  under other rules. Run no step from another copy while it runs: a prepare that
-  hasn't yet read the cleanup's state goes on with its own code.
+  refuses while a copy of the file with other rules is installed. Then end any
+  cleanup with that copy's own steps, drop schema bill_action_cleanup and
+  install this one.
 - Run no vacuum full or cluster on bills.bill_actions until swap: swap refuses
   after either, so you would have to abort and start again. Plain vacuum,
   autovacuum included, is safe.

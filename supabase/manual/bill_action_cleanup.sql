@@ -69,8 +69,9 @@
 -- neither counts toward the 3 bills nor folds. Copy notes each Maryland bill's
 -- times with seconds or fractions, build picks the snapshot times among them
 -- and collapses each snapshot by bill and text to its earliest date, and
--- verify checks against the same times. A dated row that fails the test keeps
--- its exact time and text. A stored u1 row that stays undated absorbs the
+-- verify checks against the same times. Prepare lists Maryland's bills once, and
+-- every step goes by that list. A dated row that fails the test keeps its exact
+-- time and text. A stored u1 row that stays undated absorbs the
 -- snapshots of its text and takes the earliest of their dates.
 --
 -- To reverse:
@@ -83,25 +84,25 @@
 -- - After finish: restoring the original table requires a pre-cleanup backup.
 
 begin;
--- Check here as require_read_committed() does below, which a first install
--- hasn't created yet. A snapshot from before the locks could hide a cleanup
--- another session just prepared under other rules.
-do $$
-begin
-  if current_setting('transaction_isolation') <> 'read committed' then
-    raise exception 'run this step at read committed isolation, not %',
-      current_setting('transaction_isolation');
-  end if;
-end
-$$;
 set local lock_timeout = '5s';
--- Steps that read state block or time out while this holds the lock on it below,
--- so the server ends this session once it sits idle partway for 5 seconds. That
--- doesn't bound a statement that keeps running.
-set local idle_in_transaction_session_timeout = '5s';
 
 create schema if not exists bill_action_cleanup;
 revoke all on schema bill_action_cleanup from public;
+-- The schema's comment names the rules of the copy of this file that installed it.
+-- Change the name whenever a step would treat a stored row or a write differently,
+-- or a working table or what prepare stores changes. A copy with other rules may
+-- lack what these steps need, so this file installs only over its own rules.
+do $$
+declare
+  rules constant text := 'maryland-listed-at-prepare-2026-12-16';
+begin
+  if to_regclass('bill_action_cleanup.state') is not null
+     and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
+    raise exception 'a copy of this file with other rules is installed: end any cleanup with that copy''s own steps (abort, swap-back then abort, or finish), run "drop schema bill_action_cleanup cascade", then install this file';
+  end if;
+  execute format('comment on schema bill_action_cleanup is %L', rules);
+end
+$$;
 -- A separate schema, so both tables keep their own names and their indexes' names
 -- through the swap, and the swap needs no renames.
 create schema if not exists bill_action_cleanup_old;
@@ -113,19 +114,11 @@ create table if not exists bill_action_cleanup.state (
   -- The old table's file, which every rewrite replaces.
   heap_file oid not null,
   prepared_at timestamptz not null default now(),
-  -- The rules the cleanup was prepared under; see bill_action_cleanup.rules().
-  rules text not null,
   snapshots_found_at timestamptz,
   built_at timestamptz,
   swapped_at timestamptz,
   rolled_back_at timestamptz
 );
-
--- Names the rules the steps apply. Change it whenever a step would treat a stored
--- row or a write differently, or needs something more from prepare: install
--- refuses a cleanup prepared under other rules.
-create or replace function bill_action_cleanup.rules() returns text
-language sql immutable as $$ select 'frozen-until-finish-2026-12-16' $$;
 
 create table if not exists bill_action_cleanup.copied (
   first_page bigint primary key,
@@ -147,20 +140,12 @@ create table if not exists bill_action_cleanup.verified (
   done_at timestamptz not null default now()
 );
 
--- A prepare under way read state first and holds that lock until it commits, so
--- this waits for it, up to the lock timeout above, and then sees its row. A
--- prepare from another copy that has yet to read state when this takes the lock
--- goes on with its own code once this commits, so run no step from another copy
--- while this file installs. No other copy was ever released.
-lock table bill_action_cleanup.state in access exclusive mode;
-do $$
-begin
-  if exists (select from bill_action_cleanup.state
-              where rules is distinct from bill_action_cleanup.rules()) then
-    raise exception 'a cleanup prepared under other rules is active: end it with the functions already installed (abort, swap-back then abort, or finish) before installing this file';
-  end if;
-end
-$$;
+-- Maryland's bills, as bills.bills had them when prepare ran. A correction to a
+-- bill's jurisdiction during the cleanup would otherwise change which rows fold
+-- from one batch to the next.
+create table if not exists bill_action_cleanup.maryland_bills (
+  bill_id uuid primary key
+);
 
 -- Each Maryland bill seen at each time with seconds or fractions, as the copy reads them.
 create table if not exists bill_action_cleanup.maryland_times (
@@ -227,7 +212,7 @@ language sql stable parallel safe as $$
          -- Maryland snapshots at their exact times and verify reads them as undated.
          -- An event stored under its valid a1 fingerprint keeps its time.
          or (exists (select from bill_action_cleanup.snapshot_times t where t.occurred_at = a.occurred_at)
-             and exists (select from bills.bills b where b.id = a.bill_id and b.jurisdiction = 'us-md')
+             and exists (select from bill_action_cleanup.maryland_bills b where b.bill_id = a.bill_id)
              and not bill_action_cleanup.dated_by_source(a.bill_id, a.occurred_at, a.action_text))
     from bills.bill_actions a
    where a.ctid >= format('(%s,0)', first_page)::tid
@@ -308,6 +293,7 @@ begin
   execute 'create trigger bill_actions_frozen_truncate before truncate on bills.bill_actions
            for each statement execute function bill_action_cleanup.refuse_write()';
   alter table bills.bill_actions drop constraint if exists bill_actions_bill_id_fingerprint_key;
+  delete from bill_action_cleanup.maryland_bills;
   delete from bill_action_cleanup.maryland_times;
   delete from bill_action_cleanup.snapshot_times;
 
@@ -342,10 +328,11 @@ begin
     alter table bill_action_cleanup.bill_actions enable row level security;
   end if;
 
-  insert into bill_action_cleanup.state (heap_pages, heap_file, rules)
+  insert into bill_action_cleanup.maryland_bills (bill_id)
+    select id from bills.bills where jurisdiction = 'us-md';
+  insert into bill_action_cleanup.state (heap_pages, heap_file)
     values (pg_relation_size('bills.bill_actions') / current_setting('block_size')::bigint,
-            pg_relation_filenode('bills.bill_actions'),
-            bill_action_cleanup.rules());
+            pg_relation_filenode('bills.bill_actions'));
   return bill_action_cleanup.status();
 end
 $$;
@@ -382,7 +369,7 @@ begin
     select distinct r.occurred_at, r.bill_id, r.action_text
       from raw r
      where r.occurred_at <> date_trunc('minute', r.occurred_at)
-       and (select b.jurisdiction from bills.bills b where b.id = r.bill_id) = 'us-md'
+       and (select true from bill_action_cleanup.maryland_bills b where b.bill_id = r.bill_id)
   ), maryland as (
     -- dated_by_source reads every stored copy of an event. So each batch calls it
     -- once per Maryland event: called on raw, it would run for every copy in the
@@ -647,8 +634,8 @@ begin
   if not bill_action_cleanup.refuses_writes(new_table) then
     found := found || 'the new table no longer refuses writes, so it may differ from what verify read'::text;
   end if;
-  -- The copy and verify read the old table by page. Growth adds pages they never
-  -- read, and a rewrite, such as vacuum full or cluster, moves rows between pages.
+  -- The copy and verify read the old table by page. Growth can add pages they
+  -- missed, and a rewrite, such as vacuum full or cluster, moves rows between pages.
   -- Plain vacuum may cut empty pages off the end at any time, and moves no row.
   if pg_relation_size(old_table) / current_setting('block_size')::bigint > pages then
     found := found || 'the old table grew since prepare, so it may hold rows the copy never read'::text;
@@ -897,6 +884,7 @@ begin
   drop table if exists bill_action_cleanup.bill_actions;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
+  delete from bill_action_cleanup.maryland_bills;
   delete from bill_action_cleanup.maryland_times;
   delete from bill_action_cleanup.snapshot_times;
   delete from bill_action_cleanup.copied;

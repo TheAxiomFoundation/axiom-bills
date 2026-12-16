@@ -199,13 +199,12 @@ that fingerprint only for an action its parser dated, and the cleanup writes it
 for the dated rows it keeps. Other dated rows keep their exact time, so copies
 that older refreshes stored at different times, such as actions dated with the
 refresh's clock or Oregon locations dated by a record's modified time, stay.
-Which copy's metadata a kept row takes can depend on the batch size. Every
-cleanup function that changes anything, and `install`, refuses to run at an
-isolation level other than read committed; `status` and `problems` only read.
-`install` waits up to 5 seconds for a `prepare` under way, and refuses a cleanup
-that another copy of the file prepared under other rules. Run no step from
-another copy while it runs: a `prepare` that hasn't yet read the cleanup's state
-goes on with its own code. Run no `vacuum full` or `cluster` on
+Which copy's metadata a kept row takes can depend on the batch size. `prepare`
+lists Maryland's bills once, so correcting a bill's jurisdiction later doesn't
+change that cleanup. Every cleanup function that changes anything refuses to run
+at an isolation level other than read committed; `status` and `problems` only
+read. `install` refuses while a copy of the file with other rules is installed.
+Run no `vacuum full` or `cluster` on
 `bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is
 safe.
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
