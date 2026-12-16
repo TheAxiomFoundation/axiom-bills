@@ -16,13 +16,12 @@ steps and how to reverse them.
 
 Before you start:
 - Right before prepare, disable each refresh workflow that is enabled, then
-  confirm that no refresh run is left. A disabled workflow starts no new run,
-  so one empty list settles it:
-    gh workflow disable "Refresh federal bills" --repo TheAxiomFoundation/axiom-bills
-    gh workflow disable "Refresh state bills" --repo TheAxiomFoundation/axiom-bills
-    gh run list --repo TheAxiomFoundation/axiom-bills --limit 100 \
-      --json status,workflowName,databaseId \
-      --jq '.[] | select(.status != "completed" and (.workflowName | startswith("Refresh")))'
+  confirm that neither has a run left. A disabled workflow starts no new run,
+  so two empty lists settle it:
+    gh workflow disable refresh-federal-bills.yml -R TheAxiomFoundation/axiom-bills
+    gh workflow disable refresh-state-bills.yml -R TheAxiomFoundation/axiom-bills
+    gh run list -R TheAxiomFoundation/axiom-bills -w refresh-federal-bills.yml -L 20 --json status,databaseId -q '.[] | select(.status != "completed")'
+    gh run list -R TheAxiomFoundation/axiom-bills -w refresh-state-bills.yml -L 20 --json status,databaseId -q '.[] | select(.status != "completed")'
   Enable only the workflows you disabled, and only after finish or abort.
   Until then bills.bill_actions refuses inserts, updates and deletes, deletions
   that cascade from bills included. A refresh fails at its first new or changed
