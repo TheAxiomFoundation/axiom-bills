@@ -165,6 +165,73 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
+Earlier refreshes could store another copy of an action already in Supabase,
+because the action fingerprint hashed a new local bill ID on each run. Sync now
+names an action by its moment and text (`a1:`), or by its text alone (`u1:`)
+when its scraper marks it undated. An unchanged repeat sync writes no action rows. An undated action updates only a `u1:` row, and any stored row with
+its text counts as present. Sync refuses a local SQLite file that still holds
+the older fingerprints: delete it and scrape again (`make reset-db` deletes and
+remigrates `db/axiom_bills.sqlite`).
+
+Maryland's feed gives its milestone times no zone. The old parser read them in
+the host's zone, and the refresh workflows run on GitHub's Ubuntu runners, which
+use UTC. The parser now reads them as UTC on any host, so the actions those
+refreshes stored keep their identities.
+
+`supabase/manual/bill_action_cleanup.py` removes stored copies that share a
+bill, instant and text, and Maryland's snapshot copies. It builds a replacement
+table in batches, verifies it against the old table and swaps it in.
+`bill_action_cleanup.sql` explains each step and how to reverse it. From
+`prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
+updates and deletes, so start no refresh in that time. A federal refresh that fails in that time can
+leave the next one's starting point past bills it never finished; the driver says how
+to note that starting point first and pass it back afterwards. The cleanup's checks
+assume one cleanup at a time and no other change to the tables while it runs.
+`finish` takes the id `prepare` prints, so a retried `finish` can't end a later
+cleanup. Cleanup
+keeps one row per bill, instant and text. It collapses a Maryland row by bill
+and text when the row's time has seconds or fractions in UTC and at least 3 Maryland
+bills hold a row at that exact time, and the row that stays takes the earliest
+date among the rows it replaces and its own. The rule assumes what this repository's one-bill
+Maryland fixture can't show: that `StatusCurrentAsOf` is one time for the whole
+file, and that milestone times carry only dates or whole minutes. A row whose
+event already has a stored row under that time and text's valid `a1:`
+fingerprint keeps its time and doesn't count toward the 3 bills: sync writes
+that fingerprint only for an action its parser dated, and the cleanup writes it
+for the dated rows it keeps. Other dated rows keep their exact time, so copies
+that older refreshes stored at different times, such as actions dated with the
+refresh's clock or Oregon locations dated by a record's modified time, stay.
+Which copy's metadata a kept row takes can depend on the batch size. `prepare`
+lists Maryland's bills once, so correcting a bill's jurisdiction later doesn't
+change that cleanup. `install` and every cleanup function that changes anything
+refuse to run at an isolation level other than read committed; `status` and `problems` only
+read. `install` refuses while a copy of the file with other rules is installed,
+and `prepare` and `swap` refuse a column the copy doesn't write.
+Run no `vacuum full` or `cluster` on
+`bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is
+safe.
+Until the cleanup runs, a sync reads every stored copy of its bills' actions,
+so a refresh of a state with many copies may hit the statement timeout after
+earlier groups have written. Run the cleanup before refreshing such a state.
+
+The event-key migration adds a unique index on bill, instant and action text
+hash. An index already under the key's name must be that key, valid and
+immediate, and then the migration does nothing more, whatever its guard
+setting. Otherwise it fails on exact copies of an event, and it refuses a
+table over its guard, 5 million rows unless `axiom_bills.event_key_row_guard`
+sets another (an empty setting keeps the default), by the table's row estimate
+or, when it has none, by counting. A table holding exact copies needs the
+cleanup first, and so does one over the guard unless the guard is raised. Apply the migration after the cleanup's `finish`: a `swap-back`
+before then takes the replacement table's key with it. When an insert hits the
+event key, sync re-reads the bills and replans while each re-read shows a new
+winning row.
+
+`packages/scrapers/tests/test_bill_action_identity.py` checks the sync's
+properties. `test_bill_action_postgrest.py` and `test_bill_action_cleanup.py`
+run whole syncs through PostgREST. Those cases also need
+`AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without it they skip,
+except when `CI` is set, where they fail. CI downloads PostgREST v14.18.
+
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
 
@@ -241,7 +308,8 @@ is a no-op — LLM proposals survive. When an engrossed/enrolled text
 changes the ops, the variant recomputes, the stale proposal is cleared
 with a note, and the next `propose-llm-variants` re-drafts it.
 
-The hourly federal refresh workflow runs the whole chain (it checks out
+When it fetches texts, the federal refresh workflow runs the whole chain,
+with the LLM steps only when `ANTHROPIC_API_KEY` is set (it checks out
 rulespec-us and indexes it each run). Downstream consumers read the
 `bills.current_rule_patches` view in Supabase (latest patched YAML per
 bill/file with bill status attached) or use `export-variants` locally.
@@ -259,8 +327,8 @@ row per bill × citation × reason) from three staleness signals:
   the baseline encoding itself is stale.
 
 Rows are enqueue-once: a later scan never resurrects an existing row,
-so a dismissed row stays dismissed. CI runs the enqueue-only scan
-hourly; the pending count surfaces on the bill page ("N citations
+so a dismissed row stays dismissed. The federal refresh runs the enqueue-only
+scan when it fetches texts. The pending count surfaces on the bill page ("N citations
 queued for re-encode").
 
 Running the queue is local and human-gated:
@@ -295,7 +363,7 @@ RateLimitedClient  → Congress.gov / NYSenate JSON
         ↓
   axiom_bills._common.db.write()
         ↓
-  SQLite: bills (upsert), bill_actions (append-only by fingerprint),
+  SQLite: bills (upsert), bill_actions (one row per fingerprint),
           bill_versions, scrape_runs
         ↓
   _refresh_current_status() rolls up actions → bills.current_status
@@ -317,8 +385,8 @@ mapping per state — that's what determines when Pipeline B fires the
 ## Status
 
 Prototype, but broad: the registry wires federal plus all 51
-state-level jurisdictions (50 states + DC), and the hourly federal
-refresh runs the full encoding loop in CI. Schema and scraper base
+state-level jurisdictions (50 states + DC), and the manual federal
+refresh can run the full encoding loop in CI. Schema and scraper base
 class are stable enough that tuning a jurisdiction is a per-directory
 change under `jurisdictions/<code>/`.
 
