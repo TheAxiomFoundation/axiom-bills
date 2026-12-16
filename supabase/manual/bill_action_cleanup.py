@@ -7,9 +7,10 @@ on: each resumes, or reports what already ran. A swap-back that already ran
 prints the rebuild statements again. prepare and swap refuse a second run, so
 if one stops without a reply, check that pg_stat_activity no longer shows its
 query, then run status: its prepared or swapped field says whether the step
-committed. A rerun of finish reports the row count again
-until the driver drops the cleanup's schema; after that it fails because the
-cleanup's functions are gone, which means finish completed. install and every
+committed. finish drops the cleanup's schema in its own transaction, so if it
+stops without a reply, rerun it: it runs again if the first one never
+committed, and fails because the cleanup's functions are gone if it did.
+install and every
 cleanup function that changes anything refuse an isolation level other than
 read committed; status and problems only read. bill_action_cleanup.sql explains the
 steps and how to reverse them.
@@ -282,9 +283,7 @@ def run_step(
         say(DROP_STAGING_SCHEMAS)
         return status
     if step == "finish":
-        result = database.call("select bill_action_cleanup.finish()")
-        database.run("drop schema bill_action_cleanup cascade")
-        return result
+        return database.call("select bill_action_cleanup.finish()")
     raise ValueError(f"unknown step {step}")
 
 

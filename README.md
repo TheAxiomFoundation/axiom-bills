@@ -187,7 +187,7 @@ updates and deletes, so start no refresh in that time. A federal refresh that fa
 leave the next one's starting point past bills it never finished; the driver says how
 to catch up. Cleanup
 keeps one row per bill, instant and text. It collapses a Maryland row by bill
-and text when the row's time has seconds or fractions and at least 3 Maryland
+and text when the row's time has seconds or fractions in UTC and at least 3 Maryland
 bills hold a row at that exact time, and the row that stays takes the earliest
 date among the rows it replaces and its own. The rule assumes what this repository's one-bill
 Maryland fixture can't show: that `StatusCurrentAsOf` is one time for the whole
@@ -202,7 +202,8 @@ Which copy's metadata a kept row takes can depend on the batch size. `prepare`
 lists Maryland's bills once, so correcting a bill's jurisdiction later doesn't
 change that cleanup. `install` and every cleanup function that changes anything
 refuse to run at an isolation level other than read committed; `status` and `problems` only
-read. `install` refuses while a copy of the file with other rules is installed.
+read. `install` refuses while a copy of the file with other rules is installed,
+and `prepare` and `swap` refuse a column the copy doesn't write.
 Run no `vacuum full` or `cluster` on
 `bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is
 safe.

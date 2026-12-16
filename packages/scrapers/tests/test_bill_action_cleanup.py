@@ -14,7 +14,10 @@ They check that:
   least 3 Maryland bills, so a milestone on one bill keeps its dated identity,
   and an event stored under its time and text's valid a1 fingerprint never
   counts or folds;
-- a stop anywhere loses nothing, and a batch out of order fails;
+- a stop anywhere loses nothing, a batch out of order fails, a batch waits
+  for any step that changes the state, and swap refuses a ledger with a gap;
+- the kept rows are the same in any session zone, historical offsets with
+  seconds included;
 - the driver reads each kind of reply the real Management API gives;
 - bills.bill_actions refuses inserts, updates, deletes and truncates from
   prepare until finish or abort, and the new table from the end of build, while
@@ -22,7 +25,9 @@ They check that:
   schemas;
 - after the swap, the table's columns, constraints, indexes, policies and grants
   match what it held before prepare, plus the event key;
-- swap refuses a new table or an old table that doesn't match, naming the problem;
+- prepare and swap refuse a column the copy doesn't write;
+- swap refuses a new table or an old table that doesn't match, naming the problem,
+  including a grant that changes while it checks;
 - swap-back and abort return the original table, row for row, once its unique
   index is back;
 - a sync through real PostgREST after the swap adds nothing.
@@ -37,6 +42,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -482,6 +488,35 @@ def fingerprint_database(
 # A small pool, so copies of one action come up often, and Maryland bills
 # often share a feed time.
 DAYS = [datetime(2026, 1, day, tzinfo=UTC) for day in (5, 6)]
+
+
+@pytest.mark.parametrize(
+    ("zone", "day"),
+    [
+        # -0:44:30 until 1972.
+        ("Africa/Monrovia", datetime(1971, 6, 1, tzinfo=UTC)),
+        # Local mean time, -4:56:02, at a date a two-digit year would give.
+        ("America/New_York", datetime(26, 1, 14, tzinfo=UTC)),
+    ],
+)
+def test_a_session_zone_with_a_seconds_offset_changes_nothing(old_table, monkeypatch, zone, day) -> None:
+    """A snapshot time has seconds or fractions in UTC. In these zones a whole
+    UTC minute shows seconds in local time, and must still keep its date."""
+    copies = [
+        *_feed(day + timedelta(hours=12), "Hearing"),
+        *_feed(day + timedelta(hours=13), "Hearing"),
+        *_feed(day + timedelta(hours=14, seconds=7), "Hearing"),
+    ]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    monkeypatch.setenv("PGTZ", zone)
+    assert old_table.database.run("show timezone") == zone
+
+    old_table.through_verify()
+    old_table.step("swap")
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+    assert len(old_table.actions()) == 9
 HEARING = [datetime(2026, 1, 20, 13, tzinfo=UTC)]
 STAMPS = [
     datetime(2026, 6, 2, 11, 25, 6, 100000, tzinfo=UTC),
@@ -1484,6 +1519,10 @@ BREAKS = {
     "an extra constraint": (f"alter table {NEW} add constraint stray check (action_text <> '')",
                             "constraints only on the new table"),
     "an extra column": (f"alter table {NEW} add column stray text", "columns differ"),
+    "a column the copy doesn't write, on both tables": (
+        f"alter table bills.bill_actions add column stray text; alter table {NEW} add column stray text",
+        "columns the copy does not write: stray",
+    ),
     "a changed default": (f"alter table {NEW} alter column ingested_at drop default", "columns differ"),
     "a lost row": (f"{PAST_THE_BLOCK} delete from {NEW}", "different number of rows"),
     "a stray fingerprint": (f"{PAST_THE_BLOCK} update {NEW} set fingerprint = 'bare'", "outside the current schemes"),
@@ -1516,6 +1555,15 @@ BREAKS = {
         "update bill_action_cleanup.verified set rows_read = 0",
         "read different numbers of rows",
     ),
+    # The copy's and verify's batches each start where the last one ended.
+    "a gap in the copy's ledger": (
+        "update bill_action_cleanup.copied set first_page = 1 where first_page = 0",
+        "the copy skipped pages",
+    ),
+    "a gap in verify's ledger": (
+        "update bill_action_cleanup.verified set first_page = 1 where first_page = 0",
+        "verify skipped pages",
+    ),
 }
 
 
@@ -1533,6 +1581,61 @@ def test_swap_refuses_a_table_that_does_not_match(old_table, name) -> None:
 
     assert old_table.database.run("select to_regclass('bill_action_cleanup_old.bill_actions')") == ""
     assert old_table.database.run("select to_regclass('bill_action_cleanup.bill_actions')") != ""
+
+
+@pytest.mark.parametrize("column", ["imported_at timestamptz not null default now()", "note text"])
+def test_prepare_refuses_a_column_the_copy_does_not_write(old_table, column) -> None:
+    """The copy writes the nine columns it knows, so another column would reach
+    the new table empty or holding its default."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    name = column.split()[0]
+    old_table.database.run(f"alter table bills.bill_actions add column {column}")
+    if name == "note":
+        old_table.database.run("update bills.bill_actions set note = 'kept'")
+    old_table.step("install")
+    catalog, rows = _catalog(old_table.database), _rows_exactly(old_table.database)
+
+    with pytest.raises(RuntimeError, match=f"columns the copy does not write: {name}"):
+        old_table.step("prepare")
+
+    assert old_table.step("status")["prepared"] is False
+    assert _catalog(old_table.database) == catalog
+    assert _rows_exactly(old_table.database) == rows
+
+
+GRANT_WHILE_SWAPPING = "grant references on bills.bill_actions to anon"
+
+
+def test_swap_refuses_a_grant_committed_while_it_checks(old_table) -> None:
+    """A grant takes no lock on the table, so it can commit after swap's checks
+    read the catalog. A reader holds the moves back while one does."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
+    acl = _catalog(old_table.database)["acl"]
+    moves_waiting = ("select count(*) from pg_locks where relation = 'bills.bill_actions'::regclass"
+                     " and mode = 'AccessExclusiveLock' and not granted")
+    # swap gives up after 2 s on a lock, so a slow attempt runs again.
+    for _ in range(3):
+        with _open_psql(old_table.database) as reader, _open_psql(old_table.database) as swap:
+            assert reader.ask("begin; select count(*) from bills.bill_actions;") == "1"
+            swap.send(f"set role {OWNER}; select bill_action_cleanup.swap();")
+            give_up = time.monotonic() + 1.5
+            while old_table.database.run(moves_waiting) == "0" and time.monotonic() < give_up:
+                pass
+            old_table.database.run(GRANT_WHILE_SWAPPING)
+            assert reader.ask("commit; select 'released';") == "released"
+            code, errors = swap.finish()
+        if "lock timeout" not in errors:
+            break
+        old_table.database.run("revoke references on bills.bill_actions from anon")
+
+    assert code != 0 and "not swapping: grants differ" in errors, errors
+    assert old_table.database.run("select to_regclass('bill_action_cleanup_old.bill_actions')") == ""
+    assert _catalog(old_table.database)["acl"] != acl
+    # Granting the same on the new table lets the swap go ahead, keeping it.
+    old_table.database.run(GRANT_WHILE_SWAPPING.replace("bills.bill_actions", NEW))
+    old_table.step("swap")
+    assert any(item.startswith("anon=rx/") for item in _catalog(old_table.database)["acl"])
 
 
 def _leave_dead_pages(database: Database) -> None:
@@ -1870,6 +1973,29 @@ def test_install_at_a_stricter_isolation_refuses_on_it_before_reading_the_rules(
         "select obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace')") == "other rules"
 
 
+@pytest.mark.parametrize("batch", ["copy_batch", "verify_batch"])
+def test_a_batch_waits_for_a_step_that_holds_the_state(old_table, batch) -> None:
+    """abort and every step that changes the state lock it first, so a batch
+    can't check its place under one cleanup and write it under the next."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    if batch == "copy_batch":
+        old_table.step("install")
+        old_table.step("prepare")
+    else:
+        old_table.through_build()
+    status = old_table.step("status")
+
+    with _open_psql(old_table.database) as holder:
+        assert holder.ask(
+            "begin; lock table bill_action_cleanup.state in exclusive mode; select 'locked';") == "locked"
+        with pytest.raises(RuntimeError, match="lock timeout"):
+            old_table.connection.call(f"set lock_timeout = '1s'; select bill_action_cleanup.{batch}(0, 1000)")
+        assert old_table.step("status") == status
+
+    after = old_table.connection.call(f"select bill_action_cleanup.{batch}(0, 1000)")
+    assert after["copied_through" if batch == "copy_batch" else "verified_through"] == 1000
+
+
 def test_abort_refuses_after_the_swap(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
@@ -1898,17 +2024,30 @@ def test_finish_leaves_only_the_new_table(old_table) -> None:
     assert old_table.actions() == []
 
 
-def test_a_finish_whose_reply_was_lost_lifts_the_write_block_and_runs_again(old_table) -> None:
-    """The driver drops the cleanup's schema in a second request, which may never come."""
+def test_finish_drops_the_cleanup_itself_so_a_late_request_finds_nothing(old_table) -> None:
+    """finish drops the cleanup's schema in its own transaction. A second
+    request that drops it separately could arrive after the next install and
+    take that cleanup's write block with it."""
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(3)])
     old_table.through_verify()
     old_table.step("swap")
 
-    first = old_table.connection.call("select bill_action_cleanup.finish()")
+    assert old_table.connection.call("select bill_action_cleanup.finish()") == {"rows_now": 1}
 
+    assert old_table.database.run(
+        "select count(*) from pg_namespace where nspname in ('bill_action_cleanup', 'bill_action_cleanup_old')"
+    ) == "0"
     assert _catalog(old_table.database)["triggers"] == []
     old_table.database.as_role("service_role", AN_INSERT)
-    assert old_table.step("finish") == first == {"rows_now": 1}
+    # A rerun after a lost reply fails, which says finish ran.
+    with pytest.raises(RuntimeError, match="bill_action_cleanup.* does not exist"):
+        old_table.step("finish")
+    # A late finish from the last cleanup can't end the next one.
+    old_table.step("install")
+    old_table.step("prepare")
+    with pytest.raises(RuntimeError, match="swap has not run"):
+        old_table.step("finish")
+    assert _catalog(old_table.database)["triggers"] == WRITE_BLOCK
 
 
 # --- The Management API --------------------------------------------------------
