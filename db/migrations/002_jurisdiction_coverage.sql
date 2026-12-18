@@ -1,10 +1,9 @@
--- Track wire-up status per jurisdiction.
---   full     — scraper is live and tested end-to-end
+-- Track scraper implementation per jurisdiction.
+--   full     — scraper is implemented
 --   stub     — file shape exists, status patterns done, scrape() returns []
 --   planned  — listed in the roadmap, no code yet
 --
--- Surfaced in the dashboard so we never quietly ship a "0 bills" card that
--- actually means "no scraper" instead of "no bills this session."
+-- The dashboard uses stored bills and scrape timestamps for ingestion status.
 
 ALTER TABLE jurisdictions
   ADD COLUMN coverage TEXT NOT NULL DEFAULT 'planned'

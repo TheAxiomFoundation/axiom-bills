@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 import httpx
 
 from .db import connect, DEFAULT_DB
+from .supabase_headers import project_headers, redact_key
 
 
 class CorpusUnavailable(RuntimeError):
@@ -175,11 +176,7 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
         "citation_path": f"eq.{citation_path}",
         "select": "citation_path,jurisdiction,doc_type,heading,body,effective_date,source_url,has_rulespec",
     }
-    headers = {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
-        "Accept-Profile": "corpus",
-    }
+    headers = {**project_headers(SUPABASE_KEY), "Accept-Profile": "corpus"}
     attempts = 3
     response = None
     for attempt in range(attempts):
@@ -188,8 +185,9 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
         except httpx.RequestError as exc:
             if attempt == attempts - 1:
                 raise CorpusUnavailable(
-                    f"corpus request failed for {citation_path}: {exc}"
-                ) from exc
+                    f"corpus request failed for {citation_path}: "
+                    f"{redact_key(str(exc), SUPABASE_KEY)}"
+                ) from None
             time.sleep(1.5 * (2 ** attempt))
             continue
         if response.status_code in _RETRY_STATUS and attempt < attempts - 1:
@@ -197,9 +195,10 @@ def _fetch_supabase(citation_path: str) -> CorpusProvision | None:
             continue
         break
     if response is None or response.status_code != 200:
+        detail = redact_key(response.text, SUPABASE_KEY)[:200] if response else ""
         raise CorpusUnavailable(
             f"corpus returned {response.status_code if response else '?'} "
-            f"for {citation_path}: {(response.text[:200] if response else '')}"
+            f"for {citation_path}: {detail}"
         )
     rows = response.json()
     if not rows:

@@ -6,7 +6,7 @@ paragraph (N)" as a structural strike. These tests pin both.
 """
 from __future__ import annotations
 
-from axiom_bills._common.amendment_blocks import parse_bill_amendments
+from axiom_bills._common.amendment_blocks import _ACT_RE, parse_bill_amendments
 
 
 def test_subsection_of_section_header():
@@ -201,9 +201,15 @@ def test_act_name_with_lowercase_connectors():
         "Section 2203 of the Water Infrastructure Improvements for the "
         "Nation Act is amended by striking ``X''."
     )
+    m = _ACT_RE.search(text)
+    assert m is not None
+    assert m.group("act") == (
+        "Water Infrastructure Improvements for the Nation Act"
+    )
+    # The WIIN Act's section numbers are not 33 U.S.C. section numbers,
+    # so with no parenthetical the target stays unresolved (#117).
     block = parse_bill_amendments(text)[0]
-    # The act maps to title 33 in our ACT_TO_TITLE
-    assert block.target == "33 USC 2203"
+    assert block.target == "unscoped:2203"
 
 
 def test_insert_before_anchor():

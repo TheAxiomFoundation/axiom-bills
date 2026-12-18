@@ -33,7 +33,7 @@ export function App() {
         <Outlet />
       </main>
       <footer>
-        Prototype · feeds Pipeline B of the Axiom auto-update layer
+        Prototype · the federal refresh workflow includes a Pipeline B trigger scan
       </footer>
     </div>
   );

@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -159,6 +160,23 @@ def query(sql: str, params: tuple = ()) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+
+def _bill_text(bill_id: str) -> str:
+    with closing(_connect()) as conn:
+        bill = conn.execute(
+            "SELECT jurisdiction FROM bills WHERE id = ?", (bill_id,)
+        ).fetchone()
+        if bill and bill["jurisdiction"] == "us-dc":
+            from axiom_bills.jurisdictions.us_dc.bill.documents import best_cached_text
+
+            row = best_cached_text(conn, bill_id)
+        else:
+            row = conn.execute(
+                "SELECT text FROM bill_texts WHERE bill_id = ? ORDER BY fetched_at DESC LIMIT 1",
+                (bill_id,),
+            ).fetchone()
+    return row["text"] if row else ""
 
 
 def _decode_json_columns(row: dict, columns: tuple[str, ...]) -> dict:
@@ -497,11 +515,7 @@ def bill_affected_rules(bill_id: str) -> dict:
     if not bill_rows:
         raise HTTPException(404, f"unknown bill: {bill_id}")
 
-    text_row = query(
-        "SELECT text FROM bill_texts WHERE bill_id = ? ORDER BY fetched_at DESC LIMIT 1",
-        (bill_id,),
-    )
-    bill_text = text_row[0]["text"] if text_row else ""
+    bill_text = _bill_text(bill_id)
 
     citations = query(
         "SELECT DISTINCT citation FROM bill_citations WHERE bill_id = ?",
@@ -625,15 +639,7 @@ def bill_diffs(bill_id: str) -> dict:
     Parse failures land in `parse_warnings` so a reviewer can see what
     the parser couldn't digest.
     """
-    text_row = query(
-        """
-        SELECT text FROM bill_texts
-         WHERE bill_id = ?
-         ORDER BY fetched_at DESC LIMIT 1
-        """,
-        (bill_id,),
-    )
-    bill_text = text_row[0]["text"] if text_row else ""
+    bill_text = _bill_text(bill_id)
 
     from axiom_bills._common.corpus_client import fetch as fetch_corpus
     from axiom_bills._common.amendments import (

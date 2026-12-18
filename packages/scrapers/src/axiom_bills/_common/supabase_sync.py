@@ -5,7 +5,7 @@ the Postgres shape, and upserts into the matching ``bills.*`` table on
 the Supabase project pointed at by:
 
     SUPABASE_URL          — https://<project>.supabase.co
-    SUPABASE_SERVICE_KEY  — service-role key (never anon)
+    SUPABASE_SERVICE_KEY  — secret or legacy service-role key (never anon)
 
 The script is idempotent: runs as many times as you like, mutates only
 the rows whose primary key matches. It also precomputes per-bill diffs
@@ -20,10 +20,9 @@ import sqlite3
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 import httpx
 
@@ -34,7 +33,8 @@ from .section_preservation import (
     preserve_stored_sections,
     touch_flags,
 )
-
+from .supabase_headers import project_headers, redact_key
+from .version_rank import stage_rank
 
 # Supabase/PostgREST occasionally times out or returns a transient 5xx on a
 # big write (large bills batches carry the diffs JSONB). Retry those with
@@ -81,8 +81,7 @@ def _client() -> httpx.Client:
     return httpx.Client(
         base_url=REST,
         headers={
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
+            **project_headers(SUPABASE_KEY),
             "Content-Profile": "bills",   # writes into the `bills` schema
             "Accept-Profile": "bills",
             "Content-Type": "application/json",
@@ -104,7 +103,7 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
     while True:
         end = start + page_size - 1
         resp = _send_with_retry(
-            lambda: client.get(
+            lambda start=start, end=end: client.get(
                 f"/{table}",
                 params=params,
                 headers={"Range": f"{start}-{end}"},
@@ -114,7 +113,7 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
         if resp.status_code >= 300:
             raise RuntimeError(
                 f"Supabase read from {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         batch = resp.json()
         rows.extend(batch)
@@ -150,7 +149,7 @@ def _remote_rows_by_in(
                 # planner onto the index that already covers it
                 # (e.g. idx_actions_bill_occurred on bill_actions(bill_id,...)),
                 # so it probes just the matching rows.
-                "order": f"{column}.asc,id.asc",
+                "order": "id.asc" if column == "id" else f"{column}.asc,id.asc",
             },
         ))
     return rows
@@ -167,13 +166,13 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
             params["on_conflict"] = on_conflict
         payload = json.dumps(batch)
         resp = _send_with_retry(
-            lambda: client.post(f"/{table}", params=params, content=payload),
+            lambda params=params, payload=payload: client.post(f"/{table}", params=params, content=payload),
             what=f"write {table}",
         )
         if resp.status_code >= 300:
             raise RuntimeError(
                 f"Supabase write to {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         written += len(batch)
     return written
@@ -230,9 +229,11 @@ def _bool(v) -> bool:
 def _remote_session_ids(
     client: httpx.Client, local_rows: list[sqlite3.Row],
 ) -> tuple[dict[str, str], set[str]]:
-    """Map local session ids to remote ones; also return the set of all
-    remote session ids so bill mapping can tell 're-keyed session' apart
-    from 'different session entirely'."""
+    """Map local sessions with the same jurisdiction and name remotely.
+
+    Return all remote session IDs alongside the matches so bill mapping can
+    distinguish a re-keyed session from a different session.
+    """
     remote_rows = _remote_rows_by_in(
         client,
         "sessions",
@@ -245,8 +246,9 @@ def _remote_session_ids(
         for r in remote_rows
     }
     mapping = {
-        r["id"]: existing.get((r["jurisdiction"], r["name"]), r["id"])
+        r["id"]: existing[key]
         for r in local_rows
+        if (key := (r["jurisdiction"], r["name"])) in existing
     }
     return mapping, {r["id"] for r in remote_rows}
 
@@ -422,7 +424,7 @@ def sync(db_path: str) -> dict[str, int]:
         rows = []
         for r in session_rows:
             rows.append({
-                "id": session_id_map[r["id"]],
+                "id": session_id_map.get(r["id"], r["id"]),
                 "jurisdiction": r["jurisdiction"],
                 "name": r["name"],
                 "start_date": r["start_date"],
@@ -648,7 +650,7 @@ def sync(db_path: str) -> dict[str, int]:
             )
             for batch in _chunks(stale_ids, 100):
                 resp = _send_with_retry(
-                    lambda: client.delete(
+                    lambda batch=batch: client.delete(
                         "/axiom_encodings",
                         params={"id": f"in.({','.join(batch)})"},
                     ),
@@ -657,7 +659,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from axiom_encodings failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             # encoded_rules/atoms get fresh uuids on every local re-index
@@ -668,7 +670,7 @@ def sync(db_path: str) -> dict[str, int]:
             synced_enc_ids = sorted({r["id"] for r in enc_rows})
             for batch in _chunks(synced_enc_ids, 100):
                 resp = _send_with_retry(
-                    lambda: client.delete(
+                    lambda batch=batch: client.delete(
                         "/encoded_rules",
                         params={"encoding_id": f"in.({','.join(batch)})"},
                     ),
@@ -677,7 +679,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from encoded_rules failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             rule_rows = _rows(local, """
@@ -772,7 +774,7 @@ def sync(db_path: str) -> dict[str, int]:
                     )
                     for batch in _chunks(stale_variant_ids, 100):
                         resp = _send_with_retry(
-                            lambda: client.delete(
+                            lambda batch=batch: client.delete(
                                 "/rule_variants",
                                 params={"id": f"in.({','.join(batch)})"},
                             ),
@@ -781,7 +783,7 @@ def sync(db_path: str) -> dict[str, int]:
                         if resp.status_code >= 300:
                             raise RuntimeError(
                                 f"Supabase delete from rule_variants failed "
-                                f"({resp.status_code}): {resp.text[:500]}"
+                                f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                             )
                     counts["rule_variants_deleted"] = len(stale_variant_ids)
             except sqlite3.OperationalError as exc:
@@ -897,29 +899,115 @@ def sync(db_path: str) -> dict[str, int]:
     return counts
 
 
+def _federal_fallback_ranks(
+    local: sqlite3.Connection,
+    bills: list[dict],
+) -> dict[str, int]:
+    """Find refreshed federal bills that may have a higher stored edition."""
+    local_ranks = {
+        row["id"]: -1
+        for row in bills
+        if row["jurisdiction"] == "us"
+        and not (row["diffs"] or {}).get("source_text_sha256")
+    }
+    for bill_id, label, chamber in local.execute("""
+        SELECT t.bill_id, t.version_label, b.chamber
+          FROM bill_texts AS t JOIN bills AS b ON b.id = t.bill_id
+         WHERE b.jurisdiction = 'us' AND b.diffs IS NOT NULL
+    """):
+        rank = stage_rank(label, jurisdiction="us", origin_chamber=chamber)
+        local_ranks[bill_id] = max(rank, local_ranks.get(bill_id, -1))
+
+    # A version can disappear from the source listing during an outage.
+    # Consider stored editions even when the source only lists a lower one.
+    final_rank = stage_rank("public-law", jurisdiction="us")
+    return {bill_id: rank for bill_id, rank in local_ranks.items() if rank < final_rank}
+
+
+def _higher_stored_federal_texts(
+    client: httpx.Client,
+    bills_by_remote_id: dict[str, dict],
+    fallback_ranks: dict[str, int],
+) -> dict[str, dict]:
+    """Select by stage, then fetch only the winning stored text bodies."""
+    best: dict[str, tuple[int, str, str]] = {}
+    for row in _remote_rows_by_in(
+        client,
+        "bill_texts",
+        select="id,bill_id,version_label,fetched_at",
+        column="bill_id",
+        values=bills_by_remote_id,
+    ):
+        remote_id = row["bill_id"]
+        bill = bills_by_remote_id[remote_id]
+        rank = stage_rank(
+            row["version_label"], jurisdiction="us", origin_chamber=bill["chamber"]
+        )
+        edition = (rank, row["fetched_at"] or "", row["id"])
+        if remote_id not in best or edition > best[remote_id]:
+            best[remote_id] = edition
+
+    selected = {}
+    for remote_id, bill in bills_by_remote_id.items():
+        stored = best.get(remote_id)
+        if stored and stored[0] > fallback_ranks[bill["id"]]:
+            selected[bill["id"]] = stored[2]
+    bodies = {
+        row["id"]: row
+        for row in _remote_rows_by_in(
+            client,
+            "bill_texts",
+            select="id,text,text_sha256",
+            column="id",
+            values=selected.values(),
+            chunk=10,
+        )
+    }
+    if any(text_id not in bodies for text_id in selected.values()):
+        raise RuntimeError("A selected Supabase bill text disappeared during hydration")
+    return {bill_id: bodies[text_id] for bill_id, text_id in selected.items()}
+
+
 def hydrate_stored_sections(db_path: str) -> dict[str, int]:
-    """Pull stored diff sections back for sections the corpus missed.
+    """Restore missed corpus sections, then recover higher federal editions.
 
     CI runs start from an empty SQLite, so ``precompute-diffs`` has only
-    the live corpus to go on. When the corpus no longer serves a section
+    freshly fetched editions and the live corpus to go on. When the
+    corpus no longer serves a section
     (an outage raises instead, so a miss is a real empty answer), the
     fresh section says "no corpus text" and the next ``sync-supabase`` would
-    overwrite the matched text an earlier run stored. Run this after
-    ``precompute-diffs`` and before ``precompute-variants``, so variants,
-    the encode queue and the touch flags all see the preserved sections.
+    overwrite the matched text an earlier run stored. Commit the restored
+    sections before checking for higher editions from the same Congress.
+    Run this after ``precompute-diffs`` and before ``precompute-variants``,
+    so variants and the encode queue see the hydrated diffs and flags.
     """
-    counts = {"candidates": 0, "bills_hydrated": 0,
-              "sections_preserved": 0, "sections_text_only": 0}
     local = _local(db_path)
     try:
-        return _hydrate_stored_sections(local, counts)
+        pending = _diff_rows(local)
+        corpus_misses = [r for r in pending if has_corpus_miss(r["diffs"])]
+        hydrated, first_pass_diffs = _hydrate_corpus_misses(local, corpus_misses)
+        fallback_ranks = {}
+        if any(r["jurisdiction"] == "us" for r in pending):
+            fallback_ranks = _federal_fallback_ranks(local, pending)
+            hydrated.update(
+                _recover_higher_federal_editions(
+                    local, db_path, pending, fallback_ranks, first_pass_diffs
+                )
+            )
+        return {
+            "candidates": len({r["id"] for r in corpus_misses} | fallback_ranks.keys()),
+            "bills_hydrated": len(hydrated),
+            "sections_preserved": sum(kept for _, kept in hydrated.values()),
+            "sections_text_only": sum(
+                1 for diffs, _ in hydrated.values()
+                for section in diffs["sections"] if section.get("corpus_diff_dropped")
+            ),
+        }
     finally:
         local.close()
 
 
-def _hydrate_stored_sections(
-    local: sqlite3.Connection, counts: dict[str, int],
-) -> dict[str, int]:
+def _diff_rows(local: sqlite3.Connection) -> list[dict]:
     try:
         pending = [
             dict(r) for r in local.execute("""
@@ -930,14 +1018,18 @@ def _hydrate_stored_sections(
         ]
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "no such column" in str(exc):
-            return counts
+            return []
         raise
     for row in pending:
         row["diffs"] = json.loads(row["diffs"])
-    pending = [r for r in pending if has_corpus_miss(r["diffs"])]
-    counts["candidates"] = len(pending)
+    return pending
+
+
+def _hydrate_corpus_misses(
+    local: sqlite3.Connection, pending: list[dict],
+) -> tuple[dict[str, tuple[dict, int]], dict[str, dict]]:
     if not pending:
-        return counts
+        return {}, {}
 
     has_flags = _has_column(local, "bills", "touches_rulespec")
     has_backlog = _has_column(local, "bills", "needs_new_encoding")
@@ -954,6 +1046,7 @@ def _hydrate_stored_sections(
         stored = _stored_diffs_by_bill(
             client, (bill_id_map[r["id"]] for r in pending))
 
+    hydrated = {}
     for row in pending:
         remote = stored.get(bill_id_map[row["id"]])
         if remote is None:
@@ -964,29 +1057,105 @@ def _hydrate_stored_sections(
         )
         if not kept:
             continue
-        touches_corpus, touches_rulespec, needs_new = touch_flags(
-            merged["sections"])
-        local.execute(
-            "UPDATE bills SET diffs = ? WHERE id = ?",
-            (json.dumps(merged), row["id"]),
-        )
-        if has_flags:
-            local.execute(
-                "UPDATE bills SET touches_corpus = ?, touches_rulespec = ?"
-                " WHERE id = ?",
-                (int(touches_corpus), int(touches_rulespec), row["id"]),
-            )
-        if has_backlog:
-            local.execute(
-                "UPDATE bills SET needs_new_encoding = ? WHERE id = ?",
-                (int(needs_new), row["id"]),
-            )
-        counts["bills_hydrated"] += 1
-        counts["sections_preserved"] += kept
-        counts["sections_text_only"] += sum(
-            1 for s in merged["sections"] if s.get("corpus_diff_dropped"))
+        _save_hydrated_diff(local, row["id"], merged,
+                            has_flags=has_flags, has_backlog=has_backlog)
+        hydrated[row["id"]] = merged, kept
     local.commit()
-    return counts
+    return hydrated, stored
+
+
+def _recover_higher_federal_editions(
+    local: sqlite3.Connection,
+    db_path: str,
+    pending: list[dict],
+    fallback_ranks: dict[str, int],
+    first_pass_diffs: dict[str, dict],
+) -> dict[str, tuple[dict, int]]:
+    if not fallback_ranks:
+        return {}
+
+    candidates = [r for r in pending if r["id"] in fallback_ranks]
+    session_ids = {r["session_id"] for r in candidates}
+    session_rows = [
+        r for r in local.execute("SELECT id, jurisdiction, name FROM sessions")
+        if r["id"] in session_ids
+    ]
+    with _client() as client:
+        session_id_map, known_remote_sessions = _remote_session_ids(
+            client, session_rows)
+        bill_id_map = _remote_bill_ids(client, [
+            {**r, "session_id": session_id_map.get(r["session_id"], r["session_id"])}
+            for r in candidates
+        ], known_remote_sessions)
+        # Bill numbers repeat each Congress. Require a session match before
+        # using the bill ID map to look up stored federal text.
+        bills_by_remote_id = {
+            bill_id_map[r["id"]]: r
+            for r in candidates
+            if r["session_id"] in session_id_map
+        }
+        higher_texts = _higher_stored_federal_texts(
+            client, bills_by_remote_id, fallback_ranks
+        )
+        if not higher_texts:
+            return {}
+
+        from .diff_precompute import compute_one_bill
+
+        # Keep the remote edition out of the local bill_texts write set.
+        recomputed = {
+            bill_id: compute_one_bill(local, bill_id, db_path, stored_text=stored_text)
+            for bill_id, stored_text in higher_texts.items()
+        }
+        needed_diffs = {
+            bill_id_map[bill_id] for bill_id, diffs in recomputed.items()
+            if has_corpus_miss(diffs)
+        }
+        # Use the same preservation source if both passes found this remote bill.
+        stored = {
+            bill_id: first_pass_diffs[bill_id]
+            for bill_id in needed_diffs & first_pass_diffs.keys()
+        }
+        stored.update(_stored_diffs_by_bill(client, needed_diffs - stored.keys()))
+
+    has_flags = _has_column(local, "bills", "touches_rulespec")
+    has_backlog = _has_column(local, "bills", "needs_new_encoding")
+    hydrated = {}
+    for bill_id, diffs in recomputed.items():
+        merged, kept = diffs, 0
+        remote = stored.get(bill_id_map[bill_id])
+        if remote is not None:
+            merged, kept = preserve_stored_sections(
+                diffs, remote["diffs"],
+                stored_as_of=remote.get("last_scraped_at"),
+            )
+        _save_hydrated_diff(local, bill_id, merged,
+                            has_flags=has_flags, has_backlog=has_backlog)
+        hydrated[bill_id] = merged, kept
+    local.commit()
+    return hydrated
+
+
+def _save_hydrated_diff(
+    local: sqlite3.Connection, bill_id: str, diffs: dict, *,
+    has_flags: bool, has_backlog: bool,
+) -> None:
+    touches_corpus, touches_rulespec, needs_new = touch_flags(diffs["sections"])
+    local.execute(
+        "UPDATE bills SET diffs = ? WHERE id = ?",
+        (json.dumps(diffs), bill_id),
+    )
+    if has_flags:
+        local.execute(
+            "UPDATE bills SET touches_corpus = ?, touches_rulespec = ?"
+            " WHERE id = ?",
+            (int(touches_corpus), int(touches_rulespec), bill_id),
+        )
+    if has_backlog:
+        local.execute(
+            "UPDATE bills SET needs_new_encoding = ? WHERE id = ?",
+            (int(needs_new), bill_id),
+        )
 
 
 def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
