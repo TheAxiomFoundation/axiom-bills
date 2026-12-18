@@ -5,7 +5,7 @@ the Postgres shape, and upserts into the matching ``bills.*`` table on
 the Supabase project pointed at by:
 
     SUPABASE_URL          — https://<project>.supabase.co
-    SUPABASE_SERVICE_KEY  — service-role key (never anon)
+    SUPABASE_SERVICE_KEY  — secret or legacy service-role key (never anon)
 
 The script is idempotent: runs as many times as you like, mutates only
 the rows whose primary key matches. It also precomputes per-bill diffs
@@ -30,6 +30,7 @@ from .section_preservation import (
     preserve_stored_sections,
     touch_flags,
 )
+from .supabase_headers import project_headers, redact_key
 from .version_rank import stage_rank
 
 # Supabase/PostgREST occasionally times out or returns a transient 5xx on a
@@ -77,8 +78,7 @@ def _client() -> httpx.Client:
     return httpx.Client(
         base_url=REST,
         headers={
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
+            **project_headers(SUPABASE_KEY),
             "Content-Profile": "bills",   # writes into the `bills` schema
             "Accept-Profile": "bills",
             "Content-Type": "application/json",
@@ -110,7 +110,7 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
         if resp.status_code >= 300:
             raise RuntimeError(
                 f"Supabase read from {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         batch = resp.json()
         rows.extend(batch)
@@ -169,7 +169,7 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
         if resp.status_code >= 300:
             raise RuntimeError(
                 f"Supabase write to {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         written += len(batch)
     return written
@@ -653,7 +653,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from axiom_encodings failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             # encoded_rules/atoms get fresh uuids on every local re-index
@@ -673,7 +673,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from encoded_rules failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             rule_rows = _rows(local, """
@@ -777,7 +777,7 @@ def sync(db_path: str) -> dict[str, int]:
                         if resp.status_code >= 300:
                             raise RuntimeError(
                                 f"Supabase delete from rule_variants failed "
-                                f"({resp.status_code}): {resp.text[:500]}"
+                                f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                             )
                     counts["rule_variants_deleted"] = len(stale_variant_ids)
             except sqlite3.OperationalError as exc:

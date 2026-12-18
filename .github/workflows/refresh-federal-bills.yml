@@ -113,14 +113,11 @@ jobs:
           import os
           import sys
           import httpx
+          from axiom_bills._common.supabase_headers import project_headers, redact_key
 
           url = os.environ["SUPABASE_URL"].rstrip("/")
           key = os.environ["SUPABASE_SERVICE_KEY"]
-          headers = {
-              "apikey": key,
-              "Authorization": f"Bearer {key}",
-              "Accept-Profile": "bills",
-          }
+          headers = {**project_headers(key), "Accept-Profile": "bills"}
           params = {
               "select": "last_scraped_at",
               "jurisdiction": "eq.us",
@@ -134,7 +131,7 @@ jobs:
               timeout=30,
           )
           if response.status_code >= 300:
-              print(response.text[:500], file=sys.stderr)
+              print(redact_key(response.text, key)[:500], file=sys.stderr)
               response.raise_for_status()
           rows = response.json()
           if rows:

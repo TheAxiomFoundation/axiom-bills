@@ -40,14 +40,11 @@ from axiom_bills._common.corpus_client import (  # noqa: E402
     SUPABASE_KEY,
     SUPABASE_URL,
 )
+from axiom_bills._common.supabase_headers import project_headers  # noqa: E402
 
 OUT = HERE / "slicer_cases.json.gz"
 
-HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Accept-Profile": "corpus",
-}
+HEADERS = {**project_headers(SUPABASE_KEY), "Accept-Profile": "corpus"}
 
 # Sections to sample before curation. Corpus paging (offset / Range) is
 # unreliable on this view, so we take one ordered page.

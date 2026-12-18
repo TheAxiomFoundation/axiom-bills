@@ -13,6 +13,12 @@ type PostgrestLike = {
 };
 
 export function errorMessage(err: unknown): string {
+  const message = formatError(err);
+  const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
+  return key ? message.replaceAll(key, "[redacted]") : message;
+}
+
+function formatError(err: unknown): string {
   if (err == null) return "Unknown error";
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
