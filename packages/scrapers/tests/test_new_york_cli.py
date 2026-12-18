@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import traceback
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -61,7 +62,7 @@ def runs(db: str) -> list[dict]:
     conn = sqlite3.connect(db)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "SELECT finished_at, error, bills_seen FROM scrape_runs ORDER BY started_at"
+        "SELECT finished_at, error, bills_seen, bills_new, actions_new FROM scrape_runs ORDER BY started_at"
     ).fetchall()
     conn.close()
     return [dict(row) for row in rows]
@@ -169,7 +170,27 @@ def _january_api() -> dict[str, httpx.Response]:
     }
 
 
-@settings(max_examples=12)
+@pytest.mark.parametrize("code", [429, 503])
+def test_over_policy_retry_after_stops_the_whole_january_dispatch(db, monkeypatch, code) -> None:
+    save(db, "S1", "S2")
+    api = FakeOpenLeg(
+        print_nos=["S1", "S2"],
+        replies={**_january_api(), "S1": status(code, retry_after="1200")},
+    )
+    clock = install(monkeypatch, api)
+    monkeypatch.setattr(ny_module, "_current_session_year", lambda: 2027)
+
+    january = scrape("--time-budget-minutes", "28")
+
+    assert january.exit_code == 3, january.output
+    assert [r.url.path for r in api.requests[1:]] == ["/api/3/bills/2025/S1"]
+    assert max(clock.sleeps) < 1
+    assert saved(db).pending == ["S2", "S1"]
+    assert read_refresh_state("us-ny", "2027-2028 Regular Session", db) is None
+    assert len(runs(db)) == 1
+
+
+@settings(deadline=None, max_examples=12)
 @given(count=st.integers(3, 6), fetched=st.integers(1, 2))
 def test_january_dispatch_drains_a_partial_december_load(tmp_path_factory, count, fetched) -> None:
     with (
@@ -257,6 +278,33 @@ def test_january_dispatch_preserves_drained_work_when_current_listing_is_empty(
     assert stored(db) == ["S1"]
     assert saved(db).pending == []
     assert read_refresh_state("us-ny", "2027-2028 Regular Session", db) is None
+
+
+@settings(deadline=None)
+@given(fetched=st.integers(1, 4), expires=st.booleans())
+def test_later_session_planning_exits_match_the_readme(tmp_path_factory, fetched, expires) -> None:
+    with (
+        TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as temp,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        path = make_db(Path(temp))
+        mp.setattr(cli, "DEFAULT_DB", path)
+        mp.setattr(ny_module, "_current_session_year", lambda: 2027)
+        names = list(numbered("S", fetched))
+        save(path, *names)
+        install(mp, FakeOpenLeg(print_nos=names, latency=1, replies={"/bills/2027": status(500)}))
+        # One second for the prior feed and each bill. Either the deadline
+        # interrupts the next listing or its HTTP error arrives first.
+        seconds = 1 + fetched + (0.5 if expires else 1.5)
+        result = scrape("--time-budget-minutes", str(seconds / 60))
+
+        assert result.exit_code == (4 if expires else 3), result.output
+        assert stored(path) == names
+        readme = Path(__file__).resolve().parents[3] / "README.md"
+        row = next(line for line in readme.read_text().splitlines()
+                   if line.startswith(f"| {result.exit_code} |"))
+        assert "planning a later session" in row
+        assert ("other than the budget" in row) == (not expires)
 
 
 def test_session_rolls_over_at_new_york_midnight(monkeypatch) -> None:
@@ -384,6 +432,37 @@ def test_a_database_failure_stops_the_run_and_saves_no_place(db, monkeypatch) ->
     assert run["finished_at"] is not None
     assert run["error"] == "OperationalError: disk full"
     assert run["bills_seen"] == 1
+    assert stored(db) == ["S1"]
+    assert run["bills_new"] == run["actions_new"] == 1
+
+
+@settings(deadline=None)
+@given(committed=st.sampled_from([0, 1, 2, 24, 25, 26]))
+def test_failed_commit_counts_only_committed_bills_and_actions(tmp_path_factory, committed) -> None:
+    with (
+        TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as temp,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        path = make_db(Path(temp))
+        mp.setattr(cli, "DEFAULT_DB", path)
+        mp.setattr(ny_module, "_current_session_year", lambda: 2025)
+        install(mp, FakeOpenLeg(print_nos=list(numbered("S", committed + 1))))
+        connect = db_module.connect
+
+        @contextmanager
+        def fail_before_commit(db_path):
+            with connect(db_path) as conn:
+                yield conn
+                if conn.execute("SELECT count(*) FROM bills").fetchone()[0] > committed:
+                    raise sqlite3.OperationalError("commit failed")
+
+        mp.setattr(db_module, "connect", fail_before_commit)
+        result = scrape()
+        assert isinstance(result.exception, sqlite3.OperationalError)
+        [run] = runs(path)
+        assert run["error"] == "OperationalError: commit failed"
+        assert len(stored(path)) == committed
+        assert run["bills_seen"] == run["bills_new"] == run["actions_new"] == committed
 
 
 # --- Runs that save no place -------------------------------------------------

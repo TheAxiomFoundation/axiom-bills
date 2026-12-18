@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common import http as http_module
@@ -107,6 +107,36 @@ def test_a_503_waits_at_least_its_retry_after_and_keeps_backing_off(monkeypatch)
     assert client.get(URL).status_code == 200
 
     assert clock.sleeps == [3.0, 2.0, 4.0]
+
+
+@CLIENT_EXAMPLES
+@example(asked=20, remaining=60)
+@example(asked=20, remaining=20)
+@given(asked=st.integers(1, 300), remaining=st.integers(1, 350))
+def test_terminal_retry_after_applies_to_the_next_bill(asked, remaining) -> None:
+    starts = []
+
+    def handle(request):
+        starts.append(clock.now)
+        clock.now += 0.25
+        return _status(503, str(asked)) if len(starts) <= 5 else _status(200)
+
+    with pytest.MonkeyPatch.context() as mp:
+        client, clock = _install(mp, handle, policy=RetryPolicy(attempts=5), min_interval=0.1)
+        with client:
+            with pytest.raises(httpx.HTTPStatusError):
+                client.get(URL)
+            assert len(starts) == 5
+            last_response = clock.now
+            client.retry_deadline = last_response + remaining
+            next_bill = "https://api.example.test/another-bill"
+            if remaining <= asked:
+                with pytest.raises(RetryDeadlineReached):
+                    client.get(next_bill)
+                assert len(starts) == 5 and clock.now == last_response
+            else:
+                assert client.get(next_bill).status_code == 200
+                assert starts[-1] >= last_response + asked
 
 
 def test_jitter_adds_to_a_wait_and_never_shortens_it(monkeypatch) -> None:

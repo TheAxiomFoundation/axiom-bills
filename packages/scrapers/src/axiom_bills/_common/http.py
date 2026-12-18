@@ -86,15 +86,8 @@ def _status_error(response: httpx.Response) -> httpx.HTTPStatusError:
     )
 
 
-def _retry_delay(error: Exception, attempt: int, policy: RetryPolicy) -> float | None:
-    """Seconds to wait after a failed attempt, or None if we shouldn't retry."""
-    wait = min(2.0 ** (attempt - 1), MAX_BACKOFF_SECONDS)
-    if isinstance(error, httpx.HTTPStatusError):
-        asked = retry_after_seconds(error.response)
-        if asked is not None:
-            if asked > policy.max_retry_after_seconds:
-                return None
-            wait = max(wait, asked)
+def _retry_delay(attempt: int, asked: float = 0.0) -> float:
+    wait = max(asked, min(2.0 ** (attempt - 1), MAX_BACKOFF_SECONDS))
     return wait * (1 + random.uniform(0, MAX_JITTER_FRACTION))
 
 
@@ -121,6 +114,7 @@ class RateLimitedClient:
         self._async_http: tuple[asyncio.Runner, httpx.AsyncClient] | None = None
         self._min_interval = min_interval_per_host
         self._last_request: dict[str, float] = {}
+        self._retry_at: dict[str, float] = {}
         self._lock = threading.Lock()
         self._retry_policy = retry_policy
         # Absolute time.monotonic() deadline for requests, pacing and retries.
@@ -130,11 +124,20 @@ class RateLimitedClient:
         if self.retry_deadline is not None and time.monotonic() + delay >= self.retry_deadline:
             raise RetryDeadlineReached("the time budget ran out") from None
 
+    def cooldown_exceeds_policy(self, url: str) -> bool:
+        with self._lock:
+            remaining = self._retry_at.get(urlsplit(url).netloc, 0.0) - time.monotonic()
+            return remaining > self._retry_policy.max_retry_after_seconds
+
     def _wait_for(self, url: str) -> None:
         host = urlsplit(url).netloc
         with self._lock:
+            now = time.monotonic()
+            cooldown = self._retry_at.get(host, 0.0) - now
+            if cooldown > self._retry_policy.max_retry_after_seconds:
+                raise httpx.RequestError("Retry-After exceeds the maximum wait")
             last = self._last_request.get(host, 0.0)
-            wait = self._min_interval - (time.monotonic() - last)
+            wait = max(cooldown, self._min_interval - (now - last))
             if wait > 0:
                 self._check_deadline(wait)
                 time.sleep(wait)
@@ -179,18 +182,26 @@ class RateLimitedClient:
                     response = runner.run(
                         self._send_before_deadline(client, deadline, method, url, **kwargs)
                     )
-                if not policy.retries_status(response.status_code):
-                    return response
-                raise _status_error(response)
-            except httpx.HTTPStatusError as error:
-                delay = None if attempt >= policy.attempts else _retry_delay(error, attempt, policy)
-                if delay is None:
-                    raise
             except httpx.TransportError as error:
                 self._check_deadline()
                 if attempt >= policy.attempts or not policy.resends(error):
                     raise
-                delay = _retry_delay(error, attempt, policy)
+                delay = _retry_delay(attempt)
+            else:
+                # A server's wait applies to the next request to this host,
+                # even if this response is the final attempt for this URL.
+                asked = retry_after_seconds(response) if "Retry-After" in response.headers else None
+                if asked:
+                    host = urlsplit(url).netloc
+                    with self._lock:
+                        self._retry_at[host] = max(
+                            self._retry_at.get(host, 0.0), time.monotonic() + asked
+                        )
+                if not policy.retries_status(response.status_code):
+                    return response
+                if attempt >= policy.attempts or (asked and asked > policy.max_retry_after_seconds):
+                    raise _status_error(response)
+                delay = _retry_delay(attempt, asked or 0.0)
             if self.retry_deadline is not None and time.monotonic() + delay >= self.retry_deadline:
                 raise RetryDeadlineReached(
                     f"{method} attempt {attempt} failed with {delay:.0f}s to wait, past the deadline"

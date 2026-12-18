@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx
 
-from .db import refresh_states, write_refresh_state
+from .db import action_fingerprint, refresh_states, write_refresh_state
 from .models import RefreshState
 from .section_preservation import (
     has_corpus_miss,
@@ -53,10 +53,11 @@ def _send_with_retry(
     for attempt in range(attempts):
         try:
             resp = send()
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
+        except httpx.RequestError as exc:
             last_exc = exc
-            if attempt == attempts - 1:
-                raise
+            if not isinstance(exc, httpx.TransportError) or attempt == attempts - 1:
+                # Keep request headers and any echoed project key out of tracebacks.
+                raise type(exc)(redact_key(str(exc), SUPABASE_KEY)) from None
             time.sleep(base_delay * (2 ** attempt))
             continue
         if resp.status_code in _RETRY_STATUS and attempt < attempts - 1:
@@ -347,6 +348,41 @@ def _remote_child_ids(
     }
 
 
+def _action_rows(
+    client: httpx.Client, local: sqlite3.Connection, bill_id_map: dict[str, str],
+) -> list[dict]:
+    """Match actions by content even when either database has legacy keys."""
+    actions = {}
+    for row in local.execute("""
+        SELECT id, bill_id, occurred_at, chamber, action_text,
+               normalized_status, source_url, ingested_at
+          FROM bill_actions
+    """):
+        bill_id = bill_id_map[row["bill_id"]]
+        fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
+        # Send each conflict key at most once, even from a pre-upgrade database.
+        actions.setdefault((bill_id, fp), dict(row, bill_id=bill_id, fingerprint=fp))
+
+    existing = {}
+    for row in _remote_rows_by_in(
+        client, "bill_actions",
+        select="id,bill_id,occurred_at,action_text,fingerprint,ingested_at",
+        column="bill_id", values=(bill_id for bill_id, _ in actions),
+    ):
+        fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
+        key = (row["bill_id"], fp)
+        # Prefer the current key if a previous sync already created duplicates.
+        if key not in existing or row["fingerprint"] == fp:
+            existing[key] = row
+
+    for key, action in actions.items():
+        if stored := existing.get(key):
+            # Updating a legacy event must target its actual conflict key.
+            for field in ("id", "fingerprint", "ingested_at"):
+                action[field] = stored[field]
+    return list(actions.values())
+
+
 def _stored_diffs_by_bill(
     client: httpx.Client, remote_bill_ids: Iterable[str],
 ) -> dict[str, dict]:
@@ -509,34 +545,9 @@ def sync(db_path: str) -> dict[str, int]:
         )
 
         # 4. Bill actions
-        rows = []
-        for r in local.execute("""
-            SELECT id, bill_id, occurred_at, chamber, action_text,
-                   normalized_status, source_url, fingerprint, ingested_at
-              FROM bill_actions
-        """):
-            rows.append({
-                "id": r["id"],
-                "bill_id": bill_id_map.get(r["bill_id"], r["bill_id"]),
-                "occurred_at": r["occurred_at"],
-                "chamber": r["chamber"],
-                "action_text": r["action_text"],
-                "normalized_status": r["normalized_status"],
-                "source_url": r["source_url"],
-                "fingerprint": r["fingerprint"],
-                "ingested_at": r["ingested_at"],
-            })
-        child_id_map = _remote_child_ids(
-            client,
-            "bill_actions",
-            rows=rows,
-            select="fingerprint",
-            key_columns=("fingerprint",),
-        )
-        for row in rows:
-            row["id"] = child_id_map[row["id"]]
         counts["bill_actions"] = _upsert(
-            client, "bill_actions", rows, on_conflict="bill_id,fingerprint"
+            client, "bill_actions", _action_rows(client, local, bill_id_map),
+            on_conflict="bill_id,fingerprint",
         )
 
         # 5. Bill versions

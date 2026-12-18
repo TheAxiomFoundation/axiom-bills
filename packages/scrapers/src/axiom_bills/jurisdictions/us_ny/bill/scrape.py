@@ -230,6 +230,10 @@ class NewYorkScraper(BillScraper):
     def _past_deadline(self) -> bool:
         return self._deadline is not None and time.monotonic() >= self._deadline
 
+    @property
+    def retry_after_too_long(self) -> bool:
+        return self.http.cooldown_exceeds_policy(API_ROOT)
+
     def next_refresh_state(self) -> RefreshState | None:
         """Where the next run picks up, or None if this run never got its work list.
 
@@ -248,17 +252,28 @@ class NewYorkScraper(BillScraper):
         # changes during the load then shows up in the next run's feed range.
         end = feed_end(_utc_now())
         saved = self.refresh_state
+        names = []
+        relist = saved is None
+        what = "the update feed"
         try:
-            if saved is None:
-                names = self._list_session_bills()
-            else:
-                names = [*saved.pending, *self._changed_bills(saved.feed_cursor, end)]
+            if saved is not None:
+                try:
+                    cursor = datetime.fromisoformat(saved.feed_cursor)
+                except ValueError:
+                    raise _ApiCallFailed(f"the saved cursor {saved.feed_cursor!r} isn't a time") from None
+                names = [*saved.pending, *self._changed_bills(cursor, end)]
+                # Offset checks cannot detect every reorder. Reconcile the active
+                # session on the first poll of a new month, behind pending work.
+                relist = (
+                    (cursor.year, cursor.month) < (end.year, end.month)
+                    and self.session_year == _current_session_year()
+                )
+            if relist:
+                what = "the bill list"
+                names.extend(self._list_session_bills())
         except (_ApiCallFailed, RetryDeadlineReached) as error:
             self.out_of_time = isinstance(error, RetryDeadlineReached)
-            what = "the bill list" if saved is None else "the update feed"
             raise ScrapeFailed(f"Couldn't read {what} to the end: {error}") from None
-        if saved is None and not names:
-            raise ScrapeFailed(f"The bill list for session {self.session_year} came back empty")
         self._unfinished = dict.fromkeys(names)
         self._feed_cursor = end.isoformat()
 
@@ -269,13 +284,12 @@ class NewYorkScraper(BillScraper):
             names.append(_base_print_no(item))
             if self.limit is not None and len(names) >= self.limit:
                 break
+        if not names:
+            raise ScrapeFailed(f"The bill list for session {self.session_year} came back empty")
         return names
 
-    def _changed_bills(self, cursor: str, end: datetime) -> list[str]:
-        try:
-            start = feed_start(datetime.fromisoformat(cursor))
-        except ValueError:
-            raise _ApiCallFailed(f"the saved cursor {cursor!r} isn't a time") from None
+    def _changed_bills(self, cursor: datetime, end: datetime) -> list[str]:
+        start = feed_start(cursor)
         names: list[str] = []
         for token in self._read_list(
             f"/bills/updates/{start.isoformat()}/{end.isoformat()}", {}
@@ -290,8 +304,9 @@ class NewYorkScraper(BillScraper):
         return names
 
     def _read_list(self, path: str, params: dict[str, str]) -> Iterator[object]:
-        """Every item of a paged list, read the way the API's conventions page says."""
+        """Overlap pages by one item so a shifted boundary cannot skip a bill."""
         offset = 1
+        boundary = None
         while True:
             if self._past_deadline():
                 raise RetryDeadlineReached(f"the time budget ran out at item {offset}")
@@ -301,7 +316,7 @@ class NewYorkScraper(BillScraper):
             if type(total) is not int or total < 0 or not isinstance(items, list):
                 raise _ApiCallFailed("a list page with invalid total or items")
             if not items:
-                if offset > total:
+                if boundary is None and offset > total:
                     return
                 raise _ApiCallFailed(f"an empty list page at {offset} of {total}")
             offset_start = payload.get("offsetStart", offset)
@@ -314,10 +329,18 @@ class NewYorkScraper(BillScraper):
                 or offset_end > total
             ):
                 raise _ApiCallFailed(f"a list page at {offset} with inconsistent offsets")
-            yield from items
+            if boundary is not None:
+                if items[0] != boundary:
+                    raise _ApiCallFailed(f"the list changed at offset {offset}")
+                if offset_end == offset and offset_end < total:
+                    raise _ApiCallFailed(f"a list page at {offset} made no progress")
+                yield from items[1:]
+            else:
+                yield from items
             if offset_end == total:
                 return
-            offset = offset_end + 1
+            boundary = items[-1]
+            offset = offset_end
 
     def _get_api(self, path: str, params: dict) -> dict:
         """The JSON body of one successful API call, or _ApiCallFailed."""
@@ -396,7 +419,7 @@ class NewYorkScraper(BillScraper):
         self._failure_reasons[str(failure)] += 1
         self._failures_in_a_row += 1
         self._removals_in_a_row = 0
-        if failure.stops_the_run:
+        if failure.stops_the_run or self.retry_after_too_long:
             self._stop_reason = f"{failure} on {print_no}"
         elif self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
             self._stop_reason = f"{MAX_FAILURES_IN_A_ROW} bills in a row failed"

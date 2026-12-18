@@ -15,10 +15,9 @@ import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-
 from typing import Iterator
-from datetime import datetime
 
 from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
@@ -64,12 +63,16 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
-def _fingerprint(bill_id: str, action: BillAction) -> str:
-    h = hashlib.sha256()
-    h.update(bill_id.encode())
-    h.update(action.occurred_at.isoformat().encode())
-    h.update(action.action_text.encode())
-    return h.hexdigest()
+def action_fingerprint(occurred_at: datetime, action_text: str) -> str:
+    """Identify a dated action within a bill, independent of the runner's UUID.
+
+    Postgres returns timestamptz in UTC. Treat naive SQLite times as UTC too,
+    so the same moment and text have one fingerprint in both databases.
+    """
+    if occurred_at.tzinfo is not None:
+        occurred_at = occurred_at.astimezone(UTC).replace(tzinfo=None)
+    moment = occurred_at.isoformat(timespec="microseconds")
+    return "a1:" + hashlib.sha256(f"{moment}\n{action_text}".encode()).hexdigest()
 
 
 def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bill],
@@ -98,24 +101,29 @@ def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bi
         for bill in bills_iter:
             with connect(db_path) as conn:
                 bill_id, is_new = _upsert_bill(conn, bill, session_id)
-                if is_new:
-                    counts["bills_new"] += 1
-                counts["actions_new"] += _insert_actions(conn, bill_id, bill.actions)
+                actions_new = _insert_actions(conn, bill_id, bill.actions)
                 _upsert_versions(conn, bill_id, bill)
                 _refresh_current_status(conn, bill_id)
-                counts["bills_seen"] += 1
+                # The periodic update commits with this bill. Keep the failure
+                # handler's totals at the previous commit until COMMIT succeeds.
+                next_counts = {
+                    "bills_seen": counts["bills_seen"] + 1,
+                    "bills_new": counts["bills_new"] + is_new,
+                    "actions_new": counts["actions_new"] + actions_new,
+                }
                 # Periodically flush running totals onto scrape_runs so an
                 # observer (or interrupted shell) can see progress mid-run.
-                if counts["bills_seen"] % 25 == 0:
+                if next_counts["bills_seen"] % 25 == 0:
                     conn.execute(
                         """
                         UPDATE scrape_runs
                            SET bills_seen=?, bills_new=?, actions_new=?
                          WHERE id=?
                         """,
-                        (counts["bills_seen"], counts["bills_new"],
-                         counts["actions_new"], run_id),
+                        (next_counts["bills_seen"], next_counts["bills_new"],
+                         next_counts["actions_new"], run_id),
                     )
+            counts = next_counts
     except Exception as error:
         # Record the failure, so that last_successful_scrape never counts this
         # run, then let the caller decide what to do about it.
@@ -300,9 +308,19 @@ def _insert_actions(
 ) -> int:
     if not actions:
         return 0
+    # An existing SQLite database can still hold the old UUID-based keys.
+    legacy = {
+        action_fingerprint(datetime.fromisoformat(when), text)
+        for when, text in conn.execute(
+            "SELECT occurred_at, action_text FROM bill_actions "
+            "WHERE bill_id = ? AND fingerprint NOT LIKE 'a1:%'", (bill_id,)
+        )
+    }
     inserted = 0
     for action in actions:
-        fp = _fingerprint(bill_id, action)
+        fp = action_fingerprint(action.occurred_at, action.action_text)
+        if fp in legacy:
+            continue
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO bill_actions

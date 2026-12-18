@@ -499,15 +499,17 @@ def list_jurisdictions() -> None:
               help="Scrape but do not write to Postgres.")
 @click.option("--time-budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None,
               help="New York only: stop fetching bills after this long and save the "
-                   f"rest for the next run. Exits {EXIT_OUT_OF_TIME} if bills remain.")
+                   f"rest for the next run. Exits {EXIT_OUT_OF_TIME} for a budget-only "
+                   "stop after fetching a bill.")
 def scrape(jurisdiction: str, limit: int | None, congress: int | None,
            bill: tuple[str, ...], since: str | None, dry_run: bool,
            time_budget_minutes: float | None) -> None:
     """Run a scraper end-to-end.
 
     A scraper that keeps refresh state can exit with two more codes, and leaves
-    bills worth syncing and a saved place behind in both: 3 when some bills
-    failed, and 4 when the time budget ran out with bills left to fetch.
+    a checkpoint in both cases. Exit 4 means the budget alone stopped the
+    scrape after fetching a bill. Exit 3 means a bill or a later plan failed,
+    or the budget ran out after planning but before fetching any bill.
     """
     cls = REGISTRY[jurisdiction]
     if time_budget_minutes is not None and not cls.supports_refresh_state:
@@ -618,6 +620,8 @@ def _scrape_new_york(scraper: NewYorkScraper) -> None:
             if failure is not None:
                 click.echo(f"Scrape failed: {failure}", err=True)
                 status = EXIT_BILLS_FAILED
+                if scraper.retry_after_too_long:
+                    break
             if scraper.out_of_time:
                 click.echo(f"The time budget ran out. Bills still pending: {len(state.pending)}.", err=True)
                 status = status or EXIT_OUT_OF_TIME

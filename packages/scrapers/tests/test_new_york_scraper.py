@@ -6,13 +6,14 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from axiom_bills._common.base import ScrapeFailed
 from axiom_bills._common.db import write, write_streaming
 from axiom_bills._common.http import RetryPolicy
 from axiom_bills._common.models import Chamber, RefreshState, ScrapeResult
+from axiom_bills.jurisdictions.us_ny.bill import scrape as ny_module
 from axiom_bills.jurisdictions.us_ny.bill.scrape import (
     API_ROOT,
     ET,
@@ -55,6 +56,88 @@ def _listing_requests(api: FakeOpenLeg) -> list[httpx.Request]:
 # --- The bill list -----------------------------------------------------------
 
 
+@example(page_size=1)
+@given(page_size=st.integers(2, 12))
+def test_constant_total_shift_cannot_checkpoint_a_skipped_bill(page_size) -> None:
+    # S1 disappears and a new bill arrives after the first (possibly short)
+    # page. With a one-item first page, offset 2 now skips the unchanged S2.
+    names = list(numbered("S", page_size + 3))
+    first = httpx.Response(200, json={
+        "total": len(names) - 1, "offsetStart": 1, "offsetEnd": page_size,
+        "result": {"items": [
+            {"basePrintNo": n, "session": 2025, "basePrintNoStr": f"{n}-2025"}
+            for n in names[:page_size]
+        ]},
+    })
+    api = FakeOpenLeg(print_nos=names[1:], replies={BILL_LIST: [first]})
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, api)
+        scraper = scraper_for()
+        bills, failure = drain(scraper)
+        assert failure is not None
+        assert bills == [] and api.bill_names() == []
+        assert scraper.next_refresh_state() is None
+
+        bills, failure = drain(scraper_for())
+        assert failure is None
+        assert [bill.number for bill in bills] == names[1:]
+
+
+@pytest.mark.parametrize("shrank", [False, True], ids=["no-progress", "missing-boundary"])
+def test_unusable_page_boundary_fails_planning(monkeypatch, shrank) -> None:
+    first = httpx.Response(200, json={
+        "total": 3, "offsetEnd": 2, "result": {"items": [{"basePrintNo": "S1"}, {"basePrintNo": "S2"}]},
+    })
+    boundary = httpx.Response(200, json={
+        "total": 1 if shrank else 3, "offsetEnd": 1 if shrank else 2,
+        "result": {"items": [] if shrank else [{"basePrintNo": "S2"}]},
+    })
+    api = FakeOpenLeg(print_nos=["S1", "S2", "S3"], replies={BILL_LIST: [first, boundary]})
+    install(monkeypatch, api)
+    scraper = scraper_for()
+    bills, failure = drain(scraper)
+    assert failure is not None and bills == []
+    assert len(_listing_requests(api)) == 2
+    assert scraper.next_refresh_state() is None
+
+
+@given(month=st.integers(1, 10), pending=st.lists(st.sampled_from(["S3", "S4"]), unique=True))
+def test_monthly_listing_recovers_unchanged_bills_after_pending_and_feed(month, pending) -> None:
+    api = FakeOpenLeg(print_nos=["S1", "S2", "S3", "S4"])
+    api.changes = [("2026-11-06T09:30:00", "S2", 2025)]
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, api)
+        mp.setattr(ny_module, "_current_session_year", lambda: 2025)
+        scraper = scraper_for()
+        scraper.refresh_state = _state(*pending, cursor=f"2026-{month:02}-01T00:00:00")
+        bills, failure = drain(scraper)
+
+        assert failure is None
+        assert [b.number for b in bills] == list(dict.fromkeys([*pending, "S2", *api.print_nos]))
+        assert len(_listing_requests(api)) == 1
+        api.requests.clear()
+        again = scraper_for()
+        again.refresh_state = scraper.next_refresh_state()
+        bills, failure = drain(again)
+        assert failure is None
+        assert [b.number for b in bills] == ["S2"]
+        assert _listing_requests(api) == []
+
+
+def test_failed_monthly_listing_does_not_advance_the_feed(monkeypatch) -> None:
+    api = FakeOpenLeg(print_nos=[], changes=[("2026-11-06T09:30:00", "S2", 2025)])
+    install(monkeypatch, api)
+    monkeypatch.setattr(ny_module, "_current_session_year", lambda: 2025)
+    scraper = scraper_for()
+    scraper.refresh_state = _state("S1", cursor="2026-10-31T22:00:00")
+
+    bills, failure = drain(scraper)
+
+    assert failure is not None and bills == []
+    assert api.bill_names() == []
+    assert scraper.next_refresh_state() is None
+
+
 def test_the_listing_asks_for_ids_on_every_page_and_omits_the_removed_options(monkeypatch) -> None:
     api = FakeOpenLeg(print_nos=list(numbered("S", PAGE_SIZE + 1)))
     install(monkeypatch, api)
@@ -64,7 +147,7 @@ def test_the_listing_asks_for_ids_on_every_page_and_omits_the_removed_options(mo
     assert failure is None
     assert len(bills) == PAGE_SIZE + 1
     listings = [dict(r.url.params) for r in _listing_requests(api)]
-    assert [params["offset"] for params in listings] == ["1", str(PAGE_SIZE + 1)]
+    assert [params["offset"] for params in listings] == ["1", str(PAGE_SIZE)]
     for params in listings:
         assert params["idsOnly"] == "true"
         assert params["limit"] == str(PAGE_SIZE)
@@ -75,7 +158,7 @@ def test_the_listing_asks_for_ids_on_every_page_and_omits_the_removed_options(mo
         assert "sort" not in params
 
 
-def test_the_next_page_starts_after_the_last_item_the_api_sent(monkeypatch) -> None:
+def test_the_next_page_rechecks_the_last_item_the_api_sent(monkeypatch) -> None:
     # A page can hold fewer items than the limit, and the docs say to go by offsetEnd.
     first_page = httpx.Response(
         200,
@@ -88,7 +171,10 @@ def test_the_next_page_starts_after_the_last_item_the_api_sent(monkeypatch) -> N
     )
     second_page = httpx.Response(
         200,
-        json={"success": True, "total": 3, "offsetEnd": 3, "result": {"items": [{"basePrintNo": "S3"}]}},
+        json={
+            "success": True, "total": 3, "offsetStart": 2, "offsetEnd": 3,
+            "result": {"items": [{"basePrintNo": "S2"}, {"basePrintNo": "S3"}]},
+        },
     )
     api = FakeOpenLeg(print_nos=["S1", "S2", "S3"], replies={BILL_LIST: [first_page, second_page]})
     install(monkeypatch, api)
@@ -97,7 +183,7 @@ def test_the_next_page_starts_after_the_last_item_the_api_sent(monkeypatch) -> N
 
     assert failure is None
     assert [bill.number for bill in bills] == ["S1", "S2", "S3"]
-    assert [r.url.params["offset"] for r in _listing_requests(api)] == ["1", "3"]
+    assert [r.url.params["offset"] for r in _listing_requests(api)] == ["1", "2"]
 
 
 def test_each_bill_comes_from_its_own_request_without_its_full_text(monkeypatch) -> None:
@@ -416,22 +502,23 @@ def test_a_session_with_no_bills_fails_the_run(monkeypatch) -> None:
     assert scraper.next_refresh_state() is None
 
 
-def test_a_list_that_shrinks_as_we_page_ends_at_the_documented_empty_page(monkeypatch) -> None:
+def test_a_list_that_shrinks_as_we_page_ends_at_the_verified_boundary(monkeypatch) -> None:
     # The docs warn that lists can change while you page through them.
     first_page = httpx.Response(
         200,
         json={"success": True, "total": 2, "offsetEnd": 1, "result": {"items": [{"basePrintNo": "S1"}]}},
     )
-    past_the_end = httpx.Response(
-        200, json={"success": True, "total": 1, "result": {"items": [], "size": 0}}
+    last_item = httpx.Response(
+        200, json={"success": True, "total": 1, "offsetEnd": 1, "result": {"items": [{"basePrintNo": "S1"}]}}
     )
-    api = FakeOpenLeg(print_nos=["S1"], replies={BILL_LIST: [first_page, past_the_end]})
+    api = FakeOpenLeg(print_nos=["S1"], replies={BILL_LIST: [first_page, last_item]})
     install(monkeypatch, api)
 
     bills, failure = drain(scraper_for())
 
     assert failure is None
     assert [bill.number for bill in bills] == ["S1"]
+    assert [r.url.params["offset"] for r in _listing_requests(api)] == ["1", "1"]
 
 
 # --- The update feed ---------------------------------------------------------
