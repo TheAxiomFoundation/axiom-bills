@@ -21,10 +21,13 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
+from .db import action_fingerprint, refresh_states, write_refresh_state
+from .models import RefreshState
 from .section_preservation import (
     has_corpus_miss,
     preserve_stored_sections,
@@ -50,10 +53,11 @@ def _send_with_retry(
     for attempt in range(attempts):
         try:
             resp = send()
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
+        except httpx.RequestError as exc:
             last_exc = exc
-            if attempt == attempts - 1:
-                raise
+            if not isinstance(exc, httpx.TransportError) or attempt == attempts - 1:
+                # Keep request headers and any echoed project key out of tracebacks.
+                raise type(exc)(redact_key(str(exc), SUPABASE_KEY)) from None
             time.sleep(base_delay * (2 ** attempt))
             continue
         if resp.status_code in _RETRY_STATUS and attempt < attempts - 1:
@@ -175,6 +179,11 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
     return written
 
 
+def _names_a_missing_table(message: str) -> bool:
+    return ("PGRST205" in message or "Could not find the table" in message
+            or ("relation" in message and "does not exist" in message))
+
+
 def _tolerate_missing_table(step: Callable[[], int], *, table: str,
                             migration: str) -> int:
     """Run one sync step, skipping it when the REMOTE table is missing.
@@ -189,9 +198,7 @@ def _tolerate_missing_table(step: Callable[[], int], *, table: str,
     try:
         return step()
     except RuntimeError as exc:
-        msg = str(exc)
-        if ("PGRST205" in msg or "Could not find the table" in msg
-                or ("relation" in msg and "does not exist" in msg)):
+        if _names_a_missing_table(str(exc)):
             print(
                 f"WARNING: remote table {table} missing — apply "
                 f"supabase/migrations/{migration} in the Supabase SQL "
@@ -339,6 +346,41 @@ def _remote_child_ids(
         )
         for r in rows
     }
+
+
+def _action_rows(
+    client: httpx.Client, local: sqlite3.Connection, bill_id_map: dict[str, str],
+) -> list[dict]:
+    """Match actions by content even when either database has legacy keys."""
+    actions = {}
+    for row in local.execute("""
+        SELECT id, bill_id, occurred_at, chamber, action_text,
+               normalized_status, source_url, ingested_at
+          FROM bill_actions
+    """):
+        bill_id = bill_id_map[row["bill_id"]]
+        fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
+        # Send each conflict key at most once, even from a pre-upgrade database.
+        actions.setdefault((bill_id, fp), dict(row, bill_id=bill_id, fingerprint=fp))
+
+    existing = {}
+    for row in _remote_rows_by_in(
+        client, "bill_actions",
+        select="id,bill_id,occurred_at,action_text,fingerprint,ingested_at",
+        column="bill_id", values=(bill_id for bill_id, _ in actions),
+    ):
+        fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
+        key = (row["bill_id"], fp)
+        # Prefer the current key if a previous sync already created duplicates.
+        if key not in existing or row["fingerprint"] == fp:
+            existing[key] = row
+
+    for key, action in actions.items():
+        if stored := existing.get(key):
+            # Updating a legacy event must target its actual conflict key.
+            for field in ("id", "fingerprint", "ingested_at"):
+                action[field] = stored[field]
+    return list(actions.values())
 
 
 def _stored_diffs_by_bill(
@@ -503,34 +545,9 @@ def sync(db_path: str) -> dict[str, int]:
         )
 
         # 4. Bill actions
-        rows = []
-        for r in local.execute("""
-            SELECT id, bill_id, occurred_at, chamber, action_text,
-                   normalized_status, source_url, fingerprint, ingested_at
-              FROM bill_actions
-        """):
-            rows.append({
-                "id": r["id"],
-                "bill_id": bill_id_map.get(r["bill_id"], r["bill_id"]),
-                "occurred_at": r["occurred_at"],
-                "chamber": r["chamber"],
-                "action_text": r["action_text"],
-                "normalized_status": r["normalized_status"],
-                "source_url": r["source_url"],
-                "fingerprint": r["fingerprint"],
-                "ingested_at": r["ingested_at"],
-            })
-        child_id_map = _remote_child_ids(
-            client,
-            "bill_actions",
-            rows=rows,
-            select="fingerprint",
-            key_columns=("fingerprint",),
-        )
-        for row in rows:
-            row["id"] = child_id_map[row["id"]]
         counts["bill_actions"] = _upsert(
-            client, "bill_actions", rows, on_conflict="bill_id,fingerprint"
+            client, "bill_actions", _action_rows(client, local, bill_id_map),
+            on_conflict="bill_id,fingerprint",
         )
 
         # 5. Bill versions
@@ -1410,3 +1427,64 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
         local.commit()
     local.close()
     return counts
+
+
+REFRESH_STATE_MIGRATION = "20261106140000_refresh_state.sql"
+
+
+def hydrate_refresh_state(db_path: str, jurisdiction: str) -> dict[str, int]:
+    """Copy one jurisdiction's saved refresh state from Supabase into local SQLite.
+
+    A missing table stops the run, where other steps only warn. With no state, a
+    New York refresh starts a full load, and the migration that creates the table
+    also relabels the rows the sync would otherwise insert a second time.
+    """
+    with _client() as client:
+        try:
+            rows = _select_all(client, "refresh_state", {
+                "select": "session_name,feed_cursor,pending",
+                "jurisdiction": f"eq.{jurisdiction}",
+                "order": "session_name.asc",
+            })
+        except RuntimeError as exc:
+            if _names_a_missing_table(str(exc)):
+                raise RuntimeError(
+                    "Remote table refresh_state is missing: apply supabase/migrations/"
+                    f"{REFRESH_STATE_MIGRATION} in the Supabase SQL editor."
+                ) from exc
+            raise
+    for row in rows:
+        write_refresh_state(
+            jurisdiction,
+            row["session_name"],
+            RefreshState(feed_cursor=row["feed_cursor"], pending=row["pending"]),
+            db_path,
+        )
+    return {"sessions": len(rows)}
+
+
+def push_refresh_state(db_path: str, jurisdiction: str) -> dict[str, int]:
+    """Save one jurisdiction's refresh state to Supabase.
+
+    Sync first: the saved state tells the next run that every bill it doesn't
+    list has reached Supabase, so a run whose sync failed must never push it.
+    """
+    states = refresh_states(jurisdiction, db_path)
+    if not states:
+        raise RuntimeError(f"No local refresh state to push for {jurisdiction}.")
+    updated_at = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {
+            "jurisdiction": jurisdiction,
+            "session_name": session_name,
+            "feed_cursor": state.feed_cursor,
+            "pending": state.pending,
+            "updated_at": updated_at,
+        }
+        for session_name, state in states.items()
+    ]
+    with _client() as client:
+        written = _upsert(
+            client, "refresh_state", rows, on_conflict="jurisdiction,session_name"
+        )
+    return {"sessions": written}

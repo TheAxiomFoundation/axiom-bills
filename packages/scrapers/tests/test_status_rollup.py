@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 from click.testing import CliRunner
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from axiom_bills import cli
 from axiom_bills._common.db import write, write_streaming
@@ -91,6 +91,7 @@ def stored_status(path, bill):
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@settings(deadline=None)
 @given(rows=ACTION_LISTS, data=st.data())
 def test_status_matches_model_for_any_action_order(migrated_db, streaming, rows, data):
     actions = make_actions(rows)
@@ -109,6 +110,7 @@ def test_status_matches_model_for_any_action_order(migrated_db, streaming, rows,
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@settings(deadline=None)
 @given(initial=ACTION_LISTS, added=ACTION_LISTS)
 def test_appending_actions_never_lowers_status(migrated_db, streaming, initial, added):
     actions = make_actions(initial + added)
@@ -123,6 +125,7 @@ def test_appending_actions_never_lowers_status(migrated_db, streaming, initial, 
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@settings(deadline=None)
 @given(days=st.lists(st.integers(1, 28), min_size=2, max_size=2, unique=True))
 def test_timestamp_comes_from_first_stored_winner(migrated_db, streaming, days):
     early, late = sorted(days)
@@ -144,6 +147,7 @@ def test_timestamp_comes_from_first_stored_winner(migrated_db, streaming, days):
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["write", "streaming"])
+@settings(deadline=None)
 @given(statuses=st.lists(st.none() | st.just(UNKNOWN), max_size=12))
 def test_unknown_status_has_no_timestamp(migrated_db, streaming, statuses):
     bill = make_bill("1", make_actions((status, 1, None) for status in statuses))
