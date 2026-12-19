@@ -363,20 +363,25 @@ def _action_rows(
         # Send each conflict key at most once, even from a pre-upgrade database.
         actions.setdefault((bill_id, fp), dict(row, bill_id=bill_id, fingerprint=fp))
 
-    existing = {}
+    existing_by_fp: dict[tuple[str, str], dict] = {}
+    existing_legacy: dict[tuple[str, str], dict] = {}
     for row in _remote_rows_by_in(
         client, "bill_actions",
         select="id,bill_id,occurred_at,action_text,fingerprint,ingested_at",
         column="bill_id", values=(bill_id for bill_id, _ in actions),
     ):
-        fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
-        key = (row["bill_id"], fp)
-        # Prefer the current key if a previous sync already created duplicates.
-        if key not in existing or row["fingerprint"] == fp:
-            existing[key] = row
+        stored_fp = row.get("fingerprint") or ""
+        if stored_fp:
+            existing_by_fp[(row["bill_id"], stored_fp)] = row
+        if not stored_fp.startswith("a1:"):
+            # Only legacy pre-a1 rows need timestamp-based recomputation;
+            # current rows match by stored conflict key even if Postgres
+            # renders naive timestamps under a non-UTC session time zone.
+            fp = action_fingerprint(datetime.fromisoformat(row["occurred_at"]), row["action_text"])
+            existing_legacy.setdefault((row["bill_id"], fp), row)
 
     for key, action in actions.items():
-        if stored := existing.get(key):
+        if stored := existing_by_fp.get(key) or existing_legacy.get(key):
             # Updating a legacy event must target its actual conflict key.
             for field in ("id", "fingerprint", "ingested_at"):
                 action[field] = stored[field]
