@@ -43,9 +43,9 @@ SUPABASE_URL = os.environ.get(
 )
 SUPABASE_KEY = os.environ.get(
     "AXIOM_CORPUS_SUPABASE_KEY",
-    # Same anon key used by axiom-foundation.org. Read-only via the corpus
-    # schema profile; safe to commit. Override via env if needed.
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN3b2NwaWpxcWFoaHV3dHVhaHdjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzczMzU3NzcsImV4cCI6MjA5MjkxMTc3N30.spiF6Z6LLJmETL8eI0z_QbwgXce7J5CIqHTiXZ6K9Zk",
+    # The project's publishable key, the same one axiom.org sends to browsers.
+    # Read-only via the corpus schema profile; safe to commit. Override via env if needed.
+    "sb_publishable_VmfgrF5B8x0pF0cIwfINtA_OKYUe157",
 )
 
 
