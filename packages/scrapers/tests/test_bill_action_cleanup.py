@@ -2329,6 +2329,35 @@ def test_the_last_step_gives_up_behind_a_long_read_and_a_later_try_goes_through(
     old_table.database.as_role("service_role", AN_INSERT)
 
 
+@pytest.mark.parametrize("step", ["abort", "finish"])
+def test_a_bill_page_can_read_its_actions_while_the_last_step_waits(old_table, step) -> None:
+    """A page reads bills first, then its actions. The step that waits for that
+    page's read of bills must not hold the actions from it: the page could then
+    never end, and the step would give up every time."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    old_table.through_verify()
+    if step == "finish":
+        old_table.step("swap")
+    call = {"abort": "abort()", "finish": f"finish('{old_table.step('status')['cleanup']}')"}[step]
+    # The step gives up after 2 s on a lock, so an attempt that runs out of time
+    # runs again.
+    for _ in range(3):
+        waited = False
+        with (_open_psql(old_table.database) as page, _open_psql(old_table.database) as stepping,
+              _open_psql(old_table.database) as watcher):
+            pid = stepping.ask("select pg_backend_pid();")
+            assert page.ask("begin; select 'bills' from bills.bills limit 1;") == "bills"
+            stepping.send(f"set role {OWNER}; select bill_action_cleanup.{call} is not null;")
+            waited = _waits_for(watcher, stepping, pid, "bills.bills", "AccessExclusiveLock")
+            assert page.ask("select 'actions' from bills.bill_actions limit 1;") == "actions"
+            assert page.ask("commit; select 'read';") == "read"
+            code, errors = stepping.finish()
+        if "lock timeout" not in errors:
+            break
+
+    assert waited and code == 0, errors
+
+
 @pytest.mark.parametrize("step", ["swap", "swap-back", "abort", "finish"])
 def test_a_step_that_moves_or_drops_a_table_waits_two_seconds_at_most(old_table, step) -> None:
     """Every new read of a table queues behind an exclusive lock that waits for

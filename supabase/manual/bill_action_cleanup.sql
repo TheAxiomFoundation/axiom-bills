@@ -986,6 +986,9 @@ begin
      and exists (select from bill_action_cleanup.state where rolled_back_at is not null) then
     raise exception 'rebuild the original fingerprint key before abort';
   end if;
+  -- The table first: that locks bills.bills before the triggers need
+  -- bills.bill_actions to themselves, the order in which a bill page reads the
+  -- two. The other way round, a page that has read bills would block this step.
   drop table if exists bill_action_cleanup.bill_actions;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
@@ -1019,6 +1022,7 @@ begin
   end if;
   lock table bills.bill_actions in share row exclusive mode;
   kept := (select count(*) from bills.bill_actions);
+  -- The table before the triggers, as in abort.
   drop table if exists bill_action_cleanup_old.bill_actions;
   drop schema if exists bill_action_cleanup_old;
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
