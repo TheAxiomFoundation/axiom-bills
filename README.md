@@ -325,8 +325,7 @@ is a no-op — LLM proposals survive. When an engrossed/enrolled text
 changes the ops, the variant recomputes, the stale proposal is cleared
 with a note, and the next `propose-llm-variants` re-drafts it.
 
-When it fetches texts, the federal refresh workflow runs the whole chain,
-with the LLM steps only when `ANTHROPIC_API_KEY` is set (it checks out
+The hourly federal refresh workflow runs the whole chain (it checks out
 rulespec-us and indexes it each run). Downstream consumers read the
 `bills.current_rule_patches` view in Supabase (latest patched YAML per
 bill/file with bill status attached) or use `export-variants` locally.
@@ -344,8 +343,8 @@ row per bill × citation × reason) from three staleness signals:
   the baseline encoding itself is stale.
 
 Rows are enqueue-once: a later scan never resurrects an existing row,
-so a dismissed row stays dismissed. The federal refresh runs the enqueue-only
-scan when it fetches texts. The pending count surfaces on the bill page ("N citations
+so a dismissed row stays dismissed. CI runs the enqueue-only scan
+hourly; the pending count surfaces on the bill page ("N citations
 queued for re-encode").
 
 Running the queue is local and human-gated:
@@ -450,8 +449,8 @@ mapping per state — that's what determines when Pipeline B fires the
 ## Status
 
 Prototype, but broad: the registry wires federal plus all 51
-state-level jurisdictions (50 states + DC), and the manual federal
-refresh can run the full encoding loop in CI. Schema and scraper base
+state-level jurisdictions (50 states + DC), and the hourly federal
+refresh runs the full encoding loop in CI. Schema and scraper base
 class are stable enough that tuning a jurisdiction is a per-directory
 change under `jurisdictions/<code>/`.
 
