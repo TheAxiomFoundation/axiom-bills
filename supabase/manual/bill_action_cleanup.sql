@@ -1,5 +1,5 @@
--- Reduce bills.bill_actions to one row per bill, instant and text, with each
--- Maryland snapshot action folded into one row per bill and text. Copies an
+-- Reduce bills.bill_actions to one row per bill, instant, text and chamber, with
+-- each Maryland snapshot action folded into one row per bill and text. Copies an
 -- older refresh stored at different times, other than those snapshots, stay.
 --
 -- The old sync could store another copy of an action on each refresh because
@@ -25,7 +25,7 @@
 --              one statement each, collapses Maryland's snapshot actions, one
 --              snapshot time per call, and blocks writes to the new table.
 --   verify     Reads the old table again and checks that every row has its action
---              in the new table, by date, text and identity scheme. It counts
+--              in the new table, by date, text, chamber and identity scheme. It counts
 --              any row it can't find in rows_missing, and swap refuses while
 --              that count is above zero.
 --   swap       Checks that the new table matches the old one's columns,
@@ -57,38 +57,40 @@
 -- runs.
 --
 -- What each kept row holds:
--- - Its action: bill, moment and text. An action's copies share these.
+-- - Its action: bill, moment, text and chamber. An action's copies share these.
+--   Rows that differ only in chamber stay apart, no chamber included: both
+--   chambers can pass a bill on one day, and nothing here tells that from one
+--   action whose chamber changed.
 -- - ingested_at: the earliest copy's, so it still says when we first stored it.
--- - chamber, normalized_status, source_url: among an action's copies, those of a
---   copy in the last batch that holds one: within that batch the latest ingest,
---   then the later heap place. A folded Maryland snapshot row keeps those of its
---   bill's undated row of that text, or else of its latest snapshot. A later sync
---   updates these
---   fields when the source values change, except on a dated row whose action
---   the scrapers now leave undated, such as a Delaware row dated with the
---   refresh's clock or an Oregon location dated by its record's ModifiedDate:
---   an undated action updates only a u1 row.
+-- - normalized_status, source_url: among an action's copies, those of a copy in
+--   the last batch that holds one: within that batch the latest ingest, then the
+--   later heap place. A folded Maryland snapshot row keeps those of its bill's
+--   undated row of that text, or else of its latest snapshot, and that row's
+--   chamber too. A later sync updates all three when the source values change,
+--   except on a dated row whose action the scrapers now leave undated, such as a
+--   Delaware row dated with the refresh's clock or an Oregon location dated by
+--   its record's ModifiedDate: an undated action updates only a u1 row.
 -- - fingerprint: the current scheme's, which the sync computes the same way. A u1
---   row that shares its exact time and text with another row merges with it into
---   one dated row. A Maryland snapshot time can still fold that row, as below.
+--   row that shares its exact time and text with another row becomes a dated
+--   one, and merges with the dated row of its chamber. A Maryland snapshot time
+--   can still fold that row, as below.
 --
 -- Maryland's feed gives its current status and passage by the General Assembly
 -- no date, so the old parser dated them with the feed's StatusCurrentAsOf. The
 -- fix gives them undated u1 fingerprints; older rows carry each refresh's time.
 -- Cleanup treats a Maryland row as one of these snapshots when its time has
 -- seconds or fractions of a second in UTC, at least 3 Maryland bills hold a row at
--- that exact time, and no row of its exact event holds the valid a1
--- fingerprint of that time and text. The rule assumes what this repository's
+-- that exact time, and no row at its exact time and text holds the valid a2
+-- fingerprint of its own chamber there. The rule assumes what this repository's
 -- one-bill fixture can't show: that StatusCurrentAsOf is one time for the
 -- whole file, and that milestone times carry only dates or whole minutes.
 --
--- An event a stored row holds under the valid a1 fingerprint of its time and
--- text keeps its time: sync writes that fingerprint for an action its parser
--- dated, and cleanup writes it for the dated rows it keeps. Such an event
--- neither counts toward the 3 bills nor folds. One exception costs a copy and
--- loses nothing: from #109 until the change that added this file, main's sync
--- wrote that fingerprint for every action, snapshots included, so a snapshot a
--- Maryland refresh stored in that time keeps its own row.
+-- A time and text that a stored row holds under a valid a2 fingerprint keeps its
+-- time: sync writes that fingerprint only for an action its parser dated, and
+-- cleanup writes it for the dated rows it keeps. Such an event neither counts
+-- toward the 3 bills nor folds. An a1 fingerprint proves nothing: from #109 until
+-- the change that added this file, main's sync wrote one for every action,
+-- snapshots included.
 --
 -- Copy notes each Maryland bill's times with seconds or fractions, build picks
 -- the snapshot times among them and collapses each snapshot by bill and text to
@@ -130,7 +132,7 @@ revoke all on schema bill_action_cleanup from public;
 -- lack what these steps need, so this file installs only over its own rules.
 do $$
 declare
-  rules constant text := 'finish-by-id-2026-12-16';
+  rules constant text := 'chamber-in-identity-2026-12-23';
 begin
   if to_regclass('bill_action_cleanup.state') is not null
      and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
@@ -202,21 +204,21 @@ create table if not exists bill_action_cleanup.snapshot_times (
 
 -- db.action_fingerprint in SQL. test_bill_action_cleanup.py holds the two together.
 create or replace function bill_action_cleanup.action_fingerprint(
-  occurred_at timestamptz, action_text text, undated boolean
+  occurred_at timestamptz, action_text text, chamber bills.chamber, undated boolean
 ) returns text
 language sql stable parallel safe as $$
   select case when undated
     then 'u1:' || encode(sha256(convert_to(action_text, 'UTF8')), 'hex')
-    else 'a1:' || encode(sha256(convert_to(
+    else 'a2:' || encode(sha256(convert_to(
       to_char(occurred_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')
-        || E'\n' || action_text, 'UTF8')), 'hex')
+        || E'\n' || coalesce(chamber::text, '') || E'\n' || action_text, 'UTF8')), 'hex')
   end
 $$;
 
--- Whether a stored row of this exact event (bill, moment, text) holds the
--- valid a1 fingerprint of that moment and text. Sync writes one for an action
--- its parser dated, and cleanup for the dated rows it keeps, so cleanup never
--- reads that event as a Maryland snapshot. The header names the one exception.
+-- Whether a stored row at this exact bill, moment and text holds the valid a2
+-- fingerprint of that moment, that text and its own chamber. Sync writes one for
+-- an action its parser dated, and cleanup for the dated rows it keeps, so cleanup
+-- never reads that event as a Maryland snapshot, whatever chamber its rows hold.
 -- Copy, build and verify call it before the swap, while bills.bill_actions is
 -- still the old table.
 create or replace function bill_action_cleanup.dated_by_source(
@@ -226,7 +228,7 @@ language sql stable parallel safe as $$
   select exists (
     select from bills.bill_actions d
      where d.bill_id = $1 and d.occurred_at = $2 and d.action_text = $3
-       and d.fingerprint = bill_action_cleanup.action_fingerprint($2, $3, false))
+       and d.fingerprint = bill_action_cleanup.action_fingerprint($2, $3, d.chamber, false))
 $$;
 
 create or replace function bill_action_cleanup.action_batch(first_page bigint, next_page bigint)
@@ -238,17 +240,19 @@ returns table (
 language sql stable parallel safe as $$
   select a.id, a.bill_id, a.occurred_at, a.chamber, a.action_text,
          a.normalized_status, a.source_url, a.ingested_at, a.ctid,
-         -- An undated row that shares its exact event with another identity
-         -- takes the dated one, so the replacement holds one row per event.
+         -- An undated row that shares its exact time and text with another
+         -- identity, in any chamber, becomes a dated one of its own chamber. So
+         -- the undated row never meets a dated one on the event key, whichever
+         -- date and chamber it ends with.
          (a.fingerprint like 'u1:%'
-            and a.fingerprint = bill_action_cleanup.action_fingerprint(null, a.action_text, true)
+            and a.fingerprint = bill_action_cleanup.action_fingerprint(null, a.action_text, null, true)
             and not exists (
               select from bills.bill_actions d
                where d.bill_id = a.bill_id and d.occurred_at = a.occurred_at
                  and d.action_text = a.action_text and d.fingerprint <> a.fingerprint))
          -- Build fills snapshot_times after the copy, so the copy stores
          -- Maryland snapshots at their exact times and verify reads them as undated.
-         -- An event stored under its valid a1 fingerprint keeps its time.
+         -- An event stored under a valid a2 fingerprint keeps its time.
          or (exists (select from bill_action_cleanup.snapshot_times t where t.occurred_at = a.occurred_at)
              and exists (select from bill_action_cleanup.maryland_bills b where b.bill_id = a.bill_id)
              and not bill_action_cleanup.dated_by_source(a.bill_id, a.occurred_at, a.action_text))
@@ -452,7 +456,8 @@ begin
      where not bill_action_cleanup.dated_by_source(e.bill_id, e.occurred_at, e.action_text)
     on conflict do nothing
   ), identified as (
-    select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.undated) as fingerprint
+    select r.*, bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.chamber, r.undated)
+                  as fingerprint
       from raw r
   ), actions as materialized (
     -- One row per action in this batch: the copy with the latest ingest, with the
@@ -510,10 +515,13 @@ end
 $$;
 
 -- Collapses the Maryland snapshots at one snapshot time. Build runs the times
--- latest first. A row whose action already has an undated row folds into it:
--- the undated row takes the earlier dates and keeps its own metadata, usually
--- a later snapshot's. Any other row at the time becomes that undated row. An event stored
--- under its valid a1 fingerprint (dated_by_source) stays as it is.
+-- latest first. A text with no undated row on its bill yet gets one: the row at
+-- this time becomes it. Every other row of that text at this time then folds into
+-- the undated row, which takes the earlier dates and keeps its own metadata,
+-- usually a later snapshot's. A text could hold a row per chamber here, though the
+-- old parser took the chamber from the bill's number: the chamber that showed up
+-- last becomes the undated row. An event stored under a valid a2 fingerprint
+-- (dated_by_source) stays as it is.
 create or replace function bill_action_cleanup.collapse_snapshot(snapshot_time timestamptz)
 returns void
 language plpgsql
@@ -527,35 +535,42 @@ declare
   changed bigint;
 begin
   perform bill_action_cleanup.require_read_committed();
+  update bill_action_cleanup.bill_actions n
+     set fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, null, true)
+    from (
+      select distinct on (s.bill_id, s.action_text) s.ctid as place
+        from bill_action_cleanup.maryland_times m
+        join bill_action_cleanup.bill_actions s on s.bill_id = m.bill_id and s.occurred_at = m.occurred_at
+       where m.occurred_at = snapshot_time
+         and s.fingerprint not like 'u1:%'
+         and not bill_action_cleanup.dated_by_source(s.bill_id, s.occurred_at, s.action_text)
+         and not exists (select from bill_action_cleanup.bill_actions u
+                          where u.bill_id = s.bill_id
+                            and u.fingerprint = bill_action_cleanup.action_fingerprint(null, s.action_text, null, true))
+       order by s.bill_id, s.action_text, s.ingested_at desc, s.chamber
+    ) latest
+   where n.ctid = latest.place;
+  get diagnostics changed = row_count;
+
   with folded as (
     delete from bill_action_cleanup.bill_actions n
      using bill_action_cleanup.maryland_times m
      where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
        and n.fingerprint not like 'u1:%'
        and not bill_action_cleanup.dated_by_source(n.bill_id, n.occurred_at, n.action_text)
-       and exists (select from bill_action_cleanup.bill_actions u
-                    where u.bill_id = n.bill_id
-                      and u.fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true))
     returning n.bill_id, n.action_text, n.occurred_at, n.ingested_at
   ), absorbed as (
     update bill_action_cleanup.bill_actions u
        set occurred_at = least(u.occurred_at, f.occurred_at),
            ingested_at = least(u.ingested_at, f.ingested_at)
-      from folded f
+      from (select bill_id, action_text, min(occurred_at) as occurred_at, min(ingested_at) as ingested_at
+              from folded group by bill_id, action_text) f
      where u.bill_id = f.bill_id
-       and u.fingerprint = bill_action_cleanup.action_fingerprint(null, f.action_text, true)
+       and u.fingerprint = bill_action_cleanup.action_fingerprint(null, f.action_text, null, true)
     returning 1
   )
   -- Count the deleted rows themselves, not the undated rows that absorbed them.
   select count(*) into removed from folded;
-
-  update bill_action_cleanup.bill_actions n
-     set fingerprint = bill_action_cleanup.action_fingerprint(null, n.action_text, true)
-    from bill_action_cleanup.maryland_times m
-   where m.occurred_at = snapshot_time and n.bill_id = m.bill_id and n.occurred_at = snapshot_time
-     and n.fingerprint not like 'u1:%'
-     and not bill_action_cleanup.dated_by_source(n.bill_id, n.occurred_at, n.action_text);
-  get diagnostics changed = row_count;
 
   update bill_action_cleanup.snapshot_times
      set rows_changed = changed, rows_removed = removed
@@ -608,7 +623,7 @@ begin
   end if;
   if to_regclass('bill_action_cleanup.bill_actions_event_key') is null then
     create unique index bill_actions_event_key on bill_action_cleanup.bill_actions
-      (bill_id, occurred_at, md5(action_text));
+      (bill_id, occurred_at, md5(action_text), chamber) nulls not distinct;
     return 'bill_actions_event_key';
   end if;
   if not exists (select from pg_constraint
@@ -633,7 +648,8 @@ $$;
 
 -- One batch of the check. An undated source, including a Maryland row at a
 -- snapshot time, needs an undated target with the same text and an earlier or
--- equal date. A dated source needs a dated target at the exact same instant.
+-- equal date. A dated source needs a dated target at the exact same instant, in
+-- the same chamber.
 create or replace function bill_action_cleanup.verify_batch(first_page bigint, next_page bigint)
 returns jsonb
 language plpgsql
@@ -659,7 +675,7 @@ begin
   end if;
 
   with raw as materialized (
-    select a.bill_id, a.occurred_at, a.action_text, a.undated
+    select a.bill_id, a.occurred_at, a.action_text, a.chamber, a.undated
       from bill_action_cleanup.action_batch(first_page, next_page) a
   )
   insert into bill_action_cleanup.verified (first_page, next_page, rows_read, rows_missing)
@@ -668,13 +684,14 @@ begin
            when r.undated then exists (
              select from bill_action_cleanup.bill_actions s
               where s.bill_id = r.bill_id and s.occurred_at <= r.occurred_at
-                and s.fingerprint = bill_action_cleanup.action_fingerprint(null, r.action_text, true)
+                and s.fingerprint = bill_action_cleanup.action_fingerprint(null, r.action_text, null, true)
                 and s.action_text = r.action_text)
            else exists (
              select from bill_action_cleanup.bill_actions s
               where s.bill_id = r.bill_id and s.occurred_at = r.occurred_at
-                and s.fingerprint = bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, false)
-                and md5(s.action_text) = md5(r.action_text) and s.action_text = r.action_text)
+                and s.fingerprint = bill_action_cleanup.action_fingerprint(r.occurred_at, r.action_text, r.chamber, false)
+                and md5(s.action_text) = md5(r.action_text) and s.action_text = r.action_text
+                and s.chamber is not distinct from r.chamber)
          end)
     from raw r;
 
@@ -750,7 +767,7 @@ begin
     found := found || 'the new table holds a different number of rows from the ones the copy added and build kept'::text;
   end if;
   if exists (select from bill_action_cleanup.bill_actions
-              where fingerprint !~ '^(a1|u1):[0-9a-f]{64}$') then
+              where fingerprint !~ '^(a2|u1):[0-9a-f]{64}$') then
     found := found || 'the new table holds a fingerprint outside the current schemes'::text;
   end if;
 
@@ -844,16 +861,16 @@ begin
   -- Both replacement keys must enforce immediate uniqueness.
   select string_agg(required.index_name, ', ') into extra
     from (values
-      ('bill_actions_bill_id_fingerprint_key', 'bill_id, fingerprint', 'UNIQUE (bill_id, fingerprint)'),
-      ('bill_actions_event_key', 'bill_id, occurred_at, md5(action_text)', null)
-    ) as required(index_name, index_columns, constraint_def)
+      ('bill_actions_bill_id_fingerprint_key', '(bill_id, fingerprint)', 'UNIQUE (bill_id, fingerprint)'),
+      ('bill_actions_event_key', '(bill_id, occurred_at, md5(action_text), chamber) NULLS NOT DISTINCT', null)
+    ) as required(index_name, index_key, constraint_def)
    where not exists (
     select from pg_index i join pg_class c on c.oid = i.indexrelid
      where i.indrelid = new_table and c.relname = required.index_name
        and i.indisunique and i.indisvalid and i.indisready and i.indislive and i.indimmediate
        and pg_get_indexdef(i.indexrelid) = format(
-         'CREATE UNIQUE INDEX %I ON bill_action_cleanup.bill_actions USING btree (%s)',
-         required.index_name, required.index_columns)
+         'CREATE UNIQUE INDEX %I ON bill_action_cleanup.bill_actions USING btree %s',
+         required.index_name, required.index_key)
        and (required.constraint_def is null or exists (
          select from pg_constraint c
           where c.conindid = i.indexrelid and c.conrelid = new_table

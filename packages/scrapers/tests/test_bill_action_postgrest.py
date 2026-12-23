@@ -10,6 +10,8 @@ file checks what the stand-in assumes, and that these tests can see the bug:
   that loses on the fingerprint changes nothing, and a dated one that loses on
   the event key updates the first row's metadata. Unrelated inserts in the same
   batch still succeed.
+- Each chamber's action has its own row under the event key. A corrected chamber
+  changes its row in place, unless another sync has stored that action first.
 - A read pages past PostgREST's 1,000-row limit.
 
 These tests need the Postgres URL the row-level security tests use, plus the
@@ -42,7 +44,15 @@ from axiom_bills._common import supabase_sync
 from axiom_bills._common.models import BillAction
 from axiom_bills.jurisdictions.us_md.bill.scrape import parse_bill as parse_maryland
 
-from .test_bill_action_identity import ACTIONS, MARYLAND_ROW, _bill, _ci_run, _scrape_db, _scraped
+from .test_bill_action_identity import (
+    ACTIONS,
+    MARYLAND_ROW,
+    _bill,
+    _ci_run,
+    _passed_by,
+    _scrape_db,
+    _scraped,
+)
 from .test_supabase_row_level_security import (
     IN_CI,
     MIGRATIONS,
@@ -258,9 +268,9 @@ def test_a_concurrent_insert_on_the_same_undated_key_keeps_the_first_row(tmp_pat
     )], []) for day in (1, 2)]
 
     with supabase_sync._client() as client:
-        supabase_sync._write_action_changes(client, first, [])
+        supabase_sync._write_action_changes(client, first)
         stored = live_rest.actions()
-        supabase_sync._write_action_changes(client, later, [])
+        supabase_sync._write_action_changes(client, later)
 
     assert len(stored) == 1
     assert stored[0]["occurred_at"] == "2026-06-01T00:00:00+00:00"
@@ -323,6 +333,75 @@ def test_a_concurrent_insert_on_the_event_key_does_not_drop_the_batch(
     assert live_rest.actions() == stored
 
 
+def test_each_chamber_keeps_its_own_action_under_the_event_key(tmp_path, live_rest) -> None:
+    live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
+    assert _ci_run(tmp_path, [_passed_by("House")], "house")["bill_actions"] == 1
+    [house] = live_rest.actions()
+
+    assert _ci_run(tmp_path, [_passed_by("House", "Senate")], "both")["bill_actions"] == 1
+
+    stored = live_rest.actions()
+    assert house in stored
+    assert {row["chamber"] for row in stored} == {"lower", "upper"}
+    assert _ci_run(tmp_path, [_passed_by("Senate", "House")], "repeat")["bill_actions"] == 0
+    assert live_rest.actions() == stored
+
+
+def test_a_corrected_chamber_keeps_the_id_and_first_stored_time(tmp_path, live_rest) -> None:
+    live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
+    _ci_run(tmp_path, [_passed_by("House")], "house")
+    [house] = live_rest.actions()
+
+    assert _ci_run(tmp_path, [_passed_by("Senate")], "senate")["bill_actions"] == 1
+
+    [senate] = live_rest.actions()
+    fingerprint = _scraped(house["occurred_at"], chamber="upper")["fingerprint"]
+    assert _columns(senate) == {**_columns(house), "chamber": "upper", "fingerprint": fingerprint}
+    assert _ci_run(tmp_path, [_passed_by("Senate")], "repeat")["bill_actions"] == 0
+    assert live_rest.actions() == [senate]
+
+
+@pytest.mark.parametrize("undated_winner", [False, True], ids=["fingerprint-key", "event-key"])
+def test_a_chamber_correction_that_loses_a_race_leaves_both_rows(
+    tmp_path, live_rest, monkeypatch, undated_winner,
+) -> None:
+    """The winner stores the corrected action between this sync's read and its
+    update. Postgres names the first key it breaks: the fingerprint's when the
+    winner dated the action too, the event key otherwise."""
+    live_rest.database.run_file(MIGRATIONS / "20261208120000_bill_action_event_key.sql")
+    _ci_run(tmp_path, [_passed_by("House")], "house")
+    [house] = live_rest.actions()
+    winner = _scraped(house["occurred_at"], chamber="upper", undated=undated_winner)
+    corrections = 0
+    original_client = supabase_sync._client
+
+    def insert_first(request: httpx.Request) -> None:
+        nonlocal corrections
+        if request.method != "PATCH":
+            return
+        corrections += 1
+        assert corrections == 1
+        live_rest.database.run(f"""
+            insert into bills.bill_actions (bill_id, occurred_at, chamber, action_text, source_url, fingerprint)
+            values ('{house["bill_id"]}', '{house["occurred_at"]}', 'upper', 'Passed', null, '{winner["fingerprint"]}')
+        """)
+
+    def client_with_race() -> httpx.Client:
+        client = original_client()
+        client.event_hooks["request"].append(insert_first)
+        return client
+
+    monkeypatch.setattr(supabase_sync, "_client", client_with_race)
+    counts = _ci_run(tmp_path, [_passed_by("Senate")], "loser")
+
+    assert (corrections, counts["bill_actions"]) == (1, 0)
+    stored = live_rest.actions()
+    assert house in stored
+    assert {row["fingerprint"] for row in stored} == {house["fingerprint"], winner["fingerprint"]}
+    assert _ci_run(tmp_path, [_passed_by("Senate")], "repeat")["bill_actions"] == 0
+    assert live_rest.actions() == stored
+
+
 def test_maryland_keeps_one_row_and_its_first_date_when_the_feed_moves(tmp_path, live_rest) -> None:
     row = {**MARYLAND_ROW, "PassedByMGA": True}
 
@@ -359,7 +438,7 @@ def test_a_read_pages_past_the_row_limit(tmp_path, live_rest) -> None:
         update bills.bill_actions
            set fingerprint = md5(ingested_at::text) || md5(ingested_at::text),
                ingested_at = timestamptz '2026-06-01'
-         where fingerprint like 'a1:%';
+         where fingerprint like 'a2:%';
     """)
     before = len(live_rest.actions())
     fixed = action.model_copy(update={"source_url": "https://example.test/fixed"})

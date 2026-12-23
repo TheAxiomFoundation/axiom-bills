@@ -107,7 +107,8 @@ def test_error_redacts_echoed_key_before_truncating(monkeypatch, key):
 def test_an_action_write_error_redacts_an_echoed_key_before_truncating(monkeypatch, key, refused):
     monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", key)
     row = {"bill_id": "b1", "occurred_at": "2026-06-01T00:00:00+00:00", "action_text": "Passed",
-           "chamber": None, "normalized_status": None, "source_url": None, "fingerprint": "a1:1"}
+           "chamber": None, "normalized_status": None, "source_url": None, "fingerprint": "a2:1",
+           "stored_fingerprint": "a2:1" if refused == "update" else None}
     # The event key refuses the insert, which has an error of its own.
     start = ('{"code": "23505", "message": "duplicate key value violates unique constraint '
              '\\"bill_actions_event_key\\"", "details": "')
@@ -115,6 +116,6 @@ def test_an_action_write_error_redacts_an_echoed_key_before_truncating(monkeypat
     client.post.return_value = httpx.Response(409, text=start + "x" * (490 - len(start)) + key + '"}')
     client.patch.return_value = httpx.Response(400, text="x" * 490 + key)
     with pytest.raises(RuntimeError) as error:
-        supabase_sync._write_action_changes(client, [row], [row] if refused == "update" else [])
+        supabase_sync._write_action_changes(client, [row])
     assert (client.post.called, client.patch.called) == (refused == "insert", refused == "update")
     assert str(error.value).endswith("[redacted]")

@@ -9,14 +9,18 @@ These properties hold for every input:
 - A repeat scrape or sync adds no row and writes no row.
 - The local rows don't depend on the order an action's copies arrive in, in
   one write or across several.
-- Every distinct action survives.
+- Every distinct action survives. Two chambers' actions are distinct, even at
+  one moment and in the same words.
 - An action the remote table already holds, in any number of old copies, gains
-  no row. A stored a1 row holds the action its fingerprint names, even if a
-  database session outside UTC stored its time at another instant (#135).
-- An existing row keeps its id, date, text, fingerprint and ingested_at.
+  no row. A stored row with an a1 or a2 fingerprint holds the action that names,
+  even if a database session outside UTC stored its time at another instant (#135).
+- An existing row keeps its id, date, text and ingested_at. Its chamber changes
+  only when the scrape lists its moment and text, but not in that chamber, and
+  only an a2 fingerprint changes with it.
 - An undated observation changes no dated row.
-- A fingerprint depends only on the moment and text, however the time is written.
-- Sync refuses a local database holding fingerprints from before #109.
+- A dated fingerprint depends only on the moment, chamber and text, however the
+  time is written, and an undated one only on the text.
+- Sync refuses a local database holding fingerprints of an older scheme.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -40,7 +45,7 @@ from hypothesis import strategies as st
 
 from axiom_bills._common import db as bills_db
 from axiom_bills._common import supabase_sync
-from axiom_bills._common.db import action_fingerprint, is_undated_fingerprint
+from axiom_bills._common.db import action_fingerprint, event_fingerprint, is_undated_fingerprint
 from axiom_bills._common.models import (
     Bill,
     BillAction,
@@ -97,7 +102,7 @@ def _local_row(bill, moment, text, is_undated, chamber, status, url) -> dict:
         "action_text": text,
         "normalized_status": status,
         "source_url": url,
-        "fingerprint": action_fingerprint(moment, text, undated=is_undated),
+        "fingerprint": action_fingerprint(moment, text, chamber, undated=is_undated),
     }
 
 
@@ -127,12 +132,13 @@ local_rows = st.lists(
 
 
 def _stored_row(bill, moment, text, chamber, status, url, scheme, bare_hash, ingested_hours) -> dict:
-    """A remote row: before the fix any bare hash and any number of copies,
-    after it a dated or undated fingerprint. A shifted one was sent without a
-    zone to a session five hours behind UTC, so its time sits five hours later
-    than the one its fingerprint names."""
-    fingerprint = bare_hash if scheme == "bare" else action_fingerprint(
-        moment, text, undated=scheme == "undated")
+    """A remote row: any bare hash and any number of copies from before #109, an
+    a1 fingerprint from then until this scheme, and a dated or undated one
+    since. A shifted one was sent without a zone to a session five hours behind
+    UTC, so its time sits five hours later than the one its fingerprint names."""
+    fingerprint = (bare_hash if scheme == "bare"
+                   else event_fingerprint(moment, text) if scheme in ("event", "shifted")
+                   else action_fingerprint(moment, text, chamber, undated=scheme == "undated"))
     stored_at = bills_db.action_instant(moment) + timedelta(hours=5 if scheme == "shifted" else 0)
     return {
         "id": str(uuid.uuid4()),
@@ -147,7 +153,7 @@ def _stored_row(bill, moment, text, chamber, status, url, scheme, bare_hash, ing
     }
 
 
-schemes = st.sampled_from(["bare", "bare", "dated", "undated", "shifted"])
+schemes = st.sampled_from(["bare", "bare", "event", "dated", "undated", "shifted"])
 bare_hashes = st.text("0123456789abcdef", min_size=64, max_size=64)
 stored_rows = st.lists(
     st.builds(_stored_row, bills, moments, texts, chambers, statuses, urls, schemes, bare_hashes,
@@ -161,26 +167,35 @@ stored_rows = st.lists(
 
 
 def _apply(remote: list[dict], writes: list[dict]) -> list[dict]:
-    """A PostgREST upsert on (bill_id, fingerprint), in plain Python."""
+    """The sync's inserts and updates, in plain Python."""
     rows = [dict(row) for row in remote]
-    index = {(supabase_sync._bill_key(r["bill_id"]), r["fingerprint"]): r for r in rows}
     for write in writes:
-        key = (supabase_sync._bill_key(write["bill_id"]), write["fingerprint"])
-        if key in index:
-            index[key].update(write)
+        write = dict(write)
+        bill, stored = supabase_sync._bill_key(write["bill_id"]), write.pop("stored_fingerprint", None)
+        if stored is None:
+            rows.append({"id": str(uuid.uuid4()), "ingested_at": "2026-11-06T00:00:00+00:00", **write})
         else:
-            row = {"id": str(uuid.uuid4()), "ingested_at": "2026-11-06T00:00:00+00:00", **write}
-            rows.append(row)
-            index[key] = row
+            [row] = [row for row in rows
+                     if (supabase_sync._bill_key(row["bill_id"]), row["fingerprint"]) == (bill, stored)]
+            row.update(write)
+    keys = [(supabase_sync._bill_key(row["bill_id"]), row["fingerprint"]) for row in rows]
+    assert len(keys) == len(set(keys))
     return rows
 
 
 def _dated_key(row: dict) -> tuple[str, str]:
-    """The dated action a row stands for: the one an a1 fingerprint names, or
-    else the one at the row's moment and text."""
-    fingerprint = row["fingerprint"] if row["fingerprint"].startswith("a1:") else action_fingerprint(
+    """The bill, moment and text a row stands for: those an a1 fingerprint names,
+    or else the row's own. Shifted rows of these tests all hold an a1 one."""
+    fingerprint = row["fingerprint"] if row["fingerprint"].startswith("a1:") else event_fingerprint(
         supabase_sync._instant(row["occurred_at"]), row["action_text"])
     return supabase_sync._bill_key(row["bill_id"]), fingerprint
+
+
+def _chambers_by_event(rows: Iterable[dict]) -> dict[tuple[str, str], set[str | None]]:
+    found: dict[tuple[str, str], set[str | None]] = {}
+    for row in rows:
+        found.setdefault(_dated_key(row), set()).add(row["chamber"])
+    return found
 
 
 def _text_key(row: dict) -> tuple[str, str]:
@@ -191,38 +206,54 @@ def _text_key(row: dict) -> tuple[str, str]:
 # --- The fingerprint -------------------------------------------------------
 
 
-@given(moment=moments, text=texts)
-def test_a_fingerprint_ignores_how_the_time_is_written(moment, text) -> None:
-    fingerprint = action_fingerprint(moment, text)
+@given(moment=moments, text=texts, chamber=chambers)
+def test_a_fingerprint_ignores_how_the_time_is_written(moment, text, chamber) -> None:
+    fingerprint = action_fingerprint(moment, text, chamber)
     in_utc = bills_db.action_instant(moment)
-    assert action_fingerprint(in_utc, text) == fingerprint
-    assert action_fingerprint(in_utc.astimezone(EASTERN), text) == fingerprint
-    assert action_fingerprint(in_utc.replace(tzinfo=None), text) == fingerprint
+    assert action_fingerprint(in_utc, text, chamber) == fingerprint
+    assert action_fingerprint(in_utc.astimezone(EASTERN), text, chamber) == fingerprint
+    assert action_fingerprint(in_utc.replace(tzinfo=None), text, chamber) == fingerprint
 
 
-@given(moment=moments, text=texts)
-def test_a_fingerprint_survives_the_sqlite_round_trip(moment, text) -> None:
+@given(moment=moments, text=texts, chamber=st.sampled_from([None, *Chamber]))
+def test_a_fingerprint_survives_the_sqlite_round_trip(moment, text, chamber) -> None:
     stored = datetime.fromisoformat(moment.isoformat())
-    assert action_fingerprint(stored, text) == action_fingerprint(moment, text)
+    in_sqlite = chamber.value if chamber else None
+    assert action_fingerprint(stored, text, in_sqlite) == action_fingerprint(moment, text, chamber)
 
 
-@given(a=moments, b=moments, text_a=texts, text_b=texts)
-def test_a_fingerprint_tells_distinct_actions_apart(a, b, text_a, text_b) -> None:
-    same_moment = bills_db.action_instant(a) == bills_db.action_instant(b)
-    same = action_fingerprint(a, text_a) == action_fingerprint(b, text_b)
-    assert same == (same_moment and text_a == text_b)
+dated_actions = st.tuples(moments, texts, chambers)
 
 
-@given(a=moments, b=moments, text=texts)
-def test_an_undated_fingerprint_ignores_the_date(a, b, text) -> None:
-    assert action_fingerprint(a, text, undated=True) == action_fingerprint(b, text, undated=True)
-    assert is_undated_fingerprint(action_fingerprint(a, text, undated=True))
-    assert not is_undated_fingerprint(action_fingerprint(a, text))
+@given(a=dated_actions, b=dated_actions, shared=st.sets(st.sampled_from([0, 1, 2])))
+def test_a_fingerprint_tells_distinct_actions_apart(a, b, shared) -> None:
+    # Random draws rarely agree on a moment, so copy some of a's fields over.
+    b = tuple((a if index in shared else b)[index] for index in range(3))
+    same_moment = bills_db.action_instant(a[0]) == bills_db.action_instant(b[0])
+    assert (action_fingerprint(*a) == action_fingerprint(*b)) == (same_moment and a[1:] == b[1:])
 
 
-@given(moment=moments, text=texts)
-def test_undated_and_dated_fingerprints_never_match(moment, text) -> None:
-    assert action_fingerprint(moment, text, undated=True) != action_fingerprint(moment, text)
+@pytest.mark.parametrize("text", ["lower\nPassed", "\nPassed"])
+def test_a_text_that_starts_like_a_chamber_is_not_one(text) -> None:
+    moment = datetime(2026, 6, 1, tzinfo=UTC)
+    names = {action_fingerprint(moment, spelled, chamber)
+             for spelled, chamber in ((text, None), ("Passed", "lower"), ("Passed", None))}
+    assert len(names) == 3
+
+
+@given(a=dated_actions, b=dated_actions)
+def test_an_undated_fingerprint_goes_by_the_text_alone(a, b) -> None:
+    (moment, text, chamber), (other_moment, _, other_chamber) = a, b
+    undated = action_fingerprint(moment, text, chamber, undated=True)
+    assert undated == action_fingerprint(other_moment, text, other_chamber, undated=True)
+    assert is_undated_fingerprint(undated)
+    assert not is_undated_fingerprint(action_fingerprint(moment, text, chamber))
+
+
+@given(moment=moments, text=texts, chamber=chambers)
+def test_a_fingerprint_never_matches_one_of_another_scheme(moment, text, chamber) -> None:
+    assert len({action_fingerprint(moment, text, chamber), event_fingerprint(moment, text),
+                action_fingerprint(moment, text, chamber, undated=True)}) == 3
 
 
 # --- Writing to SQLite -----------------------------------------------------
@@ -243,6 +274,7 @@ actions = st.lists(
         occurred_at=moments,
         action_text=texts,
         undated=st.booleans(),
+        chamber=st.sampled_from([None, Chamber.LOWER, Chamber.UPPER]),
         source_url=urls,
     ),
     max_size=12,
@@ -263,7 +295,7 @@ def test_writing_a_bill_twice_adds_nothing_and_loses_nothing(scraped) -> None:
     second = bills_db._insert_actions(conn, "bill", scraped)
     stored = conn.execute("SELECT fingerprint FROM bill_actions").fetchall()
     distinct = {
-        action_fingerprint(a.occurred_at, a.action_text, undated=a.undated) for a in scraped
+        action_fingerprint(a.occurred_at, a.action_text, a.chamber, undated=a.undated) for a in scraped
     }
 
     assert second == 0
@@ -319,50 +351,55 @@ def test_the_order_copies_arrive_in_changes_no_local_row(actions_seen, data) -> 
     assert _local_actions(shuffled[:cut], shuffled[cut:]) == once
 
 
-def test_two_actions_at_one_instant_with_and_without_a_chamber_keep_the_same_rows() -> None:
-    moment = datetime(2026, 6, 1, tzinfo=UTC)
-    copies = [BillAction(occurred_at=moment, action_text="Passed"),
-              BillAction(occurred_at=moment, action_text="Referred", chamber=Chamber.UPPER)]
+@pytest.mark.parametrize("chambers", itertools.combinations([None, *Chamber], 2),
+                         ids=lambda pair: "-and-".join(c.value if c else "none" for c in pair))
+def test_each_chamber_keeps_its_own_row_for_the_same_words_at_one_instant(chambers) -> None:
+    copies = [BillAction(occurred_at=datetime(2026, 6, 1, tzinfo=UTC), action_text="Passed", chamber=chamber)
+              for chamber in chambers]
 
     once = _local_actions(copies)
 
-    assert len(once) == 2
+    assert {chamber for _, chamber, *_ in once} == {c.value if c else None for c in chambers}
     assert _local_actions(copies[::-1]) == _local_actions([copies[0]], [copies[1]]) == once
 
 
-def test_a_replay_over_an_older_fingerprint_keeps_that_row() -> None:
-    """In a file kept from before the schemes, a row under a bare hash stands for
-    the dated action at its moment and text, however a scrape writes the time."""
+@pytest.mark.parametrize("fingerprint", ["f" * 64, "a1:" + "f" * 64], ids=["bare", "a1"])
+def test_a_replay_over_an_older_fingerprint_keeps_that_row(fingerprint) -> None:
+    """In a file kept from before the schemes, a row under an older hash stands for
+    the dated action at its moment, chamber and text, however a scrape writes the time."""
     moment = datetime(2026, 3, 1, 17, tzinfo=UTC)
     conn = _local_actions_table()
-    bills_db._insert_actions(conn, "bill", [BillAction(occurred_at=moment, action_text="Referred")])
-    conn.execute("UPDATE bill_actions SET fingerprint = ?", ("f" * 64,))
+    bills_db._insert_actions(conn, "bill", [
+        BillAction(occurred_at=moment, action_text="Referred", chamber=Chamber.LOWER)])
+    conn.execute("UPDATE bill_actions SET fingerprint = ?", (fingerprint,))
     (kept,) = conn.execute("SELECT id FROM bill_actions").fetchone()
+    others = [(moment + timedelta(days=1), Chamber.LOWER), (moment, Chamber.UPPER)]
 
     added = bills_db._insert_actions(conn, "bill", [
-        BillAction(occurred_at=moment.astimezone(EASTERN), action_text="Referred",
+        BillAction(occurred_at=moment.astimezone(EASTERN), action_text="Referred", chamber=Chamber.LOWER,
                    source_url="https://example.test/a"),
-        BillAction(occurred_at=moment + timedelta(days=1), action_text="Referred"),
+        *(BillAction(occurred_at=when, action_text="Referred", chamber=chamber) for when, chamber in others),
     ])
 
-    older, newer = conn.execute("SELECT id, source_url, fingerprint FROM bill_actions ORDER BY rowid")
-    assert added == 1
-    assert tuple(older) == (kept, "https://example.test/a", "f" * 64)
-    assert newer["fingerprint"] == action_fingerprint(moment + timedelta(days=1), "Referred")
+    older, *newer = conn.execute("SELECT id, source_url, fingerprint FROM bill_actions ORDER BY rowid")
+    assert added == 2
+    assert tuple(older) == (kept, "https://example.test/a", fingerprint)
+    assert [row["fingerprint"] for row in newer] == [
+        action_fingerprint(when, "Referred", chamber) for when, chamber in others]
 
 
 def test_two_spellings_of_one_instant_keep_one_row_in_either_order() -> None:
     copies = [
         BillAction(occurred_at=datetime(2026, 3, 1, 17, tzinfo=UTC), action_text="Referred",
-                   chamber=Chamber.LOWER),
+                   chamber=Chamber.LOWER, source_url="https://example.test/a"),
         BillAction(occurred_at=datetime(2026, 3, 1, 12, tzinfo=timezone(timedelta(hours=-5))),
-                   action_text="Referred", chamber=Chamber.UPPER),
+                   action_text="Referred", chamber=Chamber.LOWER, source_url="https://example.test/b"),
     ]
     forward, reverse = _local_actions(copies), _local_actions(copies[::-1])
 
     assert forward == reverse
-    [(_, chamber, *_)] = forward
-    assert chamber == "upper"
+    [(_, _, _, _, source_url, _)] = forward
+    assert source_url == "https://example.test/b"
 
 
 def test_an_undated_local_row_keeps_the_first_date_seen() -> None:
@@ -417,6 +454,7 @@ FURTHER_THEN_EARLIER = [
 @pytest.mark.parametrize("writes", [1, 2])
 def test_a_copy_at_an_earlier_stage_never_moves_the_bill_back(tmp_path, statuses, chambers, further_first,
                                                              writes) -> None:
+    """Nor does the other chamber's action in the same words, which keeps its own status."""
     moment = datetime(2026, 4, 1, 12, tzinfo=UTC)
     further, earlier = (
         BillAction(occurred_at=moment, action_text="Chapter 12", chamber=chamber, normalized_status=status)
@@ -432,7 +470,8 @@ def test_a_copy_at_an_earlier_stage_never_moves_the_bill_back(tmp_path, statuses
         stored = conn.execute("SELECT normalized_status, chamber FROM bill_actions").fetchall()
         [(bill_status,)] = conn.execute("SELECT current_status FROM bills").fetchall()
 
-    assert stored == [(statuses[0].value, chambers[0].value)]
+    kept = zip(statuses, chambers) if len(set(chambers)) == 2 else [(statuses[0], chambers[0])]
+    assert sorted(stored) == sorted((status.value, chamber.value) for status, chamber in kept)
     assert bill_status == statuses[0].value
 
 
@@ -462,13 +501,15 @@ def test_a_status_ranks_the_same_as_its_enum_member() -> None:
 
 def test_the_sync_plan_keeps_the_furthest_status_among_copies() -> None:
     moment = "2026-04-01T12:00:00+00:00"
-    copies = [_scraped(moment, "Chapter 12", chamber=chamber, normalized_status=status)
-              for chamber, status in (("lower", "enacted"), ("upper", "in_committee"))]
+    copies = [_scraped(moment, "Chapter 12", source_url=url, normalized_status=status)
+              for url, status in (("https://example.test/a", "enacted"),
+                                  ("https://example.test/b", "in_committee"))]
 
     plans = [supabase_sync._action_changes(rows, []) for rows in (copies, copies[::-1])]
 
     assert plans[0] == plans[1]
-    assert [(write["normalized_status"], write["chamber"]) for write in plans[0]] == [("enacted", "lower")]
+    assert [(write["normalized_status"], write["source_url"]) for write in plans[0]] == [
+        ("enacted", "https://example.test/a")]
 
 
 # --- The sync's plan -------------------------------------------------------
@@ -485,13 +526,13 @@ def test_a_repeat_sync_writes_nothing(local, remote) -> None:
 @given(local=local_rows, remote=stored_rows)
 def test_every_distinct_action_survives(local, remote) -> None:
     after = _apply(remote, supabase_sync._action_changes(local, remote))
-    stored_dated = {_dated_key(row) for row in after}
+    stored_chambers = _chambers_by_event(after)
     stored_texts = {_text_key(row) for row in after}
     for row in local:
         if is_undated_fingerprint(row["fingerprint"]):
             assert _text_key(row) in stored_texts
         else:
-            assert _dated_key(row) in stored_dated
+            assert row["chamber"] in stored_chambers[_dated_key(row)]
 
 
 @unhurried
@@ -499,8 +540,12 @@ def test_every_distinct_action_survives(local, remote) -> None:
 def test_an_action_already_stored_gains_no_row(local, remote) -> None:
     dated = [row for row in local if not is_undated_fingerprint(row["fingerprint"])]
     undated = [row for row in local if is_undated_fingerprint(row["fingerprint"])]
-    new = len({_dated_key(row) for row in dated} - {_dated_key(row) for row in remote}) + len(
-        {_text_key(row) for row in undated} - {_text_key(row) for row in [*remote, *dated]})
+    stored = _chambers_by_event(remote)
+    # A chamber no row has is new, unless a row has one the scrape doesn't name.
+    new = sum(max(0, len(listed - held) - len(held - listed))
+              for event, listed in _chambers_by_event(dated).items()
+              for held in [stored.get(event, set())])
+    new += len({_text_key(row) for row in undated} - {_text_key(row) for row in [*remote, *dated]})
 
     after = _apply(remote, supabase_sync._action_changes(local, remote))
 
@@ -512,8 +557,27 @@ def test_an_action_already_stored_gains_no_row(local, remote) -> None:
 def test_a_stored_row_keeps_its_identity(local, remote) -> None:
     after = _apply(remote, supabase_sync._action_changes(local, remote))
     for before, now in zip(remote, after):
-        for column in ("id", "occurred_at", "action_text", "fingerprint", "ingested_at"):
+        for column in ("id", "occurred_at", "action_text", "ingested_at"):
             assert now[column] == before[column]
+        if before["fingerprint"].startswith("a2:"):
+            assert now["fingerprint"] == action_fingerprint(
+                datetime.fromisoformat(now["occurred_at"]), now["action_text"], now["chamber"])
+        else:
+            assert now["fingerprint"] == before["fingerprint"]
+
+
+@unhurried
+@given(local=local_rows, remote=stored_rows)
+def test_a_stored_action_leaves_its_chamber_only_for_one_the_scrape_gives_it(local, remote) -> None:
+    listed = _chambers_by_event(row for row in local if not is_undated_fingerprint(row["fingerprint"]))
+    held = _chambers_by_event(remote)
+    after = _apply(remote, supabase_sync._action_changes(local, remote))
+    for before, now in zip(remote, after):
+        if now["chamber"] == before["chamber"] or is_undated_fingerprint(before["fingerprint"]):
+            continue
+        event = _dated_key(before)
+        assert before["chamber"] not in listed[event]
+        assert now["chamber"] in listed[event] - held[event]
 
 
 @unhurried
@@ -528,12 +592,22 @@ def test_an_undated_observation_changes_no_dated_row(local, remote) -> None:
 
 @unhurried
 @given(local=local_rows, remote=stored_rows)
-def test_a_dated_action_changes_its_own_a1_row_before_any_older_copy(local, remote) -> None:
-    named = {_dated_key(row) for row in remote if row["fingerprint"].startswith("a1:")}
+def test_a_dated_action_changes_the_surest_copy_of_it(local, remote) -> None:
+    """A row on a current scheme, before one named by its moment and text, before
+    one under a hash that names nothing."""
+    def sureness(row: dict) -> int:
+        return next((rank for rank, schemes in enumerate((("a2:", "u1:"), ("a1:",)))
+                     if row["fingerprint"].startswith(schemes)), 2)
+
+    undated = {_text_key(row) for row in local if is_undated_fingerprint(row["fingerprint"])}
     after = _apply(remote, supabase_sync._action_changes(local, remote))
     for before, now in zip(remote, after):
-        if now != before and not before["fingerprint"].startswith(("a1:", "u1:")):
-            assert _dated_key(before) not in named
+        # An undated action's own change goes to the first date seen.
+        if now == before or (is_undated_fingerprint(before["fingerprint"]) and _text_key(before) in undated):
+            continue
+        copies = [row for row in remote
+                  if (_dated_key(row), row["chamber"]) == (_dated_key(before), before["chamber"])]
+        assert sureness(before) == min(map(sureness, copies))
 
 
 @unhurried
@@ -570,8 +644,9 @@ def test_local_order_changes_nothing_before_anything_is_stored(local, data) -> N
 def test_no_upsert_hits_one_row_twice(local, remote) -> None:
     """Postgres refuses ON CONFLICT DO UPDATE on one row twice in a statement."""
     writes = supabase_sync._action_changes(local, remote)
-    keys = [(supabase_sync._bill_key(w["bill_id"]), w["fingerprint"]) for w in writes]
-    assert len(keys) == len(set(keys))
+    for fingerprint in ("fingerprint", "stored_fingerprint"):
+        keys = [(supabase_sync._bill_key(w["bill_id"]), w[fingerprint]) for w in writes if w[fingerprint]]
+        assert len(keys) == len(set(keys))
 
 
 BILL = "11111111-1111-4111-8111-111111111111"
@@ -592,17 +667,23 @@ def _stored(moment: str, text: str = "Passed", fingerprint: str = "f" * 64,
     }
 
 
-def _scraped(moment: str, text: str = "Passed", *, undated: bool = False, **columns) -> dict:
+def _scraped(moment: str, text: str = "Passed", *, undated: bool = False, chamber: str | None = None,
+             **columns) -> dict:
     return {
         "bill_id": BILL,
         "occurred_at": moment,
-        "chamber": None,
+        "chamber": chamber,
         "action_text": text,
         "normalized_status": None,
         "source_url": None,
-        "fingerprint": action_fingerprint(datetime.fromisoformat(moment), text, undated=undated),
+        "fingerprint": action_fingerprint(datetime.fromisoformat(moment), text, chamber, undated=undated),
         **columns,
     }
+
+
+def _event_name(moment: str, text: str = "Passed") -> str:
+    """The a1 fingerprint main's sync stored from #109 on, which leaves the chamber out."""
+    return event_fingerprint(datetime.fromisoformat(moment), text)
 
 
 def test_competing_copies_pick_the_same_fingerprint_in_either_order() -> None:
@@ -619,14 +700,14 @@ def test_competing_copies_pick_the_same_fingerprint_in_either_order() -> None:
 def test_two_local_copies_of_an_action_pick_the_same_row_in_either_order() -> None:
     moment = "2026-06-01T00:00:00+00:00"
     for undated in (False, True):
-        older = _scraped(moment, undated=undated, chamber="lower")
+        older = _scraped(moment, undated=undated, source_url="https://example.test/a")
         newer = _scraped("2026-06-02T00:00:00+00:00" if undated else moment, undated=undated,
-                         chamber="upper", bill_id=BILL.replace("-", ""))
+                         source_url="https://example.test/b", bill_id=BILL.replace("-", ""))
         plans = [supabase_sync._action_changes(rows, []) for rows in ([older, newer], [newer, older])]
         assert plans[0] == plans[1]
         [write] = plans[0]
         assert write["occurred_at"] == datetime.fromisoformat(moment).isoformat()
-        assert write["chamber"] == "upper"
+        assert write["source_url"] == "https://example.test/b"
 
 
 @pytest.mark.parametrize("undated", [False, True], ids=["dated", "undated"])
@@ -634,9 +715,10 @@ def test_two_local_copies_of_an_action_pick_the_same_row_in_either_order() -> No
 def test_three_local_copies_of_an_action_pick_the_same_row_in_any_order(undated, stored) -> None:
     first = "2026-06-01T00:00:00+00:00"
     copies = [
-        _scraped(f"2026-06-0{day}T00:00:00+00:00" if undated else first, undated=undated, chamber=chamber,
+        _scraped(f"2026-06-0{day}T00:00:00+00:00" if undated else first, undated=undated, source_url=url,
                  bill_id=BILL if day % 2 else BILL.replace("-", ""))
-        for day, chamber in ((1, "lower"), (3, "upper"), (2, "joint"))
+        for day, url in ((1, "https://example.test/a"), (3, "https://example.test/c"),
+                         (2, "https://example.test/b"))
     ]
     # A stored undated row keeps the date it was first seen; a dated one, its own.
     stored_at = "2026-05-01T00:00:00+00:00" if undated else first
@@ -646,7 +728,7 @@ def test_three_local_copies_of_an_action_pick_the_same_row_in_any_order(undated,
 
     assert all(plan == plans[0] for plan in plans)
     [write] = plans[0]
-    assert write["chamber"] == "upper"
+    assert write["source_url"] == "https://example.test/c"
     assert write["fingerprint"] == copies[0]["fingerprint"]
     assert write["occurred_at"] == (stored_at if stored else datetime.fromisoformat(first).isoformat())
 
@@ -665,32 +747,75 @@ def test_a_change_goes_to_the_latest_copy_of_an_old_action() -> None:
     assert "id" not in writes[0] and "ingested_at" not in writes[0]
 
 
-def test_a_change_goes_to_the_actions_own_a1_row_over_later_copies() -> None:
+def test_a_change_goes_to_the_surest_copy_over_later_ones() -> None:
     moment = "2026-03-01T00:00:00+00:00"
     scraped = _scraped(moment, source_url="https://example.test/new")
-    copies = [
-        _stored(moment, fingerprint=scraped["fingerprint"], ingested_at="2026-06-02T00:00:00+00:00"),
-        _stored(moment, fingerprint="b" * 64, ingested_at="2026-08-13T00:00:00+00:00"),
-        _stored(moment, fingerprint=_scraped(moment, undated=True)["fingerprint"],
-                ingested_at="2026-09-01T00:00:00+00:00"),
+    surest_first = [
+        _stored(moment, fingerprint=fingerprint, ingested_at=f"2026-0{month}-01T00:00:00+00:00")
+        for month, fingerprint in ((6, scraped["fingerprint"]), (7, _event_name(moment)),
+                                   (8, "b" * 64))
     ]
-    for order in itertools.permutations(copies):
-        [write] = supabase_sync._action_changes([scraped], list(order))
-        assert write["fingerprint"] == scraped["fingerprint"]
+    for start in range(3):
+        for order in itertools.permutations(surest_first[start:]):
+            [write] = supabase_sync._action_changes([scraped], list(order))
+            assert write["stored_fingerprint"] == surest_first[start]["fingerprint"]
+            assert write["fingerprint"] == write["stored_fingerprint"]
 
 
+@pytest.mark.parametrize("name", [_event_name, lambda moment: _scraped(moment)["fingerprint"]],
+                         ids=["a1", "a2"])
 @pytest.mark.parametrize("hours", [-5, 5.5], ids=["west-of-utc", "east-of-utc"])
-def test_a_row_stored_at_a_shifted_time_stands_only_for_its_own_action(hours) -> None:
+def test_a_row_stored_at_a_shifted_time_stands_only_for_its_own_action(hours, name) -> None:
     """A database session outside UTC stored a zone-less time at another moment
     (#135). A different action with the same text may belong at that moment."""
     named = "2026-03-01T00:00:00+00:00"
     landed = (datetime.fromisoformat(named) - timedelta(hours=hours)).isoformat()
-    shifted = _stored(landed, fingerprint=_scraped(named)["fingerprint"])
+    shifted = _stored(landed, fingerprint=name(named))
 
     assert supabase_sync._action_changes([_scraped(named)], [shifted]) == []
     [write] = supabase_sync._action_changes([_scraped(named), _scraped(landed)], [shifted])
 
     assert (write["fingerprint"], write["occurred_at"]) == (_scraped(landed)["fingerprint"], landed)
+
+
+# The chambers a scrape lists at one moment, those stored there, the chamber each
+# stored row ends with, and how many rows the sync adds.
+CHAMBERS_AT_ONE_MOMENT = [
+    ("both-over-both", {"lower", "upper"}, ["lower", "upper"], ["lower", "upper"], 0),
+    ("a-second-chamber", {"lower", "upper"}, ["lower"], ["lower"], 1),
+    ("a-second-chamber-of-its-own", {None, "lower"}, ["lower"], ["lower"], 1),
+    ("one-of-two", {"lower"}, ["lower", "upper"], ["lower", "upper"], 0),
+    ("corrected", {"upper"}, ["lower"], ["upper"], 0),
+    ("gained", {"upper"}, [None], ["upper"], 0),
+    ("lost", {None}, ["lower"], [None], 0),
+    ("gained-by-the-first-of-two", {"lower", "upper"}, [None], ["lower"], 1),
+    ("gained-before-corrected", {"upper"}, ["joint", None], ["joint", "upper"], 0),
+    ("corrected-beside-its-own", {"lower", "upper"}, ["lower", "joint"], ["lower", "upper"], 0),
+]
+
+
+@pytest.mark.parametrize(("listed", "stored", "ends", "added", "scheme"), [
+    pytest.param(*case, scheme, id=f"{name}-{scheme}")
+    for name, *case in CHAMBERS_AT_ONE_MOMENT for scheme in ("bare", "a1", "a2")
+    # An a1 fingerprint leaves the chamber out, so a bill holds one of them at most.
+    if scheme != "a1" or len(case[1]) == 1
+])
+def test_each_chamber_a_scrape_lists_has_its_own_row(listed, stored, ends, added, scheme) -> None:
+    moment = "2026-03-01T00:00:00+00:00"
+    remote = [_stored(moment, chamber=chamber, fingerprint={
+        "bare": str(index) * 64, "a1": _event_name(moment),
+        "a2": _scraped(moment, chamber=chamber)["fingerprint"]}[scheme]) for index, chamber in enumerate(stored)]
+    local = [_scraped(moment, chamber=chamber) for chamber in listed]
+
+    after = _apply(remote, supabase_sync._action_changes(local, remote))
+
+    assert [row["chamber"] for row in after[:len(remote)]] == ends
+    assert len(after) == len(remote) + added
+    assert listed <= {row["chamber"] for row in after}
+    for before, now in zip(remote, after):
+        assert now["fingerprint"] == (_scraped(moment, chamber=now["chamber"])["fingerprint"]
+                                      if scheme == "a2" else before["fingerprint"])
+    assert supabase_sync._action_changes(local, after) == []
 
 
 def test_a_time_in_another_zone_finds_the_stored_row() -> None:
@@ -784,7 +909,7 @@ def test_the_sync_reads_a_few_bills_at_a_time_through_the_unique_index(tmp_path)
     stored = {}
     for bill_id in bill_ids:
         moment = "2026-03-01T00:00:00+00:00"
-        fingerprint = action_fingerprint(datetime.fromisoformat(moment), "Passed")
+        fingerprint = action_fingerprint(datetime.fromisoformat(moment), "Passed", None)
         conn.execute(
             "INSERT INTO bill_actions VALUES (?, ?, NULL, 'Passed', NULL, NULL, ?)",
             (bill_id, moment, fingerprint),
@@ -819,7 +944,7 @@ def test_the_sync_reads_a_few_bills_at_a_time_through_the_unique_index(tmp_path)
 
 def _fingerprints(bill: Bill) -> dict[str, str]:
     return {
-        a.action_text: action_fingerprint(a.occurred_at, a.action_text, undated=a.undated)
+        a.action_text: action_fingerprint(a.occurred_at, a.action_text, a.chamber, undated=a.undated)
         for a in bill.actions
     }
 
@@ -1073,6 +1198,49 @@ def test_a_metadata_fix_updates_the_row_in_place(tmp_path, rest) -> None:
     })]
 
 
+def _passed_by(*branches: str) -> Bill:
+    """A Massachusetts bill whose history says "Passed" on one day, once per branch."""
+    bill = parse_massachusetts(
+        {"BillNumber": "H58", "Title": "An Act", "GeneralCourtNumber": 194},
+        [{"Date": "2026-06-12T00:00:00", "Branch": branch, "Action": "Passed"} for branch in branches],
+        summary={}, session=Session(name="2026"))
+    assert bill is not None
+    return bill.model_copy(update={"jurisdiction": "us-zz"})
+
+
+def test_both_chambers_passing_a_bill_on_one_day_are_two_actions(tmp_path, rest) -> None:
+    assert _ci_run(tmp_path, [_passed_by("House", "Senate")], "first")["bill_actions"] == 2
+    stored = _snapshot(rest)
+    assert {row["chamber"] for row in stored} == {"lower", "upper"}
+
+    assert _ci_run(tmp_path, [_passed_by("Senate", "House")], "second")["bill_actions"] == 0
+    assert _snapshot(rest) == stored
+
+
+def test_the_second_chamber_to_pass_a_bill_that_day_adds_its_own_action(tmp_path, rest) -> None:
+    _ci_run(tmp_path, [_passed_by("House")], "first")
+    [house] = _snapshot(rest)
+
+    assert _ci_run(tmp_path, [_passed_by("House", "Senate")], "second")["bill_actions"] == 1
+
+    stored = _snapshot(rest)
+    assert house in stored
+    assert {row["chamber"] for row in stored} == {"lower", "upper"}
+
+
+def test_a_corrected_chamber_changes_its_row_and_that_rows_fingerprint(tmp_path, rest) -> None:
+    _ci_run(tmp_path, [_passed_by("House")], "first")
+    [house] = _snapshot(rest)
+
+    assert _ci_run(tmp_path, [_passed_by("Senate")], "second")["bill_actions"] == 1
+
+    moment = datetime.fromisoformat(house["occurred_at"])
+    corrected = {**house, "chamber": "upper", "fingerprint": action_fingerprint(moment, "Passed", "upper")}
+    assert _snapshot(rest) == [corrected]
+    assert _ci_run(tmp_path, [_passed_by("Senate")], "third")["bill_actions"] == 0
+    assert _snapshot(rest) == [corrected]
+
+
 def test_a_ci_run_adds_nothing_to_actions_held_in_old_copies(tmp_path, rest) -> None:
     _ci_run(tmp_path, [_bill(ACTIONS)], "first")
     # What 95 runs of the old sync left behind: every action under bare hashes.
@@ -1135,7 +1303,7 @@ def test_maryland_adds_nothing_when_only_the_feed_time_moves(tmp_path, rest) -> 
     )
 
 
-@pytest.mark.parametrize("fingerprint", ["c" * 64, "a2:" + "c" * 64, ""])
+@pytest.mark.parametrize("fingerprint", ["c" * 64, "a1:" + "c" * 64, "a3:" + "c" * 64, ""])
 def test_sync_refuses_a_local_database_with_old_fingerprints(tmp_path, rest, fingerprint) -> None:
     path = _scrape_db(tmp_path, [_bill(ACTIONS)], "kept", "us-zz")
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -1233,25 +1401,60 @@ def test_successive_event_key_winners_leave_unrelated_inserts_intact(winners) ->
     assert [row["action_text"] for row in stored] == [*texts, "Signed"]
 
 
-def test_event_key_conflicts_stop_when_no_winner_is_visible(rest) -> None:
+# The event key, or once the winner holds the same fingerprint, that key first.
+BROKEN_KEYS = pytest.mark.parametrize("key", ["bill_actions_event_key", "bill_actions_bill_id_fingerprint_key"])
+
+
+def _refused_by(key: str) -> httpx.Response:
+    return httpx.Response(409, json={
+        "code": "23505", "message": f'duplicate key value violates unique constraint "{key}"'})
+
+
+@BROKEN_KEYS
+def test_a_chamber_correction_that_loses_a_race_leaves_both_rows(rest, key) -> None:
+    """Another sync stores the corrected action between this one's read and its
+    update. The row this sync meant to correct then stays as it was."""
+    moment = "2026-06-01T00:00:00+00:00"
+    [held], [winner] = (_apply([], [_scraped(moment, chamber=chamber)]) for chamber in ("lower", "upper"))
+    stored = rest.tables["bill_actions"] = [held.copy()]
     local = _local_actions_table()
     bills_db._insert_actions(local, BILL, [
-        BillAction(occurred_at=datetime(2026, 6, 1, tzinfo=UTC), action_text="Passed"),
+        BillAction(occurred_at=datetime.fromisoformat(moment), action_text="Passed", chamber=Chamber.UPPER)])
+
+    def race(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            assert len(stored) == 1
+            stored.append(winner.copy())
+            return _refused_by(key)
+        return rest(request)
+
+    with httpx.Client(transport=httpx.MockTransport(race), base_url="http://rest.test") as client:
+        assert supabase_sync._sync_actions(client, local, {}) == 0
+        assert supabase_sync._sync_actions(client, local, {}) == 0
+    assert stored == [held, winner]
+
+
+@pytest.mark.parametrize("stored_chamber", [None, "upper"], ids=["insert", "correction"])
+def test_event_key_conflicts_stop_when_no_winner_is_visible(rest, stored_chamber) -> None:
+    moment = datetime(2026, 6, 1, tzinfo=UTC)
+    if stored_chamber:
+        rest.tables["bill_actions"] = _apply([], [_scraped(moment.isoformat(), chamber=stored_chamber)])
+    local = _local_actions_table()
+    bills_db._insert_actions(local, BILL, [
+        BillAction(occurred_at=moment, action_text="Passed", chamber=Chamber.LOWER),
     ])
     rejected = 0
 
     def race(request: httpx.Request) -> httpx.Response:
         nonlocal rejected
-        if request.method == "POST":
+        if request.method == ("PATCH" if stored_chamber else "POST"):
             rejected += 1
-            return httpx.Response(409, json={
-                "code": "23505",
-                "message": 'duplicate key value violates unique constraint "bill_actions_event_key"',
-            })
+            assert rejected < 10
+            return _refused_by("bill_actions_event_key")
         return rest(request)
 
     with httpx.Client(transport=httpx.MockTransport(race), base_url="http://rest.test") as client:
-        with pytest.raises(RuntimeError, match="Concurrent bill action insert"):
+        with pytest.raises(RuntimeError, match="Concurrent bill action write"):
             supabase_sync._sync_actions(client, local, {})
     assert rejected == 1
 
@@ -1262,7 +1465,7 @@ def test_an_event_key_held_by_a_shifted_row_stops_the_sync(rest) -> None:
     the refusal, and leaves that row to whoever repairs its time."""
     moment = datetime(2026, 6, 1, tzinfo=UTC)
     shifted = _stored((moment + timedelta(hours=5)).isoformat(), id="stored",
-                      fingerprint=action_fingerprint(moment, "Passed"))
+                      fingerprint=event_fingerprint(moment, "Passed"))
     rest.tables["bill_actions"] = [shifted.copy()]
     local = _local_actions_table()
     bills_db._insert_actions(local, BILL, [
@@ -1294,14 +1497,14 @@ def test_a_maryland_action_keeps_its_identity_on_any_machine(zone, monkeypatch) 
         bill = parse_maryland(MARYLAND_ROW, "2026", 2026)
         assert bill is not None
         return {
-            action_fingerprint(a.occurred_at, a.action_text, undated=a.undated)
+            action_fingerprint(a.occurred_at, a.action_text, a.chamber, undated=a.undated)
             for a in bill.actions
         }
 
     # The reading every stored Maryland action has: the feed's zone-less times as UTC.
     expected = {
-        action_fingerprint(datetime(2026, 1, 14, tzinfo=UTC), "First reading"),
-        action_fingerprint(datetime(2026, 1, 20, 13, tzinfo=UTC), "Hearing"),
+        action_fingerprint(datetime(2026, 1, 14, tzinfo=UTC), "First reading", "lower"),
+        action_fingerprint(datetime(2026, 1, 20, 13, tzinfo=UTC), "Hearing", "lower"),
     }
     try:
         with monkeypatch.context() as machine:
@@ -1315,10 +1518,11 @@ def test_a_maryland_action_keeps_its_identity_on_any_machine(zone, monkeypatch) 
 
 
 @settings(max_examples=25, deadline=None)
-@given(texts_seen=st.lists(st.tuples(moments, texts), max_size=8, unique=True))
+@given(texts_seen=st.lists(dated_actions, max_size=8, unique=True))
 def test_two_runs_of_any_scrape_match_one_run(tmp_path_factory, texts_seen) -> None:
     tmp_path = tmp_path_factory.mktemp("runs")
-    scraped = [BillAction(occurred_at=moment, action_text=text) for moment, text in texts_seen]
+    scraped = [BillAction(occurred_at=moment, action_text=text, chamber=chamber)
+               for moment, text, chamber in texts_seen]
     fake = FakeRest()
     original = supabase_sync._client
     supabase_sync._client = lambda: httpx.Client(
@@ -1333,7 +1537,7 @@ def test_two_runs_of_any_scrape_match_one_run(tmp_path_factory, texts_seen) -> N
         supabase_sync._client = original
 
     distinct = {
-        action_fingerprint(a.occurred_at, a.action_text) for a in scraped
+        action_fingerprint(a.occurred_at, a.action_text, a.chamber) for a in scraped
     }
     assert after == before
     assert {row["fingerprint"] for row in after} == distinct

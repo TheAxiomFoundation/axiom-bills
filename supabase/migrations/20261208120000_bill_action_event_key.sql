@@ -1,8 +1,9 @@
 -- Reject exact event duplicates on a bill.
 --
--- The key is bill, moment and text hash. It leaves snapshots with different
--- dates eligible to coexist. It hashes the text because action text can outgrow
--- a btree entry.
+-- The key is bill, moment, text hash and chamber, and no chamber counts as one,
+-- since both chambers can pass a bill on one day. It leaves snapshots with
+-- different dates eligible to coexist. It hashes the text because action text can
+-- outgrow a btree entry.
 --
 -- The manual cleanup builds this index on the replacement table. An index
 -- already holding the name must be that key, valid and immediate, or the
@@ -28,9 +29,9 @@ begin
          and i.indisunique and i.indisvalid and i.indisready and i.indislive and i.indimmediate
          and i.indpred is null
          and pg_get_indexdef(i.indexrelid) =
-           'CREATE UNIQUE INDEX bill_actions_event_key ON bills.bill_actions USING btree (bill_id, occurred_at, md5(action_text))'
+           'CREATE UNIQUE INDEX bill_actions_event_key ON bills.bill_actions USING btree (bill_id, occurred_at, md5(action_text), chamber) NULLS NOT DISTINCT'
     ) then
-      raise exception 'bills.bill_actions_event_key exists but is not a valid unique key on (bill_id, occurred_at, md5(action_text)): drop it and run this migration again';
+      raise exception 'bills.bill_actions_event_key exists but is not a valid unique key on (bill_id, occurred_at, md5(action_text), chamber) with nulls not distinct: drop it and run this migration again';
     end if;
     return;
   end if;
@@ -54,6 +55,6 @@ begin
     raise exception 'bills.bill_actions exceeds the size guard of % rows: run supabase/manual/bill_action_cleanup.py first', guard;
   end if;
   create unique index bill_actions_event_key
-    on bills.bill_actions (bill_id, occurred_at, md5(action_text));
+    on bills.bill_actions (bill_id, occurred_at, md5(action_text), chamber) nulls not distinct;
 end
 $$;

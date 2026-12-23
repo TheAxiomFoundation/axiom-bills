@@ -5,8 +5,10 @@ row per fingerprint, so a re-scrape adds no row for a stored action; it can
 update that row's metadata, and an undated action's date to an earlier one
 seen, as _insert_actions settles the copies. In one file that metadata only
 moves up action_rank, so a scraper fix that lowers a status lands through
-`reclassify` or a fresh file, as each CI refresh starts with. After actions
-land, refresh bill.current_status from the highest-ranked action.
+`reclassify` or a fresh file, as each CI refresh starts with. A fix that changes
+a dated action's chamber needs the fresh file: the chamber is part of what names
+the action, so in a kept file it adds a row. After actions land, refresh
+bill.current_status from the highest-ranked action.
 
 The DB path defaults to ~/axiom-bills/db/axiom_bills.sqlite. Override with
 AXIOM_BILLS_DB env var.
@@ -28,6 +30,7 @@ from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 from .models import (
     Bill,
     BillAction,
+    Chamber,
     NormalizedStatus,
     RefreshState,
     ScrapeResult,
@@ -35,11 +38,14 @@ from .models import (
     STATUS_ORDER,
 )
 
-# Fingerprint prefixes. Rows from before these schemes hold a bare hash of a
-# random local bill id, the time and the text, which only a run on the SQLite
-# file that made the id can reproduce.
-ACTION_SCHEME = "a1:"
+# Fingerprint prefixes: a dated action goes by its moment, chamber and text, an
+# undated one by its text. Two kinds of row are older. EVENT_SCHEME (#109) hashes
+# a moment and a text, with no chamber, and was written for undated actions too.
+# Before it came a bare hash of a random local bill id, the time and the text,
+# which only a run on the SQLite file that made the id can reproduce.
+ACTION_SCHEME = "a2:"
 UNDATED_ACTION_SCHEME = "u1:"
+EVENT_SCHEME = "a1:"
 
 
 def _default_db_path() -> str:
@@ -83,7 +89,11 @@ def action_instant(occurred_at: datetime) -> datetime:
     return occurred_at.astimezone(UTC)
 
 
-def action_fingerprint(occurred_at: datetime, action_text: str, *,
+def _moment(occurred_at: datetime) -> str:
+    return action_instant(occurred_at).replace(tzinfo=None).isoformat(timespec="microseconds")
+
+
+def action_fingerprint(occurred_at: datetime, action_text: str, chamber: Chamber | str | None, *,
                        undated: bool = False) -> str:
     """What identifies an action on its bill, in every scrape of that bill.
 
@@ -91,9 +101,12 @@ def action_fingerprint(occurred_at: datetime, action_text: str, *,
     It has to: every CI run starts from an empty SQLite that gives each bill a
     new random id, and a hash of that id never matches a later run's.
 
-    An action counts as the same when it has the same moment and text. Chamber,
-    status and source URL stay out, because a scraper fix can change those on an
-    action that already happened. An undated action goes by its text alone (see
+    An action counts as the same when it has the same moment, chamber and text:
+    both chambers can pass a bill on one day, in the same words. Status and
+    source URL stay out, because a scraper fix can change those on an action
+    that already happened. A fix can change a chamber too, so before the sync
+    adds an action it looks for a stored one to correct (_counterparts in
+    supabase_sync.py). An undated action goes by its text alone (see
     BillAction.undated).
 
     supabase/manual/bill_action_cleanup.sql computes the same hash in SQL, and
@@ -101,8 +114,14 @@ def action_fingerprint(occurred_at: datetime, action_text: str, *,
     """
     if undated:
         return UNDATED_ACTION_SCHEME + hashlib.sha256(action_text.encode()).hexdigest()
-    moment = action_instant(occurred_at).replace(tzinfo=None).isoformat(timespec="microseconds")
-    return ACTION_SCHEME + hashlib.sha256(f"{moment}\n{action_text}".encode()).hexdigest()
+    named = f"{_moment(occurred_at)}\n{getattr(chamber, 'value', chamber) or ''}\n{action_text}"
+    return ACTION_SCHEME + hashlib.sha256(named.encode()).hexdigest()
+
+
+def event_fingerprint(occurred_at: datetime, action_text: str) -> str:
+    """The moment and text of an action, as #109 named it: a row under this name
+    can stand for an action in any chamber."""
+    return EVENT_SCHEME + hashlib.sha256(f"{_moment(occurred_at)}\n{action_text}".encode()).hexdigest()
 
 
 def is_undated_fingerprint(fingerprint: str) -> bool:
@@ -387,13 +406,13 @@ def _insert_actions(
     (the furthest status first), and for an undated action the first date
     seen. Returns the number of new rows.
 
-    A SQLite file kept from before these schemes names an action by a hash of
-    its bill's random id. That row stands for the dated action at its moment and
-    text, so a replay adds no copy beside it.
+    A SQLite file can hold rows from before these schemes. Such a row stands
+    for the dated action at its moment, chamber and text, so a replay adds no
+    copy beside it.
     """
     copies: dict[str, list[dict]] = {}
     for action in actions:
-        fp = action_fingerprint(action.occurred_at, action.action_text,
+        fp = action_fingerprint(action.occurred_at, action.action_text, action.chamber,
                                 undated=action.undated)
         copies.setdefault(fp, []).append({
             "occurred_at": action.occurred_at.isoformat(),
@@ -409,7 +428,8 @@ def _insert_actions(
         " WHERE bill_id = ? AND substr(fingerprint, 1, 3) NOT IN (?, ?) ORDER BY rowid",
         (bill_id, ACTION_SCHEME, UNDATED_ACTION_SCHEME),
     ):
-        older.setdefault(action_fingerprint(datetime.fromisoformat(row[1]), text), tuple(row))
+        _, occurred_at, chamber, *_ = row
+        older.setdefault(action_fingerprint(datetime.fromisoformat(occurred_at), text, chamber), tuple(row))
     inserted = 0
     for fp, rows in copies.items():
         found = conn.execute(
