@@ -5,7 +5,7 @@ the Postgres shape, and upserts into the matching ``bills.*`` table on
 the Supabase project pointed at by:
 
     SUPABASE_URL          — https://<project>.supabase.co
-    SUPABASE_SERVICE_KEY  — service-role key (never anon)
+    SUPABASE_SERVICE_KEY  — secret or legacy service-role key (never anon)
 
 The script is idempotent: runs as many times as you like, mutates only
 the rows whose primary key matches. It also precomputes per-bill diffs
@@ -21,7 +21,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -35,12 +35,16 @@ from .db import (
     action_rank,
     first_seen,
     is_undated_fingerprint,
+    refresh_states,
+    write_refresh_state,
 )
+from .models import RefreshState
 from .section_preservation import (
     has_corpus_miss,
     preserve_stored_sections,
     touch_flags,
 )
+from .supabase_headers import project_headers, redact_key
 from .version_rank import stage_rank
 
 # Supabase/PostgREST occasionally times out or returns a transient 5xx on a
@@ -60,10 +64,11 @@ def _send_with_retry(
     for attempt in range(attempts):
         try:
             resp = send()
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
+        except httpx.RequestError as exc:
             last_exc = exc
-            if attempt == attempts - 1:
-                raise
+            if not isinstance(exc, httpx.TransportError) or attempt == attempts - 1:
+                # Keep request headers and any echoed project key out of tracebacks.
+                raise type(exc)(redact_key(str(exc), SUPABASE_KEY)) from None
             time.sleep(base_delay * (2 ** attempt))
             continue
         if resp.status_code in _RETRY_STATUS and attempt < attempts - 1:
@@ -88,8 +93,7 @@ def _client() -> httpx.Client:
     return httpx.Client(
         base_url=REST,
         headers={
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
+            **project_headers(SUPABASE_KEY),
             "Content-Profile": "bills",   # writes into the `bills` schema
             "Accept-Profile": "bills",
             "Content-Type": "application/json",
@@ -130,7 +134,7 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
         if resp.status_code >= 300:
             raise RuntimeError(
                 f"Supabase read from {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         batch = resp.json()
         # The server's max-rows setting can return fewer rows than asked for
@@ -205,13 +209,19 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
                 error = _postgrest_error(resp)
                 if (error.get("code") == "23505"
                         and '"bill_actions_event_key"' in error.get("message", "")):
-                    raise _ActionEventConflict(written, resp.text[:500], batch)
+                    raise _ActionEventConflict(
+                        written, redact_key(resp.text, SUPABASE_KEY)[:500], batch)
             raise RuntimeError(
                 f"Supabase write to {table} failed ({resp.status_code}): "
-                f"{resp.text[:500]}"
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         written += len(batch)
     return written
+
+
+def _names_a_missing_table(message: str) -> bool:
+    return ("PGRST205" in message or "Could not find the table" in message
+            or ("relation" in message and "does not exist" in message))
 
 
 def _tolerate_missing_table(step: Callable[[], int], *, table: str,
@@ -228,9 +238,7 @@ def _tolerate_missing_table(step: Callable[[], int], *, table: str,
     try:
         return step()
     except RuntimeError as exc:
-        msg = str(exc)
-        if ("PGRST205" in msg or "Could not find the table" in msg
-                or ("relation" in msg and "does not exist" in msg)):
+        if _names_a_missing_table(str(exc)):
             print(
                 f"WARNING: remote table {table} missing — apply "
                 f"supabase/migrations/{migration} in the Supabase SQL "
@@ -462,19 +470,28 @@ def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dic
     then planning again yields no writes. The plan preserves each stored row's
     date, text, fingerprint, id and ingested_at.
 
-    A dated action matches a stored row on bill, moment and text. An undated
-    action is present when any stored row on its bill has its text, but only a
-    stored undated row takes its metadata: a dated row records its own event.
-    When a scrape also gives that text a real date, the dated action speaks
-    for it.
+    A dated action matches the stored row that holds its own fingerprint, or
+    else a row of another scheme on bill, moment and text. A stored a1 row
+    answers only to its fingerprint (#135). An earlier sync sent zone-less
+    times, which a database session outside UTC would have stored at another
+    moment, where the row could pass for a different action.
+
+    An undated action is present when any stored row on its bill has its text,
+    but only a stored undated row takes its metadata: a dated row records its
+    own event. When a scrape also gives that text a real date, the dated action
+    speaks for it.
     """
+    dated_copies: dict[tuple[str, str], dict] = {}
     copies_of_event: dict[_ActionEvent, list[dict]] = {}
     texts: set[tuple] = set()
     undated_copies: dict[tuple, list[dict]] = {}
     for row in remote_rows:
         event = _action_event(row)
         bill, _, text = event
-        copies_of_event.setdefault(event, []).append(row)
+        if row["fingerprint"].startswith(ACTION_SCHEME):
+            dated_copies[bill, row["fingerprint"]] = row
+        else:
+            copies_of_event.setdefault(event, []).append(row)
         texts.add((bill, text))
         if is_undated_fingerprint(row["fingerprint"]):
             undated_copies.setdefault((bill, text), []).append(row)
@@ -500,9 +517,11 @@ def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dic
 
     writes: list[dict | None] = []
     for event, row in dated.items():
-        copies = copies_of_event.get(event)
-        target = min(copies, key=_copy_rank) if copies else None
-        writes.append(_action_write(row, target, occurred_at=event[1], undated=False))
+        bill, moment, text = event
+        target = dated_copies.get((bill, action_fingerprint(moment, text)))
+        if target is None and (copies := copies_of_event.get(event)):
+            target = min(copies, key=_copy_rank)
+        writes.append(_action_write(row, target, occurred_at=moment, undated=False))
     dated_texts = {(bill, text) for bill, _, text in dated}
     for key, row in undated.items():
         if key in dated_texts:
@@ -542,7 +561,8 @@ def _write_action_changes(
         )
         if resp.status_code >= 300:
             raise RuntimeError(
-                f"Supabase update of bill_actions failed ({resp.status_code}): {resp.text[:500]}"
+                f"Supabase update of bill_actions failed ({resp.status_code}): "
+                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         written += 1
 
@@ -624,6 +644,7 @@ def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
                 written += exc.written
                 conflict = exc
     return written
+
 
 def _stored_diffs_by_bill(
     client: httpx.Client, remote_bill_ids: Iterable[str],
@@ -910,7 +931,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from axiom_encodings failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             # encoded_rules/atoms get fresh uuids on every local re-index
@@ -930,7 +951,7 @@ def sync(db_path: str) -> dict[str, int]:
                 if resp.status_code >= 300:
                     raise RuntimeError(
                         f"Supabase delete from encoded_rules failed "
-                        f"({resp.status_code}): {resp.text[:500]}"
+                        f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                     )
 
             rule_rows = _rows(local, """
@@ -1034,7 +1055,7 @@ def sync(db_path: str) -> dict[str, int]:
                         if resp.status_code >= 300:
                             raise RuntimeError(
                                 f"Supabase delete from rule_variants failed "
-                                f"({resp.status_code}): {resp.text[:500]}"
+                                f"({resp.status_code}): {redact_key(resp.text, SUPABASE_KEY)[:500]}"
                             )
                     counts["rule_variants_deleted"] = len(stale_variant_ids)
             except sqlite3.OperationalError as exc:
@@ -1667,3 +1688,64 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
         local.commit()
     local.close()
     return counts
+
+
+REFRESH_STATE_MIGRATION = "20261106140000_refresh_state.sql"
+
+
+def hydrate_refresh_state(db_path: str, jurisdiction: str) -> dict[str, int]:
+    """Copy one jurisdiction's saved refresh state from Supabase into local SQLite.
+
+    A missing table stops the run, where other steps only warn. With no state, a
+    New York refresh starts a full load, and the migration that creates the table
+    also relabels the rows the sync would otherwise insert a second time.
+    """
+    with _client() as client:
+        try:
+            rows = _select_all(client, "refresh_state", {
+                "select": "session_name,feed_cursor,pending",
+                "jurisdiction": f"eq.{jurisdiction}",
+                "order": "session_name.asc",
+            })
+        except RuntimeError as exc:
+            if _names_a_missing_table(str(exc)):
+                raise RuntimeError(
+                    "Remote table refresh_state is missing: apply supabase/migrations/"
+                    f"{REFRESH_STATE_MIGRATION} in the Supabase SQL editor."
+                ) from exc
+            raise
+    for row in rows:
+        write_refresh_state(
+            jurisdiction,
+            row["session_name"],
+            RefreshState(feed_cursor=row["feed_cursor"], pending=row["pending"]),
+            db_path,
+        )
+    return {"sessions": len(rows)}
+
+
+def push_refresh_state(db_path: str, jurisdiction: str) -> dict[str, int]:
+    """Save one jurisdiction's refresh state to Supabase.
+
+    Sync first: the saved state tells the next run that every bill it doesn't
+    list has reached Supabase, so a run whose sync failed must never push it.
+    """
+    states = refresh_states(jurisdiction, db_path)
+    if not states:
+        raise RuntimeError(f"No local refresh state to push for {jurisdiction}.")
+    updated_at = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {
+            "jurisdiction": jurisdiction,
+            "session_name": session_name,
+            "feed_cursor": state.feed_cursor,
+            "pending": state.pending,
+            "updated_at": updated_at,
+        }
+        for session_name, state in states.items()
+    ]
+    with _client() as client:
+        written = _upsert(
+            client, "refresh_state", rows, on_conflict="jurisdiction,session_name"
+        )
+    return {"sessions": written}

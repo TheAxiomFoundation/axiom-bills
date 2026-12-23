@@ -12,6 +12,8 @@
  * this script is for live-data spot-checking.
  */
 
+import { supabaseHeaders } from "../src/lib/supabase-headers.mjs";
+
 // ── Slicer (mirror of src/lib/yaml-slice.ts) ──────────────────────
 
 function normalizeSources(raw) {
@@ -79,7 +81,7 @@ if (!SUPABASE_URL || !ANON) {
   console.error("Set SUPABASE_URL and SUPABASE_ANON_KEY env vars.");
   process.exit(1);
 }
-const headers = { apikey: ANON, Authorization: `Bearer ${ANON}`, "Accept-Profile": "bills" };
+const headers = { ...supabaseHeaders(ANON), "Accept-Profile": "bills" };
 
 async function fetchVariants() {
   const r = await fetch(

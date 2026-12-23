@@ -19,14 +19,21 @@ import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-
 from typing import Iterable, Iterator, Mapping
-from datetime import datetime, timezone
 
 from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
-from .models import Bill, BillAction, NormalizedStatus, ScrapeResult, Session, STATUS_ORDER
+from .models import (
+    Bill,
+    BillAction,
+    NormalizedStatus,
+    RefreshState,
+    ScrapeResult,
+    Session,
+    STATUS_ORDER,
+)
 
 # Fingerprint prefixes. Rows from before these schemes hold a bare hash of a
 # random local bill id, the time and the text, which only a run on the SQLite
@@ -72,8 +79,8 @@ def action_instant(occurred_at: datetime) -> datetime:
     The action identity convention treats a time with no zone as UTC.
     """
     if occurred_at.tzinfo is None:
-        return occurred_at.replace(tzinfo=timezone.utc)
-    return occurred_at.astimezone(timezone.utc)
+        return occurred_at.replace(tzinfo=UTC)
+    return occurred_at.astimezone(UTC)
 
 
 def action_fingerprint(occurred_at: datetime, action_text: str, *,
@@ -164,27 +171,48 @@ def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bi
             (run_id, jurisdiction),
         )
 
-    for bill in bills_iter:
+    try:
+        for bill in bills_iter:
+            with connect(db_path) as conn:
+                bill_id, is_new = _upsert_bill(conn, bill, session_id)
+                actions_new = _insert_actions(conn, bill_id, bill.actions)
+                _upsert_versions(conn, bill_id, bill)
+                _refresh_current_status(conn, bill_id)
+                # The periodic update commits with this bill. Keep the failure
+                # handler's totals at the previous commit until COMMIT succeeds.
+                next_counts = {
+                    "bills_seen": counts["bills_seen"] + 1,
+                    "bills_new": counts["bills_new"] + is_new,
+                    "actions_new": counts["actions_new"] + actions_new,
+                }
+                # Periodically flush running totals onto scrape_runs so an
+                # observer (or interrupted shell) can see progress mid-run.
+                if next_counts["bills_seen"] % 25 == 0:
+                    conn.execute(
+                        """
+                        UPDATE scrape_runs
+                           SET bills_seen=?, bills_new=?, actions_new=?
+                         WHERE id=?
+                        """,
+                        (next_counts["bills_seen"], next_counts["bills_new"],
+                         next_counts["actions_new"], run_id),
+                    )
+            counts = next_counts
+    except Exception as error:
+        # Record the failure, so that last_successful_scrape never counts this
+        # run, then let the caller decide what to do about it.
         with connect(db_path) as conn:
-            bill_id, is_new = _upsert_bill(conn, bill, session_id)
-            if is_new:
-                counts["bills_new"] += 1
-            counts["actions_new"] += _insert_actions(conn, bill_id, bill.actions)
-            _upsert_versions(conn, bill_id, bill)
-            _refresh_current_status(conn, bill_id)
-            counts["bills_seen"] += 1
-            # Periodically flush running totals onto scrape_runs so an
-            # observer (or interrupted shell) can see progress mid-run.
-            if counts["bills_seen"] % 25 == 0:
-                conn.execute(
-                    """
-                    UPDATE scrape_runs
-                       SET bills_seen=?, bills_new=?, actions_new=?
-                     WHERE id=?
-                    """,
-                    (counts["bills_seen"], counts["bills_new"],
-                     counts["actions_new"], run_id),
-                )
+            conn.execute(
+                """
+                UPDATE scrape_runs
+                   SET finished_at=datetime('now'), error=?,
+                       bills_seen=?, bills_new=?, actions_new=?
+                 WHERE id=?
+                """,
+                (f"{type(error).__name__}: {error}"[:1000], counts["bills_seen"],
+                 counts["bills_new"], counts["actions_new"], run_id),
+            )
+        raise
 
     # Final flush + finished_at stamp.
     with connect(db_path) as conn:
@@ -358,6 +386,10 @@ def _insert_actions(
     scrape's copies settle together: the metadata action_rank ranks highest
     (the furthest status first), and for an undated action the first date
     seen. Returns the number of new rows.
+
+    A SQLite file kept from before these schemes names an action by a hash of
+    its bill's random id. That row stands for the dated action at its moment and
+    text, so a replay adds no copy beside it.
     """
     copies: dict[str, list[dict]] = {}
     for action in actions:
@@ -371,12 +403,19 @@ def _insert_actions(
             "source_url": action.source_url,
         })
     columns = ("id", "occurred_at", *ACTION_METADATA)
+    older: dict[str, tuple] = {}
+    for *row, text in conn.execute(
+        f"SELECT {', '.join(columns)}, action_text FROM bill_actions"
+        " WHERE bill_id = ? AND substr(fingerprint, 1, 3) NOT IN (?, ?) ORDER BY rowid",
+        (bill_id, ACTION_SCHEME, UNDATED_ACTION_SCHEME),
+    ):
+        older.setdefault(action_fingerprint(datetime.fromisoformat(row[1]), text), tuple(row))
     inserted = 0
     for fp, rows in copies.items():
         found = conn.execute(
             f"SELECT {', '.join(columns)} FROM bill_actions WHERE bill_id = ? AND fingerprint = ?",
             (bill_id, fp),
-        ).fetchone()
+        ).fetchone() or older.get(fp)
         stored = dict(zip(columns, found)) if found else None
         candidates = [*rows, stored] if stored else rows
         chosen = max(candidates, key=action_rank)
@@ -453,3 +492,41 @@ def _refresh_current_status(conn: sqlite3.Connection, bill_id: str) -> None:
         "UPDATE bills SET current_status = ?, current_status_at = ? WHERE id = ?",
         (*best, bill_id),
     )
+
+
+def refresh_states(jurisdiction: str, db_path: str = DEFAULT_DB) -> dict[str, RefreshState]:
+    """One jurisdiction's saved refresh state, by session name."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT session_name, feed_cursor, pending FROM refresh_state WHERE jurisdiction = ?",
+            (jurisdiction,),
+        ).fetchall()
+    return {
+        row["session_name"]: RefreshState(
+            feed_cursor=row["feed_cursor"], pending=json.loads(row["pending"])
+        )
+        for row in rows
+    }
+
+
+def read_refresh_state(
+    jurisdiction: str, session_name: str, db_path: str = DEFAULT_DB
+) -> RefreshState | None:
+    return refresh_states(jurisdiction, db_path).get(session_name)
+
+
+def write_refresh_state(
+    jurisdiction: str, session_name: str, state: RefreshState, db_path: str = DEFAULT_DB
+) -> None:
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO refresh_state (jurisdiction, session_name, feed_cursor, pending)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (jurisdiction, session_name) DO UPDATE
+               SET feed_cursor = excluded.feed_cursor,
+                   pending     = excluded.pending,
+                   updated_at  = datetime('now')
+            """,
+            (jurisdiction, session_name, state.feed_cursor, json.dumps(state.pending)),
+        )

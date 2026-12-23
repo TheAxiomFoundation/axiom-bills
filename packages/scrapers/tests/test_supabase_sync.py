@@ -2,11 +2,188 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, timedelta, timezone
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
-
 from axiom_bills._common import supabase_sync
+from axiom_bills._common.db import connect, write_streaming
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+
+from . import test_text_fetcher_fallback
+from .new_york_fakes import FakeOpenLeg, install, make_db, scraper_for
+
+remote_tables = test_text_fetcher_fallback.remote_tables
+
+
+@pytest.fixture
+def ny_result():
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, FakeOpenLeg(print_nos=["S1"]))
+        with closing(scraper_for()) as scraper:
+            return scraper.scrape()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_two_fresh_dispatches_reuse_the_remote_action(tmp_path, remote_tables, ny_result, legacy):
+    template = make_db(tmp_path)
+
+    @settings(deadline=None, max_examples=10)
+    @example(day=8, text="REFERRED TO FINANCE", new_events=False)
+    @example(day=8, text="REFERRED TO FINANCE", new_events=True)
+    @given(day=st.integers(1, 28), text=st.text(min_size=1, max_size=40), new_events=st.booleans())
+    def replay(day, text, new_events):
+        remote_tables.clear()
+        [bill] = ny_result.model_copy(deep=True).bills
+        [action] = bill.actions
+        action.occurred_at = action.occurred_at.replace(day=day)
+        action.action_text = text
+
+        local_ids, fingerprints = set(), set()
+        for dispatch in range(2):
+            if dispatch and new_events:
+                bill.actions.extend([
+                    action.model_copy(update={"action_text": text + "A"}),
+                    action.model_copy(update={"occurred_at": action.occurred_at + timedelta(days=1)}),
+                ])
+            with TemporaryDirectory(dir=tmp_path) as folder:
+                db = copyfile(template, Path(folder) / "runner.sqlite")
+                write_streaming("us-ny", ny_result.session, iter([bill]), db_path=db)
+                with connect(db) as conn:
+                    row = conn.execute("SELECT * FROM bill_actions ORDER BY rowid").fetchone()
+                    local_ids.add(row["bill_id"])
+                    fingerprints.add(row["fingerprint"])
+                supabase_sync.sync(db)
+
+            actions = remote_tables["bill_actions"]
+            if dispatch == 0:
+                [row] = actions.values()
+                if legacy:
+                    # Simulate an existing pre-upgrade row and Postgres timestamptz.
+                    actions.clear()
+                    row["fingerprint"] = "old-local-id-hash"
+                    row["occurred_at"] = action.occurred_at.astimezone(UTC).isoformat()
+                    actions[row["bill_id"], row["fingerprint"]] = row
+                first_id = row["id"]
+
+        assert len(local_ids) == 2
+        assert len(remote_tables["bills"]) == 1
+        assert len(actions) == (3 if new_events else 1)
+        assert first_id in {row["id"] for row in actions.values()}
+        assert len(fingerprints) == 1
+
+    replay()
+
+
+def test_replaying_a_legacy_local_action_keeps_its_id(tmp_path, ny_result):
+    db = make_db(tmp_path)
+    write_streaming("us-ny", ny_result.session, iter(ny_result.bills), db_path=db)
+    with connect(db) as conn:
+        conn.execute("UPDATE bill_actions SET fingerprint='old-local-id-hash'")
+        original = conn.execute("SELECT id FROM bill_actions").fetchone()[0]
+
+    counts = write_streaming("us-ny", ny_result.session, iter(ny_result.bills), db_path=db)
+
+    assert counts["actions_new"] == 0
+    with connect(db) as conn:
+        assert [r["id"] for r in conn.execute("SELECT id FROM bill_actions")] == [original]
+
+
+@pytest.mark.parametrize("offset_minutes", [-300, 330])
+def test_naive_action_keeps_id_when_remote_renders_non_utc_timezone(
+    tmp_path, remote_tables, ny_result, offset_minutes: int
+) -> None:
+    """Matching by stored fingerprint preserves action ids under non-UTC DB time zones."""
+    template = make_db(tmp_path)
+    [bill] = ny_result.model_copy(deep=True).bills
+    [action] = bill.actions
+    naive_when = action.occurred_at.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    action.occurred_at = naive_when
+    action.action_text = "REFERRED TO FINANCE"
+
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        db1 = copyfile(template, Path(folder) / "runner1.sqlite")
+        write_streaming("us-ny", ny_result.session, iter([bill]), db_path=db1)
+        supabase_sync.sync(db1)
+
+    actions = remote_tables["bill_actions"]
+    [stored] = actions.values()
+    first_id = stored["id"]
+    stored["ingested_at"] = "2025-01-08T00:00:01Z"
+    first_ingested_at = stored["ingested_at"]
+    # Simulate Postgres interpreting the naive timestamp in a non-UTC session time zone.
+    db_tz = timezone(timedelta(minutes=offset_minutes))
+    stored["occurred_at"] = naive_when.replace(tzinfo=db_tz).isoformat()
+
+    # Also add a second naive action whose UTC time coincides with the shifted remote
+    # instant of the first action (for -05:00, 00:00-05:00 == 05:00Z); it must insert
+    # cleanly rather than hijacking the first row via recomputed fingerprint fallback.
+    shifted_same_text = action.model_copy(
+        update={"occurred_at": naive_when - timedelta(minutes=offset_minutes)}
+    )
+    bill_second = bill.model_copy(deep=True)
+    bill_second.actions.append(shifted_same_text)
+
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        db2 = copyfile(template, Path(folder) / "runner2.sqlite")
+        write_streaming("us-ny", ny_result.session, iter([bill_second]), db_path=db2)
+        supabase_sync.sync(db2)
+
+    assert len(actions) == 2
+    by_fp = {row["fingerprint"]: row for row in actions.values()}
+    assert by_fp[stored["fingerprint"]]["id"] == first_id
+    assert by_fp[stored["fingerprint"]]["ingested_at"] == first_ingested_at
+    assert len({row["id"] for row in actions.values()}) == 2
+
+
+def test_exact_stored_fingerprint_beats_legacy_duplicate(
+    tmp_path, remote_tables, ny_result
+) -> None:
+    """When remote holds both a legacy row and a current a1: row, sync prefers the a1: row."""
+    template = make_db(tmp_path)
+    [bill] = ny_result.model_copy(deep=True).bills
+    [action] = bill.actions
+    naive_when = action.occurred_at.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    action.occurred_at = naive_when
+    action.action_text = "REFERRED TO FINANCE"
+
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        db1 = copyfile(template, Path(folder) / "runner1.sqlite")
+        write_streaming("us-ny", ny_result.session, iter([bill]), db_path=db1)
+        supabase_sync.sync(db1)
+
+    actions = remote_tables["bill_actions"]
+    [current] = list(actions.values())
+    current_id = current["id"]
+    current_fp = current["fingerprint"]
+    # Put a legacy duplicate BEFORE the current row, and render the current row in -05:00.
+    legacy_row = {
+        **current,
+        "id": "legacy-row-id",
+        "fingerprint": "old-local-id-hash",
+        "occurred_at": naive_when.replace(tzinfo=UTC).isoformat(),
+    }
+    current["occurred_at"] = naive_when.replace(tzinfo=timezone(timedelta(hours=-5))).isoformat()
+    actions.clear()
+    actions[legacy_row["bill_id"], legacy_row["fingerprint"]] = legacy_row
+    actions[current["bill_id"], current["fingerprint"]] = current
+
+    updated_url = "https://example.invalid/actions/updated"
+    action.source_url = updated_url
+
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        db2 = copyfile(template, Path(folder) / "runner2.sqlite")
+        write_streaming("us-ny", ny_result.session, iter([bill]), db_path=db2)
+        supabase_sync.sync(db2)
+
+    assert actions[current["bill_id"], current_fp]["id"] == current_id
+    assert actions[current["bill_id"], current_fp]["source_url"] == updated_url
+    assert actions[legacy_row["bill_id"], "old-local-id-hash"]["id"] == "legacy-row-id"
+    assert actions[legacy_row["bill_id"], "old-local-id-hash"]["source_url"] != updated_url
 
 
 class _Resp:
@@ -47,6 +224,24 @@ def test_send_with_retry_gives_up_and_raises(monkeypatch) -> None:
 
     with pytest.raises(httpx.ReadTimeout):
         supabase_sync._send_with_retry(send, what="write bills", attempts=3, base_delay=0)
+
+
+def test_action_lookup_redacts_terminal_request_errors(monkeypatch) -> None:
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "synthetic-test-value")
+    monkeypatch.setattr(supabase_sync.time, "sleep", lambda _s: None)
+
+    def fail(request):
+        raise httpx.ReadTimeout(f"timeout for {supabase_sync.SUPABASE_KEY}", request=request)
+
+    with (
+        httpx.Client(base_url="https://example.invalid", transport=httpx.MockTransport(fail)) as client,
+        pytest.raises(httpx.ReadTimeout) as caught,
+    ):
+        supabase_sync._remote_rows_by_in(
+            client, "bill_actions", select="id", column="bill_id", values=["b1"],
+        )
+    redacted = str(caught.value) == "timeout for [redacted]"
+    assert redacted
 
 
 def test_send_with_retry_does_not_retry_4xx(monkeypatch) -> None:
