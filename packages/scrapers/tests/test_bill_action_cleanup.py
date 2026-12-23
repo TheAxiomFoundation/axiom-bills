@@ -2828,7 +2828,7 @@ def test_a_maryland_sync_after_the_swap_adds_nothing(
             2026, 2, 4, 17, 45, 8, 947000, tzinfo=UTC)
         assert snapshot["fingerprint"] == action_fingerprint(UTC_EPOCH, snapshot["action_text"], undated=True)
 
-    # A SQLite file kept from before the fix holds bare hashes. Sync refuses it.
+    # A SQLite file kept from before #109 holds bare hashes. Sync refuses it.
     path = tmp_path / "old-2.sqlite"
     with closing(sqlite3.connect(path)) as local, local:
         local.execute("update bill_actions set fingerprint = substr(fingerprint, 4) || 'aaa'")

@@ -570,13 +570,13 @@ def _write_action_changes(
 
 
 def _refuse_old_action_fingerprints(local: sqlite3.Connection) -> None:
-    """Stop before any write if the local database holds pre-fix action fingerprints.
+    """Stop before any write if the local database holds fingerprints from before #109.
 
     Those fingerprints hashed a random local bill id, so only rows this same
     file uploaded can share them, and their dates can't say whether an action
     was dated or only observed. Sync would treat an observed action as a dated
     event and store it again at each new observed time. A refresh builds a new
-    database, so only one kept from before the change holds them.
+    database, so only one kept from before then holds them.
     """
     if not _has_column(local, "bill_actions", "fingerprint"):
         return

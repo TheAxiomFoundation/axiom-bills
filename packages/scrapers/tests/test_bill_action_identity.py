@@ -16,7 +16,7 @@ These properties hold for every input:
 - An existing row keeps its id, date, text, fingerprint and ingested_at.
 - An undated observation changes no dated row.
 - A fingerprint depends only on the moment and text, however the time is written.
-- Sync refuses a local database holding fingerprints from before the fix.
+- Sync refuses a local database holding fingerprints from before #109.
 """
 
 from __future__ import annotations

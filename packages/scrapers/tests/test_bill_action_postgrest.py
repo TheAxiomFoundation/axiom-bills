@@ -155,7 +155,7 @@ def live_rest(
 
 def _old_sync_actions(client: httpx.Client, local: sqlite3.Connection,
                       bill_id_map: dict[str, str]) -> int:
-    """Section 4 of sync() as it ran until this fix, with its fingerprint."""
+    """Section 4 of sync() as it ran until #109, with its fingerprint."""
     rows = []
     for r in local.execute("""
         SELECT id, bill_id, occurred_at, chamber, action_text,
