@@ -12,7 +12,11 @@ finish needs it, so a finish retried after a lost reply can't end a later
 cleanup. finish drops the cleanup's schema in its own transaction, so if it
 stops without a reply, rerun it with the same id: it runs again if the first
 one never committed, and fails because the cleanup's functions are gone if it
-did. install and every cleanup function that changes anything refuse an
+did. prepare, swap, swap-back, abort and finish give up when they can't get a
+lock within a few seconds. They then change nothing, so run the step again.
+Until finish or abort goes through, bills.bill_actions keeps refusing writes.
+Both also lock bills.bills for a moment, so a long read of either table can
+stop them. install and every cleanup function that changes anything refuse an
 isolation level other than read committed; status and problems only read.
 bill_action_cleanup.sql explains the steps and how to reverse them. Its checks
 assume one cleanup at a time and no other change to the tables or the
@@ -28,11 +32,12 @@ Before you start:
     gh workflow disable refresh-state-bills.yml -R TheAxiomFoundation/axiom-bills
     gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-federal-bills.yml/runs?per_page=100" -q '.workflow_runs[] | select(.status != "completed") | [.id, .status] | @tsv' || echo "could not list the federal runs"
     gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-state-bills.yml/runs?per_page=100" -q '.workflow_runs[] | select(.status != "completed") | [.id, .status] | @tsv' || echo "could not list the state runs"
-  Enable only the workflows you disabled, and only after finish or abort.
-  Until then bills.bill_actions refuses inserts, updates and deletes, deletions
-  that cascade from bills included. A refresh fails at its first new or changed
-  action, after writing other tables. The old table's rows never change, so
-  swap-back returns it as it was.
+  Enable only the workflows you disabled, and only after finish, or after abort
+  and the rebuild of the fingerprint key: without that key a sync can insert no
+  action. From prepare until finish or abort, bills.bill_actions refuses
+  inserts, updates and deletes, deletions that cascade from bills included. A
+  refresh fails at its first new or changed action, after writing other tables.
+  The old table's rows never change, so swap-back returns it as it was.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
 - Right before prepare, note where an ordinary federal refresh, one given no
@@ -55,7 +60,9 @@ Before you start:
   cover a first answer of null, from no federal bills, and doesn't promise a
   catch-up within the workflow's time limit; issue #95 tracks the starting
   point itself.
-  State refreshes keep no starting point: a rerun stores what the source still
+  New York's refresh saves its starting point only after its sync succeeds, so
+  its next run fetches again whatever a failed one didn't store. The other
+  state refreshes keep no starting point: a rerun stores what the source still
   shows, but not a Maryland status or Oregon location the source has since
   replaced.
 - After updating this checkout partway through a cleanup, run install again

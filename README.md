@@ -168,10 +168,16 @@ CI runs them on `postgres:17`.
 Earlier refreshes could store another copy of an action already in Supabase,
 because the action fingerprint hashed a new local bill ID on each run. Sync now
 names an action by its moment and text (`a1:`), or by its text alone (`u1:`)
-when its scraper marks it undated. An unchanged repeat sync writes no action rows. An undated action updates only a `u1:` row, and any stored row with
-its text counts as present. Sync refuses a local SQLite file that still holds
-the older fingerprints: delete it and scrape again (`make reset-db` deletes and
-remigrates `db/axiom_bills.sqlite`).
+when its scraper marks it undated. An unchanged repeat sync writes no action
+rows. A dated action matches a stored `a1:` row by its fingerprint alone, and any
+other stored row by bill, moment and text. An undated action updates only a
+`u1:` row, and any stored row with its text counts as present.
+
+Sync refuses a local SQLite file that still holds the older fingerprints:
+delete it and scrape again (`make reset-db` deletes and remigrates
+`db/axiom_bills.sqlite`). A file scraped after #109 and before the `u1:` scheme
+passes that check, but holds Maryland's statuses and Oregon's locations as
+dated actions, so start such a file again too.
 
 Maryland's feed gives its milestone times no zone. The old parser read them in
 the host's zone, and the refresh workflows run on GitHub's Ubuntu runners, which
@@ -181,35 +187,46 @@ refreshes stored keep their identities.
 `supabase/manual/bill_action_cleanup.py` removes stored copies that share a
 bill, instant and text, and Maryland's snapshot copies. It builds a replacement
 table in batches, verifies it against the old table and swaps it in.
-`bill_action_cleanup.sql` explains each step and how to reverse it. From
-`prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
-updates and deletes, so start no refresh in that time. A federal refresh that fails in that time can
-leave the next one's starting point past bills it never finished; the driver's notes say how
-to record that starting point first and when to pass it back. The cleanup's checks
-assume one cleanup at a time and no other change to the tables while it runs.
-`finish` takes the id `prepare` prints, so a retried `finish` can't end a later
-cleanup. Cleanup
-keeps one row per bill, instant and text. It collapses a Maryland row by bill
-and text when the row's time has seconds or fractions in UTC and at least 3 Maryland
-bills hold a row at that exact time, and the row that stays takes the earliest
-date among the rows it replaces and its own. The rule assumes what this repository's one-bill
-Maryland fixture can't show: that `StatusCurrentAsOf` is one time for the whole
-file, and that milestone times carry only dates or whole minutes. A row whose
-event already has a stored row under that time and text's valid `a1:`
-fingerprint keeps its time and doesn't count toward the 3 bills: sync writes
-that fingerprint only for an action its parser dated, and the cleanup writes it
-for the dated rows it keeps. Other dated rows keep their exact time, so copies
-that older refreshes stored at different times, such as actions dated with the
-refresh's clock or Oregon locations dated by a record's modified time, stay.
-Which copy's metadata a kept row takes can depend on the batch size. `prepare`
-lists Maryland's bills once, so correcting a bill's jurisdiction later doesn't
-change that cleanup. `install` and every cleanup function that changes anything
-refuse to run at an isolation level other than read committed; `status` and `problems` only
-read. `install` refuses while a copy of the file with other rules is installed,
-and `prepare` and `swap` refuse a column the copy doesn't write.
-Run no `vacuum full` or `cluster` on
-`bills.bill_actions` until `swap`, which refuses after either. Plain vacuum is
-safe.
+`bill_action_cleanup.sql` explains each step and how to reverse it, and
+`bill_action_cleanup.py` what to do before the first one.
+
+From `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
+updates and deletes, so start no refresh in that time. A federal refresh that
+fails in that time can leave the next one's starting point past bills it never
+finished; the driver's notes say how to record that starting point first and
+when to pass it back. After an `abort`, a sync can insert no action until the
+fingerprint key is rebuilt, with the statements `abort` prints. A step that
+can't get a lock within a few seconds gives up and changes nothing: run it
+again. The cleanup's checks assume one cleanup at a time and no other change to
+the tables while it runs. `finish` takes the id `prepare` prints, so a retried
+`finish` can't end a later cleanup.
+
+Cleanup keeps one row per bill, instant and text. It collapses a Maryland row by
+bill and text when the row's time has seconds or fractions in UTC and at least 3
+Maryland bills hold a row at that exact time, and the row that stays takes the
+earliest date among the rows it replaces and its own. The rule assumes what this
+repository's one-bill Maryland fixture can't show: that `StatusCurrentAsOf` is
+one time for the whole file, and that milestone times carry only dates or whole
+minutes.
+
+A row whose event already has a stored row under that time and text's valid
+`a1:` fingerprint keeps its time and doesn't count toward the 3 bills: sync
+writes that fingerprint for an action its parser dated, and the cleanup writes
+it for the dated rows it keeps. From #109 until the `u1:` scheme arrived, main's
+sync wrote it for every action. So if a Maryland refresh ran in that time, each
+status it stored keeps a row of its own. Other dated rows keep their exact time,
+so copies that older refreshes stored at different times, such as actions dated
+with the refresh's clock or Oregon locations dated by a record's modified time,
+stay. Which copy's metadata a kept row takes can depend on the batch size.
+
+`prepare` lists Maryland's bills once, so correcting a bill's jurisdiction later
+doesn't change that cleanup. `install` and every cleanup function that changes
+anything refuse to run at an isolation level other than read committed; `status`
+and `problems` only read. `install` refuses while a copy of the file with other
+rules is installed, and `prepare` and `swap` refuse a column the copy doesn't
+write. Run no `vacuum full` or `cluster` on `bills.bill_actions` until `swap`,
+which refuses after either. Plain vacuum is safe.
+
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
 earlier groups have written. Run the cleanup before refreshing such a state.
@@ -221,10 +238,10 @@ setting. Otherwise it fails on exact copies of an event, and it refuses a
 table over its guard, 5 million rows unless `axiom_bills.event_key_row_guard`
 sets another (an empty setting keeps the default), by the table's row estimate
 or, when it has none, by counting. A table holding exact copies needs the
-cleanup first, and so does one over the guard unless the guard is raised. Apply the migration after the cleanup's `finish`: a `swap-back`
-before then takes the replacement table's key with it. When an insert hits the
-event key, sync re-reads the bills and replans while each re-read shows a new
-winning row.
+cleanup first, and so does one over the guard unless the guard is raised. Apply
+the migration after the cleanup's `finish`: a `swap-back` before then takes the
+replacement table's key with it. When an insert hits the event key, sync
+re-reads the bills and replans while each re-read shows a new winning row.
 
 `packages/scrapers/tests/test_bill_action_identity.py` checks the sync's
 properties. `test_bill_action_postgrest.py` and `test_bill_action_cleanup.py`

@@ -40,11 +40,16 @@
 --
 -- Triggers on bills.bill_actions refuse inserts, updates, deletes and truncates
 -- from prepare until finish or abort, and on the new table from the end of build,
--- so both tables stay as verify read them. Reads carry on, though they wait
--- while prepare drops the unique index and while swap or swap-back moves the
--- tables. A refresh in that time fails at its
+-- so both tables stay as verify read them. A refresh in that time fails at its
 -- first new or changed action, after writing other tables, so start none.
-
+--
+-- Reads carry on, though they wait while prepare drops the unique index, while
+-- swap or swap-back moves the tables, and while finish or abort drops one. That
+-- drop locks bills.bills too, which the dropped table references, so every page
+-- of the site waits for it. A step that can't get a lock within a few seconds
+-- gives up and changes nothing: run it again. Until finish or abort goes
+-- through, bills.bill_actions keeps refusing writes.
+--
 -- The checks assume one cleanup at a time, from install to finish or abort, and
 -- no change but the steps' own to either table's columns, grants, policies or
 -- triggers, or to this file's schema. They don't promise to catch such a
@@ -75,17 +80,23 @@
 -- that exact time, and no row of its exact event holds the valid a1
 -- fingerprint of that time and text. The rule assumes what this repository's
 -- one-bill fixture can't show: that StatusCurrentAsOf is one time for the
--- whole file, and that milestone times carry only dates or whole minutes. An
--- event a stored row holds under the valid a1 fingerprint of its time and text
--- keeps its time: sync writes that fingerprint only for an action its parser
+-- whole file, and that milestone times carry only dates or whole minutes.
+--
+-- An event a stored row holds under the valid a1 fingerprint of its time and
+-- text keeps its time: sync writes that fingerprint for an action its parser
 -- dated, and cleanup writes it for the dated rows it keeps. Such an event
--- neither counts toward the 3 bills nor folds. Copy notes each Maryland bill's
--- times with seconds or fractions, build picks the snapshot times among them
--- and collapses each snapshot by bill and text to its earliest date, and
--- verify checks against the same times. Prepare lists Maryland's bills once, and
--- every step goes by that list. A dated row that fails the test keeps its exact
--- time and text. A stored u1 row that stays undated absorbs the
--- snapshots of its text and takes the earliest of its own date and theirs.
+-- neither counts toward the 3 bills nor folds. One exception costs a copy and
+-- loses nothing: from #109 until the change that added this file, main's sync
+-- wrote that fingerprint for every action, snapshots included, so a snapshot a
+-- Maryland refresh stored in that time keeps its own row.
+--
+-- Copy notes each Maryland bill's times with seconds or fractions, build picks
+-- the snapshot times among them and collapses each snapshot by bill and text to
+-- its earliest date, and verify checks against the same times. Prepare lists
+-- Maryland's bills once, and every step goes by that list. A dated row that
+-- fails the test keeps its exact time and text. A stored u1 row that stays
+-- undated absorbs the snapshots of its text and takes the earliest of its own
+-- date and theirs.
 --
 -- To reverse:
 -- - Before swap: bill_action_cleanup.py abort drops the new table and removes the
@@ -203,9 +214,9 @@ language sql stable parallel safe as $$
 $$;
 
 -- Whether a stored row of this exact event (bill, moment, text) holds the
--- valid a1 fingerprint of that moment and text. Sync writes one only for an
--- action its parser dated, and cleanup for the dated rows it keeps, so cleanup
--- never reads that event as a Maryland snapshot.
+-- valid a1 fingerprint of that moment and text. Sync writes one for an action
+-- its parser dated, and cleanup for the dated rows it keeps, so cleanup never
+-- reads that event as a Maryland snapshot. The header names the one exception.
 -- Copy, build and verify call it before the swap, while bills.bill_actions is
 -- still the old table.
 create or replace function bill_action_cleanup.dated_by_source(
@@ -951,7 +962,9 @@ declare
   fingerprint_key_valid boolean;
 begin
   perform bill_action_cleanup.require_read_committed();
-  perform set_config('lock_timeout', '5s', true);
+  -- As short as swap's: dropping the new table locks bills.bills, which it
+  -- references, and every new read of bills queues behind a waiting lock.
+  perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if (select swapped_at from bill_action_cleanup.state) is not null then
     raise exception 'swap already ran: use swap-back';
@@ -991,7 +1004,8 @@ declare
   kept bigint;
 begin
   perform bill_action_cleanup.require_read_committed();
-  perform set_config('lock_timeout', '5s', true);
+  -- As short as swap's: dropping the old table locks bills.bills, as in abort.
+  perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
   if not exists (select from bill_action_cleanup.state where cleanup_id = cleanup) then
     raise exception 'not finishing: no cleanup has id %; status shows the current one', cleanup;

@@ -34,7 +34,10 @@ They check that:
   index is back;
 - finish takes the id prepare returned, so a retried finish can't end a later
   cleanup;
-- a sync through real PostgREST after the swap adds nothing.
+- abort and finish, which also lock bills.bills, give up behind a long read and
+  change nothing, and a later try lifts the write block;
+- a sync through real PostgREST after the swap adds nothing, and one after an
+  abort stores new actions again once the fingerprint key is back.
 """
 
 from __future__ import annotations
@@ -2081,9 +2084,14 @@ def test_a_batch_waits_for_a_prepare_that_has_not_committed(old_table) -> None:
     assert after["copied_through"] == 1000
 
 
-def test_prepare_holds_the_state_before_it_waits_for_the_table(old_table) -> None:
-    """A reader holds prepare at its first change to bills.bill_actions. By
-    then prepare holds the state, so no batch can check its place meanwhile."""
+@pytest.mark.parametrize(("opens", "waits_for"), [
+    ("select 'open' from bills.bill_actions limit 1", "AccessExclusiveLock"),
+    (f"{AN_INSERT} returning 'open'", "ShareRowExclusiveLock"),
+], ids=["read", "write"])
+def test_prepare_holds_the_state_before_it_waits_for_the_table(old_table, opens, waits_for) -> None:
+    """An open write holds prepare at its first change to bills.bill_actions,
+    the triggers, and an open read at its second, the fingerprint key. By then
+    prepare holds the state, so no batch can check its place meanwhile."""
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
     state_held = ("select count(*) from pg_locks where pid = {pid}"
@@ -2093,14 +2101,14 @@ def test_prepare_holds_the_state_before_it_waits_for_the_table(old_table) -> Non
     # runs again.
     for _ in range(3):
         held = None
-        with (_open_psql(old_table.database) as reader, _open_psql(old_table.database) as preparing,
+        with (_open_psql(old_table.database) as other, _open_psql(old_table.database) as preparing,
               _open_psql(old_table.database) as watcher):
             pid = preparing.ask("select pg_backend_pid();")
-            assert reader.ask("begin; select count(*) from bills.bill_actions;") == "1"
+            assert other.ask(f"begin; {opens};") == "open"
             preparing.send(f"set role {OWNER}; select bill_action_cleanup.prepare() is not null;")
-            if _waits_for(watcher, preparing, pid, "bills.bill_actions", "AccessExclusiveLock"):
+            if _waits_for(watcher, preparing, pid, "bills.bill_actions", waits_for):
                 held = watcher.ask(state_held.format(pid=pid))
-            assert reader.ask("commit; select 'released';") == "released"
+            assert other.ask("rollback; select 'released';") == "released"
             code, errors = preparing.finish()
         if "lock timeout" not in errors:
             break
@@ -2122,6 +2130,63 @@ def test_prepare_prints_the_id_finish_takes(old_table) -> None:
             old_table.connection.call(f"select bill_action_cleanup.finish({wrong})")
     with pytest.raises(RuntimeError, match="swap has not run"):
         old_table.step("finish", cleanup=printed[0])
+
+
+@pytest.mark.parametrize("held", ["bills.bills", "bills.bill_actions"])
+@pytest.mark.parametrize("step", ["abort", "finish"])
+def test_the_last_step_gives_up_behind_a_long_read_and_a_later_try_goes_through(
+    old_table, monkeypatch, step, held,
+) -> None:
+    """Dropping a table that references bills.bills locks both, so a read of
+    either stops the step. It must then leave everything as it was, the write
+    block included, and lift that block once the read is over."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    old_table.through_verify()
+    if step == "finish":
+        old_table.step("swap")
+
+    def as_it_stands() -> tuple:
+        return (old_table.step("status"), _catalog(old_table.database), _rows_exactly(old_table.database),
+                old_table.database.run("select oid::regclass from pg_class where relname = 'bill_actions' order by 1"))
+
+    before = as_it_stands()
+    with _open_psql(old_table.database) as reader:
+        assert reader.ask(f"begin; select 'reading' from {held} limit 1;") == "reading"
+        # Without a lock timeout of its own the step would wait for the reader,
+        # which waits for the test: this ends it in a minute.
+        monkeypatch.setenv("PGOPTIONS", "-c statement_timeout=60s")
+        with pytest.raises(RuntimeError, match="lock timeout"):
+            old_table.step(step)
+        monkeypatch.delenv("PGOPTIONS")
+        assert as_it_stands() == before
+        with pytest.raises(PsqlError, match="frozen"):
+            old_table.database.run(AN_INSERT)
+
+    old_table.step(step)
+
+    old_table.database.as_role("service_role", AN_INSERT)
+
+
+@pytest.mark.parametrize("step", ["swap", "swap-back", "abort", "finish"])
+def test_a_step_that_moves_or_drops_a_table_waits_two_seconds_at_most(old_table, step) -> None:
+    """Every new read of a table queues behind an exclusive lock that waits for
+    it, and the site reads these tables all along."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
+    if step in ("swap-back", "finish"):
+        old_table.step("swap")
+    call = {"swap": "swap()", "swap-back": "swap_back()", "abort": "abort()",
+            "finish": f"finish('{old_table.step('status')['cleanup']}')"}[step]
+
+    waits = old_table.connection.run(f"""
+        set lock_timeout = '1min';
+        begin;
+        do $$ begin perform bill_action_cleanup.{call}; end $$;
+        show lock_timeout;
+        rollback;
+    """)
+
+    assert waits == "2s"
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:
@@ -2486,6 +2551,27 @@ def test_a_sync_after_the_swap_adds_nothing(
 
     assert counts["bill_actions"] == 1
     assert len(live_rest.actions()) == len(ACTIONS) + 1
+
+
+def test_a_sync_after_an_abort_stores_new_actions_once_the_key_is_back(
+    tmp_path, live_rest, owner_role,  # noqa: F811 - fixtures
+) -> None:
+    _ci_run(tmp_path, [_bill(ACTIONS)], "before")
+    cleanup = _owned_by_a_plain_role(live_rest.database)
+    cleanup.through_verify()
+    cleanup.step("abort")
+    stored = live_rest.actions()
+    fresh = ACTIONS[0].model_copy(update={"action_text": "A new action"})
+
+    with pytest.raises(RuntimeError, match="no unique or exclusion constraint"):
+        _ci_run(tmp_path, [_bill([*ACTIONS, fresh])], "without-the-key")
+    assert live_rest.actions() == stored
+
+    _rebuild_the_unique_index(live_rest.database)
+    counts = _ci_run(tmp_path, [_bill([*ACTIONS, fresh])], "with-the-key")
+
+    assert counts["bill_actions"] == 1
+    assert len(live_rest.actions()) == len(stored) + 1
 
 
 @pytest.mark.parametrize("scheme", ["bare", "a1"])
