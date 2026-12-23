@@ -11,7 +11,8 @@ These properties hold for every input:
   one write or across several.
 - Every distinct action survives.
 - An action the remote table already holds, in any number of old copies, gains
-  no row.
+  no row. A stored a1 row holds the action its fingerprint names, even if a
+  database session outside UTC stored its time at another instant (#135).
 - An existing row keeps its id, date, text, fingerprint and ingested_at.
 - An undated observation changes no dated row.
 - A fingerprint depends only on the moment and text, however the time is written.
@@ -114,23 +115,29 @@ shared_action = st.shared(
 
 local_rows = st.lists(
     st.builds(_local_row, bills, moments, texts, st.booleans(), chambers, statuses, urls)
-    # A dated copy names the shared instant; an undated one can carry any date.
+    # A dated copy names the shared instant, or the one where a shifted row of
+    # it sits; an undated one can carry any date.
     | shared_action.flatmap(lambda action: st.booleans().flatmap(lambda is_undated: st.builds(
-        _local_row, st.just(action[0]), moments if is_undated else _respelled(action[1]), st.just(action[2]),
-        st.just(is_undated), chambers, statuses, urls))),
+        _local_row, st.just(action[0]),
+        moments if is_undated else st.sampled_from([0, 0, 5]).flatmap(
+            lambda hours: _respelled(bills_db.action_instant(action[1]) + timedelta(hours=hours))),
+        st.just(action[2]), st.just(is_undated), chambers, statuses, urls))),
     max_size=12,
 )
 
 
 def _stored_row(bill, moment, text, chamber, status, url, scheme, bare_hash, ingested_hours) -> dict:
     """A remote row: before the fix any bare hash and any number of copies,
-    after it a dated or undated fingerprint."""
+    after it a dated or undated fingerprint. A shifted one was sent without a
+    zone to a session five hours behind UTC, so its time sits five hours later
+    than the one its fingerprint names."""
     fingerprint = bare_hash if scheme == "bare" else action_fingerprint(
         moment, text, undated=scheme == "undated")
+    stored_at = bills_db.action_instant(moment) + timedelta(hours=5 if scheme == "shifted" else 0)
     return {
         "id": str(uuid.uuid4()),
         "bill_id": bill,
-        "occurred_at": bills_db.action_instant(moment).isoformat(),
+        "occurred_at": stored_at.isoformat(),
         "chamber": chamber,
         "action_text": text,
         "normalized_status": status,
@@ -140,7 +147,7 @@ def _stored_row(bill, moment, text, chamber, status, url, scheme, bare_hash, ing
     }
 
 
-schemes = st.sampled_from(["bare", "bare", "dated", "undated"])
+schemes = st.sampled_from(["bare", "bare", "dated", "undated", "shifted"])
 bare_hashes = st.text("0123456789abcdef", min_size=64, max_size=64)
 stored_rows = st.lists(
     st.builds(_stored_row, bills, moments, texts, chambers, statuses, urls, schemes, bare_hashes,
@@ -168,12 +175,17 @@ def _apply(remote: list[dict], writes: list[dict]) -> list[dict]:
     return rows
 
 
-def _action_key(row: dict) -> tuple:
-    """How a person would count this row's action."""
-    bill = supabase_sync._bill_key(row["bill_id"])
-    if is_undated_fingerprint(row["fingerprint"]):
-        return bill, row["action_text"]
-    return bill, supabase_sync._instant(row["occurred_at"]), row["action_text"]
+def _dated_key(row: dict) -> tuple[str, str]:
+    """The dated action a row stands for: the one an a1 fingerprint names, or
+    else the one at the row's moment and text."""
+    fingerprint = row["fingerprint"] if row["fingerprint"].startswith("a1:") else action_fingerprint(
+        supabase_sync._instant(row["occurred_at"]), row["action_text"])
+    return supabase_sync._bill_key(row["bill_id"]), fingerprint
+
+
+def _text_key(row: dict) -> tuple[str, str]:
+    """The undated action a row counts as."""
+    return supabase_sync._bill_key(row["bill_id"]), row["action_text"]
 
 
 # --- The fingerprint -------------------------------------------------------
@@ -318,6 +330,27 @@ def test_two_actions_at_one_instant_with_and_without_a_chamber_keep_the_same_row
     assert _local_actions(copies[::-1]) == _local_actions([copies[0]], [copies[1]]) == once
 
 
+def test_a_replay_over_an_older_fingerprint_keeps_that_row() -> None:
+    """In a file kept from before the schemes, a row under a bare hash stands for
+    the dated action at its moment and text, however a scrape writes the time."""
+    moment = datetime(2026, 3, 1, 17, tzinfo=UTC)
+    conn = _local_actions_table()
+    bills_db._insert_actions(conn, "bill", [BillAction(occurred_at=moment, action_text="Referred")])
+    conn.execute("UPDATE bill_actions SET fingerprint = ?", ("f" * 64,))
+    (kept,) = conn.execute("SELECT id FROM bill_actions").fetchone()
+
+    added = bills_db._insert_actions(conn, "bill", [
+        BillAction(occurred_at=moment.astimezone(EASTERN), action_text="Referred",
+                   source_url="https://example.test/a"),
+        BillAction(occurred_at=moment + timedelta(days=1), action_text="Referred"),
+    ])
+
+    older, newer = conn.execute("SELECT id, source_url, fingerprint FROM bill_actions ORDER BY rowid")
+    assert added == 1
+    assert tuple(older) == (kept, "https://example.test/a", "f" * 64)
+    assert newer["fingerprint"] == action_fingerprint(moment + timedelta(days=1), "Referred")
+
+
 def test_two_spellings_of_one_instant_keep_one_row_in_either_order() -> None:
     copies = [
         BillAction(occurred_at=datetime(2026, 3, 1, 17, tzinfo=UTC), action_text="Referred",
@@ -452,31 +485,22 @@ def test_a_repeat_sync_writes_nothing(local, remote) -> None:
 @given(local=local_rows, remote=stored_rows)
 def test_every_distinct_action_survives(local, remote) -> None:
     after = _apply(remote, supabase_sync._action_changes(local, remote))
-    stored_events = {
-        (supabase_sync._bill_key(r["bill_id"]), supabase_sync._instant(r["occurred_at"]), r["action_text"])
-        for r in after
-    }
-    stored_texts = {(event[0], event[2]) for event in stored_events}
+    stored_dated = {_dated_key(row) for row in after}
+    stored_texts = {_text_key(row) for row in after}
     for row in local:
-        bill = supabase_sync._bill_key(row["bill_id"])
         if is_undated_fingerprint(row["fingerprint"]):
-            assert (bill, row["action_text"]) in stored_texts
+            assert _text_key(row) in stored_texts
         else:
-            assert (bill, supabase_sync._instant(row["occurred_at"]), row["action_text"]) in stored_events
+            assert _dated_key(row) in stored_dated
 
 
 @unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_an_action_already_stored_gains_no_row(local, remote) -> None:
-    held_events = {
-        (supabase_sync._bill_key(r["bill_id"]), supabase_sync._instant(r["occurred_at"]), r["action_text"])
-        for r in remote
-    }
-    held_texts = {(event[0], event[2]) for event in held_events}
-    dated = {_action_key(row) for row in local if not is_undated_fingerprint(row["fingerprint"])}
-    dated_texts = {(key[0], key[2]) for key in dated}
-    undated = {_action_key(row) for row in local if is_undated_fingerprint(row["fingerprint"])}
-    new = len(dated - held_events) + len(undated - held_texts - dated_texts)
+    dated = [row for row in local if not is_undated_fingerprint(row["fingerprint"])]
+    undated = [row for row in local if is_undated_fingerprint(row["fingerprint"])]
+    new = len({_dated_key(row) for row in dated} - {_dated_key(row) for row in remote}) + len(
+        {_text_key(row) for row in undated} - {_text_key(row) for row in [*remote, *dated]})
 
     after = _apply(remote, supabase_sync._action_changes(local, remote))
 
@@ -495,11 +519,21 @@ def test_a_stored_row_keeps_its_identity(local, remote) -> None:
 @unhurried
 @given(local=local_rows, remote=stored_rows)
 def test_an_undated_observation_changes_no_dated_row(local, remote) -> None:
-    dated_events = {_action_key(row) for row in local if not is_undated_fingerprint(row["fingerprint"])}
+    dated = {_dated_key(row) for row in local if not is_undated_fingerprint(row["fingerprint"])}
     after = _apply(remote, supabase_sync._action_changes(local, remote))
     for before, now in zip(remote, after):
         if now != before and not is_undated_fingerprint(before["fingerprint"]):
-            assert _action_key(before) in dated_events
+            assert _dated_key(before) in dated
+
+
+@unhurried
+@given(local=local_rows, remote=stored_rows)
+def test_a_dated_action_changes_its_own_a1_row_before_any_older_copy(local, remote) -> None:
+    named = {_dated_key(row) for row in remote if row["fingerprint"].startswith("a1:")}
+    after = _apply(remote, supabase_sync._action_changes(local, remote))
+    for before, now in zip(remote, after):
+        if now != before and not before["fingerprint"].startswith(("a1:", "u1:")):
+            assert _dated_key(before) not in named
 
 
 @unhurried
@@ -629,6 +663,34 @@ def test_a_change_goes_to_the_latest_copy_of_an_old_action() -> None:
     assert [w["fingerprint"] for w in writes] == ["b" * 64]
     assert writes[0]["source_url"] == "https://example.test/new"
     assert "id" not in writes[0] and "ingested_at" not in writes[0]
+
+
+def test_a_change_goes_to_the_actions_own_a1_row_over_later_copies() -> None:
+    moment = "2026-03-01T00:00:00+00:00"
+    scraped = _scraped(moment, source_url="https://example.test/new")
+    copies = [
+        _stored(moment, fingerprint=scraped["fingerprint"], ingested_at="2026-06-02T00:00:00+00:00"),
+        _stored(moment, fingerprint="b" * 64, ingested_at="2026-08-13T00:00:00+00:00"),
+        _stored(moment, fingerprint=_scraped(moment, undated=True)["fingerprint"],
+                ingested_at="2026-09-01T00:00:00+00:00"),
+    ]
+    for order in itertools.permutations(copies):
+        [write] = supabase_sync._action_changes([scraped], list(order))
+        assert write["fingerprint"] == scraped["fingerprint"]
+
+
+@pytest.mark.parametrize("hours", [-5, 5.5], ids=["west-of-utc", "east-of-utc"])
+def test_a_row_stored_at_a_shifted_time_stands_only_for_its_own_action(hours) -> None:
+    """A database session outside UTC stored a zone-less time at another moment
+    (#135). A different action with the same text may belong at that moment."""
+    named = "2026-03-01T00:00:00+00:00"
+    landed = (datetime.fromisoformat(named) - timedelta(hours=hours)).isoformat()
+    shifted = _stored(landed, fingerprint=_scraped(named)["fingerprint"])
+
+    assert supabase_sync._action_changes([_scraped(named)], [shifted]) == []
+    [write] = supabase_sync._action_changes([_scraped(named), _scraped(landed)], [shifted])
+
+    assert (write["fingerprint"], write["occurred_at"]) == (_scraped(landed)["fingerprint"], landed)
 
 
 def test_a_time_in_another_zone_finds_the_stored_row() -> None:
