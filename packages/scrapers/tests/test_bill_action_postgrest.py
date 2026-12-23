@@ -12,6 +12,8 @@ file checks what the stand-in assumes, and that these tests can see the bug:
   batch still succeed.
 - Each chamber's action has its own row under the event key. A corrected chamber
   changes its row in place, unless another sync has stored that action first.
+- A sync that stops partway leaves the newest last_scraped_at, where the next
+  federal refresh starts, and one that ends moves it.
 - A read pages past PostgREST's 1,000-row limit.
 
 These tests need the Postgres URL the row-level security tests use, plus the
@@ -34,6 +36,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -420,6 +423,35 @@ def test_maryland_keeps_one_row_and_its_first_date_when_the_feed_moves(tmp_path,
     assert live_rest.database.run(
         "select occurred_at from bills.bill_actions where action_text = 'Passed by the General Assembly'"
     ) == "2026-02-04 17:45:08.947+00"
+
+
+def test_a_sync_that_stops_partway_leaves_the_next_refresh_its_starting_point(tmp_path, live_rest) -> None:
+    def scraped(bills_seen: list, at: str) -> str:
+        path = _scrape_db(tmp_path, bills_seen, at[:10], "us-zz")
+        with closing(sqlite3.connect(path)) as local, local:
+            local.execute("UPDATE bills SET last_scraped_at = ?", (at,))
+        return str(path)
+
+    def starting_point() -> str:
+        return live_rest.database.run("set timezone = 'UTC'; select max(last_scraped_at) from bills.bills")
+
+    supabase_sync.sync(scraped([_bill(ACTIONS)], "2026-06-01 09:00:00"))
+    assert starting_point() == "2026-06-01 09:00:00+00"
+    new_action = BillAction(occurred_at=datetime(2026, 6, 20), action_text="Passed")
+    later = scraped([_bill([*ACTIONS, new_action]), _bill(ACTIONS, number="HB2")], "2026-07-01 09:00:00")
+
+    live_rest.database.run(
+        "alter table bills.bill_actions add constraint refused check (action_text <> 'Passed') not valid")
+    with pytest.raises(RuntimeError, match="refused"):
+        supabase_sync.sync(later)
+    assert live_rest.database.run("select count(*) from bills.bills") == "2"
+    assert starting_point() == "2026-06-01 09:00:00+00"
+
+    live_rest.database.run("alter table bills.bill_actions drop constraint refused")
+    supabase_sync.sync(later)
+    assert starting_point() == "2026-07-01 09:00:00+00"
+    assert live_rest.database.run("select count(distinct last_scraped_at) from bills.bills") == "1"
+    assert len(live_rest.actions()) == 2 * len(ACTIONS) + 1
 
 
 def test_a_read_pages_past_the_row_limit(tmp_path, live_rest) -> None:

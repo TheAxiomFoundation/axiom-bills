@@ -37,8 +37,8 @@ Before you start:
   and the rebuild of the fingerprint key: without that key a sync can insert no
   action. From prepare until finish or abort, bills.bill_actions refuses
   inserts, updates and deletes, deletions that cascade from bills included. A
-  refresh fails at its first new or changed action, after writing other tables.
-  The old table's rows never change, so swap-back returns it as it was.
+  refresh fails at its first new or changed action, after writing its bills. The
+  old table's rows never change, so swap-back returns it as it was.
 - Check that the database reads a time with no zone as UTC, because older syncs
   sent some that way (issue #135). The first query should answer UTC or
   Etc/UTC, and the second should find no row.
@@ -49,29 +49,12 @@ Before you start:
   and the next refresh would store each such action again beside them.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
-- Right before prepare, note where an ordinary federal refresh, one given no
-  since, bills or full_refresh, starts: the newest last_scraped_at among
-  federal bills (issue #95).
-    select max(last_scraped_at) from bills.bills where jurisdiction = 'us';
-  Run it again after finish or abort. If the answer is later than the one you
-  noted, look for federal runs during the cleanup: one may have moved that
-  starting point past bills whose actions, versions and texts it never stored.
-  Then run the federal workflow with since set to the answer you noted: once
-  with no congress, for the default Congress, and once naming each other
-  Congress such a run covered. The default Congress changes on 1 January of
-  odd years, next in 2027. A run lists bills from the newest update back to
-  since, so an earlier since only lists more: these runs start no later than
-  an ordinary refresh would. Keep the answer you noted until they succeed. A
-  run stopped before its last step, sync-supabase, writes no bills; one
-  stopped during it may already have moved the starting point, so run it again
-  with the same since. A run that named bills or set full_refresh doesn't use
-  that starting point: run it again with the same inputs. This note doesn't
-  cover a first answer of null, from no federal bills, and doesn't promise a
-  catch-up within the workflow's time limit; issue #95 tracks the starting
-  point itself.
-  New York's refresh saves its starting point only after its sync succeeds, so
-  its next run fetches again whatever a failed one didn't store. The other
-  state refreshes keep no starting point: a rerun stores what the source still
+- If a refresh runs in that time all the same and fails, run it again once finish
+  or abort is through. A sync moves last_scraped_at only after it has stored
+  everything else, so the next ordinary federal refresh lists the same bills
+  again; one that named bills or set full_refresh needs the same inputs again.
+  New York's refresh saves its own starting point only after its sync succeeds.
+  The other state refreshes keep none: a rerun stores what the source still
   shows, but not a Maryland status or Oregon location the source has since
   replaced.
 - After updating this checkout partway through a cleanup, run install again

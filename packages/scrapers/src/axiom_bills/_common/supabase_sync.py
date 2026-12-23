@@ -750,6 +750,10 @@ def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
     return preserved
 
 
+_BILL_KEY = ("jurisdiction", "session_id", "chamber", "number")
+_NEVER_SCRAPED = "1970-01-01T00:00:00+00:00"
+
+
 def sync(db_path: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     local = _local(db_path)
@@ -838,8 +842,22 @@ def sync(db_path: str) -> dict[str, int]:
                 } if include_backlog else {}),
             })
         bill_id_map = _remote_bill_ids(client, bills_rows, known_remote_sessions)
+        # last_scraped_at goes in last (step 12). The next federal refresh starts
+        # from the newest one, so a sync that stopped partway after moving it
+        # would leave that refresh to skip bills it never finished storing. Until
+        # then a stored bill keeps its own, and a new one, whose column can't be
+        # empty, says it was never scraped.
+        stored_bills, new_bills, scraped_at = [], [], []
         for row in bills_rows:
-            row["id"] = bill_id_map[row["id"]]
+            local_id, row["id"] = row["id"], bill_id_map[row["id"]]
+            scraped_at.append({column: row[column] for column in (
+                "id", *_BILL_KEY, "source_url", "last_scraped_at")})
+            if row["id"] == local_id:
+                new_bills.append(row)
+                row["last_scraped_at"] = _NEVER_SCRAPED
+            else:
+                stored_bills.append(row)
+                del row["last_scraped_at"]
         if include_diffs:
             # A corpus miss must never overwrite a section an earlier run
             # matched to real text. hydrate-diffs does this before the
@@ -849,10 +867,10 @@ def sync(db_path: str) -> dict[str, int]:
                 client, bills_rows)
         # Small chunk: each bill row carries the diffs JSONB, so big batches
         # produce multi-MB request bodies that time out server-side.
-        counts["bills"] = _upsert(
-            client, "bills", bills_rows,
-            on_conflict="jurisdiction,session_id,chamber,number",
-            chunk=50,
+        # One request's rows must share their columns, so new bills go apart.
+        counts["bills"] = sum(
+            _upsert(client, "bills", rows, on_conflict=",".join(_BILL_KEY), chunk=50)
+            for rows in (stored_bills, new_bills)
         )
 
         # 4. Bill actions
@@ -1213,6 +1231,11 @@ def sync(db_path: str) -> dict[str, int]:
             table="encode_queue",
             migration="20260721130000_encode_queue.sql",
         )
+
+        # 12. When each bill was scraped, now that the rest is stored. Postgres
+        #     checks the required columns before it looks for the stored row, so
+        #     source_url goes along unchanged.
+        _upsert(client, "bills", scraped_at, on_conflict=",".join(_BILL_KEY))
 
     local.close()
     return counts

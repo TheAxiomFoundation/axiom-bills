@@ -21,6 +21,7 @@ These properties hold for every input:
 - A dated fingerprint depends only on the moment, chamber and text, however the
   time is written, and an undated one only on the text.
 - Sync refuses a local database holding fingerprints of an older scheme.
+- A sync that stops partway moves no bill's last_scraped_at.
 """
 
 from __future__ import annotations
@@ -1319,6 +1320,61 @@ def test_sync_refuses_a_local_database_with_old_fingerprints(tmp_path, rest, fin
 
     assert "1 local bill action has" in str(refused.value)
     assert rest.tables == {} and rest.posts == {} and rest.patches == []
+
+
+def _scraped_at(path: Path, moment: str) -> Path:
+    """The local file, its bills scraped at that time and holding a row in each table."""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(f"""
+            UPDATE bills SET last_scraped_at = '{moment}';
+            INSERT INTO bill_versions (id, bill_id, label, source_url, format)
+              SELECT 'version ' || id, id, 'introduced', source_url, 'html' FROM bills;
+            INSERT INTO bill_texts (id, bill_id, version_label, source_url, format, text, text_sha256)
+              SELECT 'text ' || id, id, 'introduced', source_url, 'html', 'An act', 'hash' FROM bills;
+            INSERT INTO bill_citations (id, bill_id, raw, citation, source)
+              SELECT 'citation ' || id, id, '26 USC 1', '26 USC 1', 'title' FROM bills;
+        """)
+    return path
+
+
+@pytest.mark.parametrize("table", ["bill_actions", "bill_versions", "bill_texts", "bill_citations"])
+def test_a_sync_that_stops_partway_moves_no_last_scraped_at(tmp_path, monkeypatch, table) -> None:
+    """The next federal refresh starts from the newest last_scraped_at, so one
+    moved by a sync that then stopped would make it skip bills left half stored."""
+    fake, refusing, written = FakeRest(), False, []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1]
+        if request.method in ("POST", "PATCH"):
+            if refusing and name == table:
+                return httpx.Response(400, text="refused")
+            written.append(name)
+        return fake(request)
+
+    monkeypatch.setattr(supabase_sync, "_client", lambda: httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://rest.test/rest/v1"))
+
+    def stored() -> dict[str, str]:
+        return {row["number"]: row["last_scraped_at"] for row in fake.tables["bills"]}
+
+    june, july = "2026-06-01 09:00:00", "2026-07-01 09:00:00"
+    supabase_sync.sync(str(_scraped_at(_scrape_db(tmp_path, [_bill(ACTIONS)], "june", "us-zz"), june)))
+    assert stored() == {"HB1": june}
+    later = _scraped_at(_scrape_db(tmp_path, [
+        _bill([*ACTIONS, BillAction(occurred_at=datetime(2026, 6, 20), action_text="Passed")]),
+        _bill(ACTIONS, number="HB2")], "july", "us-zz"), july)
+
+    refusing = True
+    with pytest.raises(RuntimeError, match="refused"):
+        supabase_sync.sync(str(later))
+    assert stored() == {"HB1": june, "HB2": "1970-01-01T00:00:00+00:00"}
+
+    refusing = False
+    written.clear()
+    supabase_sync.sync(str(later))
+    assert stored() == {"HB1": july, "HB2": july}
+    # Whatever sync stores next has to come before the times.
+    assert written[-1] == "bills" and table in written
 
 
 def test_two_stale_insert_plans_keep_the_first_maryland_snapshot(rest) -> None:

@@ -194,11 +194,9 @@ table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.py` what to do before the first one.
 
 From `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
-updates and deletes, so start no refresh in that time. A federal refresh that
-fails in that time can leave the next one's starting point past bills it never
-finished; the driver's notes say how to record that starting point first and
-when to pass it back. After an `abort`, a sync can insert no action until the
-fingerprint key is rebuilt, with the statements `abort` prints. A step that can't get a lock within a few seconds gives up and
+updates and deletes, so start no refresh in that time. After an `abort`, a sync
+can insert no action until the fingerprint key is rebuilt, with the statements
+`abort` prints. A step that can't get a lock within a few seconds gives up and
 changes nothing: run it again. The cleanup's checks assume one cleanup at a time
 and no other change to the tables while it runs. `swap-back`, `abort` and
 `finish` take the id `prepare` prints, so running one of them again can't undo or
@@ -253,6 +251,10 @@ unless the guard is raised. Apply
 the migration after the cleanup's `finish`: a `swap-back` before then takes the
 replacement table's key with it. When an insert hits the event key, sync
 re-reads the bills and replans while each re-read shows a new winning row.
+
+A sync writes each bill's `last_scraped_at` last, after everything else. The next
+federal refresh starts from the newest one, so after a sync that stopped partway
+it lists the same bills again.
 
 `packages/scrapers/tests/test_bill_action_identity.py` checks the sync's
 properties. `test_bill_action_postgrest.py` and `test_bill_action_cleanup.py`
