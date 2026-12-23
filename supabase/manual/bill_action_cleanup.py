@@ -38,6 +38,14 @@ Before you start:
   inserts, updates and deletes, deletions that cascade from bills included. A
   refresh fails at its first new or changed action, after writing other tables.
   The old table's rows never change, so swap-back returns it as it was.
+- Check that the database reads a time with no zone as UTC, because older syncs
+  sent some that way (issue #135). The first query should answer UTC or
+  Etc/UTC, and the second should find no row.
+    show timezone;
+    select setrole::regrole, setconfig from pg_db_role_setting where exists (select from unnest(setconfig) s where s ilike 'timezone=%');
+  Any other answer means some actions may be stored at another moment than the
+  one a sync looks for. Settle that first: the cleanup keeps the stored times,
+  and the next refresh would store each such action again beside them.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
 - Right before prepare, note where an ordinary federal refresh, one given no
