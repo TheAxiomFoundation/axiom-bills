@@ -206,21 +206,25 @@ the tables while it runs. `finish` takes the id `prepare` prints, so a retried
 
 Cleanup keeps one row per bill, instant, text and chamber. Rows that differ only
 in chamber stay apart, because nothing in them tells two chambers' actions from
-one action whose chamber changed. It collapses a Maryland row by
-bill and text when the row's time has seconds or fractions in UTC and at least 3
-Maryland bills hold a row at that exact time, and the row that stays takes the
-earliest date among the rows it replaces and its own. The rule assumes what this
-repository's one-bill Maryland fixture can't show: that `StatusCurrentAsOf` is
-one time for the whole file, and that milestone times carry only dates or whole
-minutes.
+one action whose chamber changed.
+
+It also folds Maryland's snapshots, each into one row per bill and text with the
+earliest date among its copies, but only where the stored rows show what they
+are. The old parser dated the text "Passed by the General Assembly" with the
+feed's own time and nothing else, so a Maryland bill holding that text at a time
+with seconds or fractions in UTC marks a feed's time. At such a time that text
+folds, and so does a bill's one other text, which is its status. A bill with two
+or more other texts there keeps them all. So does every bill at any other time,
+however many bills share it. `bill_action_cleanup.sql` says what this takes from
+the feed itself, and how Maryland's 2026 list bears it out.
 
 A row whose time and text already have a stored row under a valid `a2:`
-fingerprint keeps its time and doesn't count toward the 3 bills: sync writes that
-fingerprint for an action its parser dated, and the cleanup writes it for the
-dated rows it keeps. Other dated rows keep their exact time,
-so copies that older refreshes stored at different times, such as actions dated
-with the refresh's clock or Oregon locations dated by a record's modified time,
-stay. Which copy's metadata a kept row takes can depend on the batch size.
+fingerprint keeps its time: sync writes that fingerprint only for an action its
+parser dated, and the cleanup writes it for the dated rows it keeps. Other rows
+keep their exact time too, so copies that older refreshes stored at different
+times, such as actions dated with the refresh's clock or Oregon locations dated
+by a record's modified time, stay. Which copy's metadata a kept row takes can
+depend on the batch size.
 
 `prepare` lists Maryland's bills once, so correcting a bill's jurisdiction later
 doesn't change that cleanup. `install` and every cleanup function that changes

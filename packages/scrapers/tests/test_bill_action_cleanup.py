@@ -11,9 +11,10 @@ They check that:
   for the feed's snapshot times, found from the rows themselves, whatever the
   batch size;
 - actions that differ only in chamber, no chamber included, are different ones;
-- a Maryland time counts as a snapshot only with seconds or fractions and at
-  least 3 Maryland bills, so a milestone on one bill keeps its dated identity,
-  and an event stored under its valid a2 fingerprint never counts or folds;
+- a Maryland row folds only where the stored rows show a feed's snapshot: at a
+  time with seconds or fractions at which a Maryland bill holds its passage, that
+  passage and a bill's one other text. Anything else keeps its exact time, however
+  many bills share it, and so does an event stored under its valid a2 fingerprint;
 - a stop anywhere loses nothing, a batch out of order fails, a batch waits
   for any step that changes the state before it checks its place, and swap
   refuses batches that leave a gap or overlap anywhere;
@@ -44,6 +45,7 @@ They check that:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import queue
@@ -68,7 +70,7 @@ from hypothesis import strategies as st
 
 from axiom_bills._common import supabase_sync
 from axiom_bills._common.db import action_fingerprint, action_instant, event_fingerprint
-from axiom_bills._common.models import Bill, Chamber
+from axiom_bills._common.models import Bill, Chamber, NormalizedStatus
 from axiom_bills.jurisdictions.us_md.bill.scrape import parse_bill as parse_maryland
 
 from .test_bill_action_identity import (
@@ -312,23 +314,27 @@ def _undated(text: str) -> str:
     return action_fingerprint(UTC_EPOCH, text, None, undated=True)
 
 
-def _parser_dated(copies: list[Copy]) -> set[tuple]:
-    """The events, whatever the chamber, that a stored row holds as the parsers date them."""
-    return {(copy.bill, action_instant(copy.occurred), copy.text) for copy in copies
-            if copy.fingerprint == _dated(copy.occurred, copy.text, copy.chamber)}
+PASSED = "Passed by the General Assembly"
 
 
-def _snapshot_times(copies: list[Copy]) -> set[datetime]:
-    """Maryland times with seconds or fractions that at least 3 Maryland bills
-    hold, counting only events no row holds under a valid a2 fingerprint."""
-    dated = _parser_dated(copies)
-    bills_at: dict[datetime, set[str]] = {}
+def _snapshots(copies: list[Copy]) -> set[tuple]:
+    """The Maryland events, as (bill, moment, text), that the rows show are snapshots.
+
+    Only the feed's own time ever dated a passage, so a passage marks its time,
+    unless that time is a whole minute or a stored row holds the passage under a
+    valid a2 fingerprint, which says its parser dated it. The feed gives a bill
+    one other text at most at its time.
+    """
+    events: dict[tuple, bool] = {}
     for copy in copies:
         moment = action_instant(copy.occurred)
-        if (copy.bill in MARYLAND_BILLS and moment != moment.replace(second=0, microsecond=0)
-                and (copy.bill, moment, copy.text) not in dated):
-            bills_at.setdefault(moment, set()).add(copy.bill)
-    return {moment for moment, bills in bills_at.items() if len(bills) >= 3}
+        if copy.bill in MARYLAND_BILLS and moment != moment.replace(second=0, microsecond=0):
+            dated = copy.fingerprint == _dated(moment, copy.text, copy.chamber)
+            events[copy.bill, moment, copy.text] = events.get((copy.bill, moment, copy.text), False) or dated
+    feed_times = {moment for (_, moment, text), dated in events.items() if text == PASSED and not dated}
+    others = Counter((bill, moment) for bill, moment, text in events if text != PASSED)
+    return {(bill, moment, text) for (bill, moment, text), dated in events.items()
+            if moment in feed_times and not dated and (text == PASSED or others[bill, moment] == 1)}
 
 
 def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pages: int) -> list[dict]:
@@ -344,7 +350,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
     and text, in whatever chamber. Maryland snapshots fold into a stored u1 row
     of their text and keep its metadata; otherwise they take the metadata of
     their action at its latest time, in the chamber first stored last. Either way
-    the row takes the earliest date. An event a stored a2 row holds never folds.
+    the row takes the earliest date.
     """
     exact = Counter((copy.bill, action_instant(copy.occurred), copy.text) for copy in copies)
     events: dict[tuple, dict] = {}
@@ -370,8 +376,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
             **metadata,
         }
 
-    snapshot_times = _snapshot_times(copies)
-    parser_dated = _parser_dated(copies)
+    snapshots = _snapshots(copies)
     kept: dict[tuple, dict] = {
         (bill, text): {**event, "bill_id": bill, "action_text": text, "fingerprint": _undated(text)}
         for (bill, moment, text, _), event in events.items() if moment is None
@@ -385,8 +390,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
 
     dated = sorted((item for item in events.items() if item[0][1] is not None), key=build_order, reverse=True)
     for (bill, moment, text, chamber), event in dated:
-        undated = (bill in MARYLAND_BILLS and moment in snapshot_times
-                   and (bill, moment, text) not in parser_dated)
+        undated = (bill, moment, text) in snapshots
         key = (bill, text) if undated else (bill, moment, text, chamber)
         known = kept.get(key)
         kept[key] = {
@@ -538,9 +542,9 @@ def test_a_session_zone_with_a_seconds_offset_changes_nothing(old_table, monkeyp
     """A snapshot time has seconds or fractions in UTC. In these zones a whole
     UTC minute shows seconds in local time, and must still keep its date."""
     copies = [
-        *_feed(day + timedelta(hours=12), "Hearing"),
-        *_feed(day + timedelta(hours=13), "Hearing"),
-        *_feed(day + timedelta(hours=14, seconds=7), "Hearing"),
+        *_feed(day + timedelta(hours=12), PASSED),
+        *_feed(day + timedelta(hours=13), PASSED),
+        *_feed(day + timedelta(hours=14, seconds=7), PASSED),
     ]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
@@ -563,7 +567,7 @@ STAMPS = [
     datetime(2026, 6, 4, 10, 15, tzinfo=UTC),
 ]
 pool_moments = st.sampled_from(DAYS + HEARING + STAMPS)
-pool_texts = st.sampled_from(["Introduced", "Passed by the General Assembly", "Signed"]) | free_text
+pool_texts = st.sampled_from(["Introduced", PASSED, "Signed"]) | free_text
 # FEED draws a whole Maryland refresh: every Maryland bill at one time.
 FEED = "feed"
 
@@ -604,7 +608,7 @@ copies_of_actions = st.lists(
     st.tuples(
         st.sampled_from([*MARYLAND_BILLS, OTHER, FEED, FEED]),
         pool_moments,
-        st.sampled_from(["Passed by the General Assembly", "Signed"]) | pool_texts,
+        st.sampled_from([PASSED, "Signed"]) | pool_texts,
         st.sampled_from([None, "lower", "upper"]),
         st.sampled_from([None, "introduced", "signed"]),
         st.sampled_from([None, "https://example.test/a", "https://example.test/b"]),
@@ -613,49 +617,58 @@ copies_of_actions = st.lists(
     max_size=40,
 ).map(_arriving)
 
-# Snapshots of one action at three times fold into one undated row. A time
-# only two Maryland bills hold, and a whole minute all three hold, keep their
-# exact identities.
+# Snapshots of one action at three times fold into one undated row, and so does
+# the status each feed gave two of the bills. A time at which no Maryland bill
+# holds its passage, and a whole minute, keep their exact identities.
 # The latest snapshot time, STAMPS[2], isn't the latest ingest, so its
 # metadata shows which one the fold follows.
 FOLDS = [
-    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=2, url="https://example.test/a"),
-    Copy(MARYLAND, DAYS[0], "Passed by the General Assembly", hours_in=0, chamber="lower"),
-    *_feed(STAMPS[0], "Passed by the General Assembly", hours_in=1, status="signed"),
-    *_feed(STAMPS[2], "Passed by the General Assembly", hours_in=0, url="https://example.test/b"),
-    *_feed(STAMPS[3], "Signed", bills=MARYLAND_BILLS[:2], hours_in=2),
-    Copy(OTHER, STAMPS[3], "Signed", hours_in=3),
-    *_feed(STAMPS[4], "Signed", hours_in=3),
+    *_feed(STAMPS[1], PASSED, hours_in=2, url="https://example.test/a"),
+    Copy(MARYLAND, DAYS[0], PASSED, hours_in=0, chamber="lower"),
+    *_feed(STAMPS[0], PASSED, hours_in=1, status="signed"),
+    *_feed(STAMPS[2], PASSED, hours_in=0, url="https://example.test/b"),
+    *_feed(STAMPS[0], "Returned Passed", bills=MARYLAND_BILLS[1:], hours_in=1),
+    *_feed(STAMPS[1], "Returned Passed", bills=MARYLAND_BILLS[1:], hours_in=2, status="passed_both"),
+    *_feed(STAMPS[3], "Signed", hours_in=2),
+    Copy(OTHER, STAMPS[3], PASSED, hours_in=3),
+    *_feed(STAMPS[4], PASSED, hours_in=3),
 ]
 
-# Snapshot times that legacy rows reach on every Maryland bill, with one bill
-# also holding a parser-dated a2 event of another text at the first: that
-# event keeps its time while the snapshots around it fold.
+# At a feed's time each bill's passage folds, while a bill's other text stays if
+# nothing shows it is the status: MARYLAND holds a parser-dated a2 event at the
+# first, and MARYLAND_B two texts at both.
 MIXED = [
-    *_feed(STAMPS[0], "Passed by the General Assembly"),
+    *_feed(STAMPS[0], PASSED),
     Copy(MARYLAND, STAMPS[0], "Amended", fingerprint=_dated(STAMPS[0], "Amended")),
-    *_feed(STAMPS[1], "Passed by the General Assembly", hours_in=1),
+    *[Copy(MARYLAND_B, STAMPS[run], text, hours_in=run) for run in range(2) for text in ("Amended", "Signed")],
+    *_feed(STAMPS[1], PASSED, hours_in=1),
+]
+
+# A passage under its valid a2 fingerprint shows no feed's time, so the status
+# beside it stays, at both times. Its legacy copy at the first goes by that row.
+DATED_PASSAGES = [
+    *[Copy(MARYLAND, STAMPS[run], PASSED, hours_in=run, fingerprint=_dated(STAMPS[run], PASSED)) for run in range(2)],
+    Copy(MARYLAND, STAMPS[0], PASSED, hours_in=2),
+    *[Copy(MARYLAND_B, STAMPS[run], "Signed", hours_in=run) for run in range(2)],
 ]
 
 # A stored u1 row absorbs the snapshots of its text and keeps its metadata,
 # while a u1 row that shares its exact time and text with another copy goes
 # by that time.
-_PASSED = "Passed by the General Assembly"
 ABSORBS = [
-    *_feed(STAMPS[0], _PASSED, hours_in=0, url="https://example.test/a"),
-    Copy(MARYLAND, DAYS[1], _PASSED, hours_in=1, chamber="upper",
-         fingerprint=_undated(_PASSED)),
-    *_feed(STAMPS[2], _PASSED, hours_in=2, url="https://example.test/b"),
+    *_feed(STAMPS[0], PASSED, hours_in=0, url="https://example.test/a"),
+    Copy(MARYLAND, DAYS[1], PASSED, hours_in=1, chamber="upper", fingerprint=_undated(PASSED)),
+    *_feed(STAMPS[2], PASSED, hours_in=2, url="https://example.test/b"),
     Copy(OTHER, DAYS[0], "Signed", hours_in=2, status="signed", fingerprint=_undated("Signed")),
     Copy(OTHER, DAYS[0], "Signed", hours_in=3),
 ]
 
 # A u1 row and a legacy copy of the same exact time, text and chamber merge into
-# one dated row, and then that row folds, because all three Maryland bills hold
-# the time and no row holds its valid a2 fingerprint.
+# one dated row, and then that row folds, because the text is its passage and no
+# row holds its valid a2 fingerprint.
 COINCIDES = [
-    Copy(MARYLAND, STAMPS[0], _PASSED, hours_in=0, status="signed", fingerprint=_undated(_PASSED)),
-    *_feed(STAMPS[0], _PASSED, hours_in=1, url="https://example.test/a"),
+    Copy(MARYLAND, STAMPS[0], PASSED, hours_in=0, status="signed", fingerprint=_undated(PASSED)),
+    *_feed(STAMPS[0], PASSED, hours_in=1, url="https://example.test/a"),
 ]
 
 # Both chambers act in the same words at one moment, stored in every order, with
@@ -666,19 +679,20 @@ CHAMBERS = [
       for run in range(2) for chamber in ("upper", None, "lower")],
     Copy(OTHER, DAYS[1], "Passed", hours_in=1, chamber="upper"),
     Copy(OTHER, DAYS[1], "Passed", hours_in=2, chamber="lower", fingerprint=_undated("Passed")),
-    *[Copy(MARYLAND, stamp, _PASSED, hours_in=run, chamber=chamber, url=f"https://example.test/{chamber}")
+    *[Copy(MARYLAND, stamp, PASSED, hours_in=run, chamber=chamber, url=f"https://example.test/{chamber}")
       for run, (stamp, chamber) in enumerate([(STAMPS[0], "upper"), (STAMPS[1], "lower"), (STAMPS[1], None),
                                               (STAMPS[1], "upper")])],
-    *[Copy(bill, stamp, _PASSED, hours_in=5) for stamp in STAMPS[:2] for bill in MARYLAND_BILLS[1:]],
+    *[Copy(bill, stamp, PASSED, hours_in=5) for stamp in STAMPS[:2] for bill in MARYLAND_BILLS[1:]],
 ]
 
 
-# An a1 fingerprint that names another time than its row's own says nothing
-# about that time: where three Maryland bills hold it, the rows still fold, and
-# a row that stays takes the fingerprint of its own time.
+# A fingerprint that names another time or chamber than its row's own says
+# nothing about the row: a passage there still folds, and a row that stays takes
+# the fingerprint of its own time and chamber.
 ELSEWHERE = [
-    *[Copy(bill, STAMPS[0], _PASSED, fingerprint=_elsewhere(STAMPS[0], _PASSED)) for bill in MARYLAND_BILLS],
-    *_feed(STAMPS[1], _PASSED, hours_in=1),
+    *[Copy(bill, STAMPS[0], PASSED, fingerprint=fingerprint) for bill, fingerprint in zip(MARYLAND_BILLS, (
+        _elsewhere(STAMPS[0], PASSED), _dated(STAMPS[2], PASSED), _dated(STAMPS[0], PASSED, "upper")))],
+    *_feed(STAMPS[1], PASSED, hours_in=1),
     Copy(OTHER, STAMPS[0], "Signed", fingerprint=_elsewhere(STAMPS[0], "Signed")),
 ]
 
@@ -694,6 +708,8 @@ ELSEWHERE = [
 @example(copies=ABSORBS, pages=1000)
 @example(copies=MIXED, pages=1)
 @example(copies=MIXED, pages=1000)
+@example(copies=DATED_PASSAGES, pages=1)
+@example(copies=DATED_PASSAGES, pages=1000)
 @example(copies=COINCIDES, pages=1)
 @example(copies=COINCIDES, pages=1000)
 def test_the_kept_rows_match_the_model(
@@ -729,7 +745,7 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
     copies, ids = [], []
     for refresh in range(200):
         batch = [
-            Copy(bill, moment, "Passed by the General Assembly", hours_in=2 - refresh,
+            Copy(bill, moment, PASSED, hours_in=2 - refresh,
                  url=f"https://example.test/{refresh}")
             for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
             for bill in (*MARYLAND_BILLS, OTHER)
@@ -760,25 +776,56 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
     _assert_matches_the_model(old_table, copies, ids, places, pages=pages)
 
 
-def test_the_copy_checks_source_dates_once_per_maryland_event(old_table) -> None:
-    """Each check reads every stored copy of its event, so a batch makes one per
-    Maryland event, and none for its other copies or for other states' rows."""
-    copies = [Copy(bill, moment, "Amended", hours_in=refresh)
-              for refresh in range(6) for moment in STAMPS[:2] for bill in (MARYLAND, OTHER)]
+@pytest.mark.parametrize("pages", [1, 1000])
+def test_the_copy_lists_each_maryland_event_once_and_nothing_else(old_table, pages) -> None:
+    """Build and verify read this list for every row at a snapshot time, so it
+    holds an event once however many copies the old table does. It marks an event
+    dated if any of its copies, in any batch, holds its valid a2 fingerprint."""
+    copies = [
+        Copy(bill, moment, text, hours_in=refresh, url="https://example.test/a")
+        for refresh in range(6) for bill in (MARYLAND, OTHER)
+        for moment, text in ((STAMPS[0], PASSED), (STAMPS[1], PASSED), (STAMPS[1], "Signed"), (STAMPS[4], PASSED))
+    ]
+    copies.insert(20, Copy(MARYLAND, STAMPS[1], "Signed", chamber="upper", url="https://example.test/a",
+                           fingerprint=_dated(STAMPS[1], "Signed", "upper")))
     _store(old_table.database, copies)
-    old_table.database.run("""
-        do $$ begin
-          execute format('alter database %I set track_functions = %L', current_database(), 'all');
-        end $$
-    """)
-
     old_table.step("install")
     old_table.step("prepare")
-    old_table.step("copy")
+    old_table.step("copy", pages=pages)
 
-    assert old_table.database.run(
-        "select sum(calls) from pg_stat_user_functions where funcname = 'dated_by_source'"
-    ) == "2"
+    listed = old_table.database.run("""
+        set timezone = 'UTC';
+        select string_agg(concat_ws('|', bill_id, extract(day from occurred_at), action_text, dated), ','
+                          order by occurred_at, action_text)
+          from bill_action_cleanup.maryland_events
+    """)
+    assert listed.split(",") == [
+        f"{MARYLAND}|2|{PASSED}|f", f"{MARYLAND}|3|{PASSED}|f", f"{MARYLAND}|3|Signed|t"]
+
+
+def test_the_cleanup_looks_for_the_text_the_maryland_scraper_gives_a_passage(old_table) -> None:
+    bill = parse_maryland({**MARYLAND_ROW, "PassedByMGA": True}, "2026", 2026)
+    assert bill is not None
+    [marker] = [action for action in bill.actions if action.normalized_status == NormalizedStatus.ENROLLED]
+    old_table.step("install")
+
+    assert old_table.database.run("select bill_action_cleanup.passage_text()") == marker.action_text == PASSED
+
+
+def test_a_text_too_long_for_an_index_entry_goes_through(old_table) -> None:
+    # Hex digests barely compress, so an index on the text itself would fail.
+    text = "".join(hashlib.sha512(f"{part}".encode()).hexdigest() for part in range(100))
+    copies = [Copy(bill, stamp, each, hours_in=run) for run, stamp in enumerate(STAMPS[:2])
+              for bill, each in ((OTHER, text), (MARYLAND, text), (MARYLAND, PASSED))]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+
+    old_table.through_verify()
+    old_table.step("swap")
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+    assert Counter(row["bill_id"] for row in old_table.actions() if row["action_text"] == text) == {
+        OTHER: 2, MARYLAND: 1}
 
 
 def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
@@ -799,19 +846,20 @@ def test_a_refresh_of_copies_collapses_to_one_row_per_action(old_table) -> None:
 
 
 def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
-    passed = "Passed by the General Assembly"
-    two_bills = datetime(2026, 6, 5, 9, 30, 15, 250000, tzinfo=UTC)
+    no_passage = datetime(2026, 6, 5, 9, 30, 15, 250000, tzinfo=UTC)
     copies = [
         Copy(MARYLAND, DAYS[0], "First reading", hours_in=0),
-        *_feed(STAMPS[0], passed, hours_in=0, url="https://example.test/first"),
+        *_feed(STAMPS[0], PASSED, hours_in=0, url="https://example.test/first"),
         Copy(MARYLAND, DAYS[0], "First reading", hours_in=1),
-        *_feed(STAMPS[1], passed, hours_in=1, url="https://example.test/second"),
-        *_feed(STAMPS[2], passed, hours_in=2, url="https://example.test/latest"),
-        # Whole seconds still mark a feed time.
+        *_feed(STAMPS[1], PASSED, hours_in=1, url="https://example.test/second"),
+        *_feed(STAMPS[2], PASSED, hours_in=2, url="https://example.test/latest"),
+        # Whole seconds still mark a feed time. One bill's passage marks it for all.
         *_feed(STAMPS[3], "In committee", hours_in=3),
-        # Too few bills, or no seconds: these keep their exact times.
-        *_feed(two_bills, "Hearing", bills=MARYLAND_BILLS[:2], hours_in=0),
+        Copy(MARYLAND_C, STAMPS[3], PASSED, hours_in=3, url="https://example.test/third"),
+        # No passage at that time, or no seconds: these keep their exact times.
+        *_feed(no_passage, "Hearing", hours_in=0),
         *_feed(STAMPS[4], "Reported", hours_in=4),
+        *_feed(STAMPS[4], PASSED, hours_in=4),
         Copy(OTHER, STAMPS[0], "Work Session held.", hours_in=0),
         Copy(OTHER, STAMPS[1], "Work Session held.", hours_in=1),
     ]
@@ -824,30 +872,30 @@ def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
 
     _assert_matches_the_model(old_table, copies, ids, places, pages=1)
     assert status["snapshot_times"] == status["snapshot_times_done"] == 4
-    assert status["snapshot_rows_removed"] == 6
+    assert status["snapshot_rows_removed"] == 7
     rows = _parsed(old_table.actions())
-    assert sorted((r["action_text"], r["occurred_at"]) for r in rows if r["bill_id"] == MARYLAND) == [
+    assert sorted((r["action_text"], r["occurred_at"]) for r in rows if r["bill_id"] == MARYLAND) == sorted([
         ("First reading", DAYS[0]),
-        ("Hearing", two_bills),
+        ("Hearing", no_passage),
         ("In committee", STAMPS[3]),
-        (passed, STAMPS[0]),
+        (PASSED, STAMPS[0]),
+        (PASSED, STAMPS[4]),
         ("Reported", STAMPS[4]),
-    ]
-    snapshots = [r for r in rows if r["action_text"] == passed]
+    ])
+    snapshots = [r for r in rows if r["fingerprint"] == _undated(PASSED)]
     assert len(snapshots) == 3
     for row in snapshots:
-        assert row["fingerprint"] == _undated(passed)
+        assert row["occurred_at"] == STAMPS[0]
         assert row["source_url"] == f"https://example.test/latest{PADDING}"
         assert row["ingested_at"] == FIRST_REFRESH
     assert sorted(r["occurred_at"] for r in rows if r["bill_id"] == OTHER) == STAMPS[:2]
 
 
 def test_a_stored_undated_row_absorbs_the_old_snapshots_and_keeps_its_metadata(old_table) -> None:
-    passed = "Passed by the General Assembly"
     later = STAMPS[2] + timedelta(days=30)
-    current = Copy(MARYLAND, later, passed, hours_in=9, url="https://example.test/current",
-                   fingerprint=_undated(passed))
-    copies = [*_feed(STAMPS[0], passed), *_feed(STAMPS[2], passed, hours_in=1), current]
+    current = Copy(MARYLAND, later, PASSED, hours_in=9, url="https://example.test/current",
+                   fingerprint=_undated(PASSED))
+    copies = [*_feed(STAMPS[0], PASSED), *_feed(STAMPS[2], PASSED, hours_in=1), current]
     ids = _store(old_table.database, copies)
 
     old_table.through_verify()
@@ -862,7 +910,7 @@ def test_a_stored_undated_row_absorbs_the_old_snapshots_and_keeps_its_metadata(o
 
 
 def test_build_resumes_partway_through_the_snapshot_times(old_table) -> None:
-    copies = [copy for stamp in STAMPS[:4] for copy in _feed(stamp, "Passed", hours_in=stamp.day)]
+    copies = [copy for stamp in STAMPS[:4] for copy in _feed(stamp, PASSED, hours_in=stamp.day)]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
     old_table.step("install")
@@ -895,12 +943,16 @@ def _amendments() -> list:
     return amended
 
 
-@pytest.mark.parametrize(("bills", "current_fingerprints"), [(1, False), (1, True), (3, True)],
-                         ids=["one-bill-legacy", "one-bill-explicit", "three-bills-explicit"])
+@pytest.mark.parametrize("current_fingerprints", [False, True], ids=["legacy", "explicit"])
+@pytest.mark.parametrize("bills", [1, 3], ids=["one-bill", "three-bills"])
 @pytest.mark.parametrize("collapse", [False, True], ids=["preserved", "collapsed"])
 def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
     old_table, bills, current_fingerprints, collapse,
 ) -> None:
+    """Two real amendments, on one bill or on every one, under fingerprints that
+    say their parser dated them or under old hashes that say nothing. Sharing a
+    time with other bills is no sign of a snapshot, so both stay, and verify
+    counts a cleanup that folds them as one that lost a row."""
     amended = _amendments()
     holders = MARYLAND_BILLS[:bills]
     expected = {_dated(action.occurred_at, action.action_text, action.chamber) for action in amended}
@@ -934,22 +986,26 @@ def test_maryland_amendments_with_seconds_have_distinct_dated_identities(
         assert {row["fingerprint"] for row in rows} == expected
 
 
-def test_legacy_rows_at_a_time_three_maryland_bills_share_fold_as_a_snapshot(old_table) -> None:
-    # Bare hashes carry no sign of which parser dated them, so the documented
-    # rule reads a sub-minute time on 3 bills as the feed's snapshot time.
-    amended = _amendments()
-    earlier = min(action_instant(action.occurred_at) for action in amended)
-    _store(old_table.database, [
-        Copy(bill, action.occurred_at, action.action_text)
-        for bill in MARYLAND_BILLS for action in amended
-    ])
+def test_a_bill_with_two_other_texts_at_a_feed_time_keeps_both(old_table) -> None:
+    """The feed gives a bill one status, so of two other texts at its time, one
+    happened then. The rows don't say which, so neither folds."""
+    copies = [
+        *[copy for run, stamp in enumerate(STAMPS[:2]) for copy in _feed(stamp, PASSED, hours_in=run)],
+        *[Copy(MARYLAND, stamp, text, hours_in=run)
+          for run, stamp in enumerate(STAMPS[:2]) for text in ("Amended", "Returned Passed")],
+        *_feed(STAMPS[0], "Returned Passed", bills=[MARYLAND_B]),
+        *_feed(STAMPS[1], "Returned Passed", bills=[MARYLAND_B], hours_in=1),
+    ]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
 
     old_table.through_verify()
     old_table.step("swap")
 
-    rows = _parsed(old_table.actions())
-    assert [(row["bill_id"], row["occurred_at"]) for row in rows] == [(bill, earlier) for bill in MARYLAND_BILLS]
-    assert {row["fingerprint"] for row in rows} == {_undated("Amended")}
+    _assert_matches_the_model(old_table, copies, ids, places)
+    kept = Counter((row["bill_id"], row["action_text"]) for row in old_table.actions())
+    assert kept == {**{(bill, PASSED): 1 for bill in MARYLAND_BILLS}, (MARYLAND_B, "Returned Passed"): 1,
+                    (MARYLAND, "Amended"): 2, (MARYLAND, "Returned Passed"): 2}
 
 
 @pytest.mark.parametrize("pages", [1, 1000])
@@ -964,38 +1020,31 @@ def test_a_parser_dated_event_at_a_snapshot_time_keeps_its_time(old_table, pages
     assert status["snapshot_times"] == 2 and status["rows_missing"] == 0
     _assert_matches_the_model(old_table, MIXED, ids, places, pages=pages)
     rows = _parsed(old_table.actions())
-    [amended] = [row for row in rows if row["action_text"] == "Amended"]
+    [amended] = [row for row in rows if (row["bill_id"], row["action_text"]) == (MARYLAND, "Amended")]
     assert (amended["occurred_at"], amended["fingerprint"]) == (STAMPS[0], _dated(STAMPS[0], "Amended"))
-    passed = [row for row in rows if row["action_text"] == "Passed by the General Assembly"]
+    passed = [row for row in rows if row["action_text"] == PASSED]
     assert sorted(row["bill_id"] for row in passed) == sorted(MARYLAND_BILLS)
-    assert {(row["occurred_at"], row["fingerprint"]) for row in passed} == {
-        (STAMPS[0], _undated("Passed by the General Assembly"))}
+    assert {(row["occurred_at"], row["fingerprint"]) for row in passed} == {(STAMPS[0], _undated(PASSED))}
 
 
-def test_a_parser_dated_event_does_not_count_toward_a_snapshot_time(old_table) -> None:
-    # Two bills' legacy rows and a third bill's a2 row at one time: the a2 row
-    # is no evidence of a feed time, so the legacy rows keep their time too.
-    moment, text = STAMPS[0], "Hearing"
-    copies = [
-        Copy(MARYLAND, moment, text),
-        Copy(MARYLAND_B, moment, text),
-        Copy(MARYLAND_C, moment, text, fingerprint=_dated(moment, text)),
-    ]
-    ids = _store(old_table.database, copies)
+@pytest.mark.parametrize("pages", [1, 1000])
+def test_a_passage_its_parser_dated_shows_no_feed_time(old_table, pages) -> None:
+    ids = _store(old_table.database, DATED_PASSAGES)
     places = _places(old_table.database, ids)
 
-    old_table.through_verify()
+    old_table.through_verify(pages=pages)
     assert old_table.step("status")["snapshot_times"] == 0
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids, places)
-    assert {row["fingerprint"] for row in old_table.actions()} == {_dated(moment, text)}
+    _assert_matches_the_model(old_table, DATED_PASSAGES, ids, places, pages=pages)
+    assert Counter((row["bill_id"], row["action_text"]) for row in old_table.actions()) == {
+        (MARYLAND, PASSED): 2, (MARYLAND_B, "Signed"): 2}
 
 
 def test_a_fingerprint_from_main_proves_no_date(old_table) -> None:
     """From #109 on, main's sync wrote an a1 fingerprint for every action, the
     Maryland snapshots included, so those fold like the ones before them."""
-    copies = [Copy(bill, stamp, _PASSED, hours_in=run, fingerprint=event_fingerprint(stamp, _PASSED))
+    copies = [Copy(bill, stamp, PASSED, hours_in=run, fingerprint=event_fingerprint(stamp, PASSED))
               for run, stamp in enumerate(STAMPS[:2]) for bill in MARYLAND_BILLS]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
@@ -1005,35 +1054,29 @@ def test_a_fingerprint_from_main_proves_no_date(old_table) -> None:
     old_table.step("swap")
 
     _assert_matches_the_model(old_table, copies, ids, places)
-    assert [row["fingerprint"] for row in old_table.actions()] == [_undated(_PASSED)] * len(MARYLAND_BILLS)
+    assert [row["fingerprint"] for row in old_table.actions()] == [_undated(PASSED)] * len(MARYLAND_BILLS)
 
 
-PASSED = "Passed by the General Assembly"
-CORRECTED = {
-    # Two Maryland bills share the time, so nothing folds. Counted as the batches
-    # read them, the corrected bills would make three.
-    "a time two Maryland bills share": [
-        Copy(MARYLAND, DAYS[0], PASSED, url="https://example.test/a",
-             fingerprint=_undated(PASSED)),
-        Copy(MARYLAND, STAMPS[0], PASSED, url="https://example.test/a"),
-        Copy(MARYLAND_B, STAMPS[0], PASSED, url="https://example.test/a"),
-    ],
-    "a time three Maryland bills share": _feed(STAMPS[0], PASSED, url="https://example.test/a"),
-}
+# The bill whose passage sits beside MARYLAND's statuses at two times, and how many
+# of the statuses stay. The test moves MARYLAND_B out of Maryland and OTHER into it.
+CORRECTED = {"another state's passage": (OTHER, 2), "a Maryland passage": (MARYLAND_B, 1)}
 
 
 @pytest.mark.parametrize("before", ["the second batch", "build", "verify", "swap"])
 @pytest.mark.parametrize("name", CORRECTED)
 def test_a_corrected_jurisdiction_changes_nothing_once_prepare_has_run(old_table, name, before) -> None:
+    passed, statuses = CORRECTED[name]
+    feeds = [Copy(bill, stamp, text, url="https://example.test/a")
+             for stamp in STAMPS[:2] for bill, text in ((MARYLAND, "Signed"), (passed, PASSED))]
     copies = [
-        *CORRECTED[name],
+        *feeds,
         *[Copy(MARYLAND, DAYS[1], f"Action {i}", url="https://example.test/a") for i in range(20)],
-        Copy(OTHER, STAMPS[0], PASSED, url="https://example.test/a"),
+        *feeds,
     ]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
     half = _heap_pages(old_table.database) // 2
-    assert places[2][0] < half <= places[-1][0]
+    assert places[3][0] < half <= places[-4][0]
     old_table.step("install")
     old_table.step("prepare")
     old_table.step("copy", pages=half, max_batches=1)
@@ -1049,15 +1092,14 @@ def test_a_corrected_jurisdiction_changes_nothing_once_prepare_has_run(old_table
             old_table.step(step)
 
     _assert_matches_the_model(old_table, copies, ids, places, pages=half)
+    assert Counter(row["action_text"] for row in old_table.actions())["Signed"] == statuses
 
 
 def test_a_dated_identity_takes_precedence_at_the_same_instant(old_table) -> None:
-    moment = STAMPS[0]
-    text = "Passed by the General Assembly"
-    dated = _dated(moment, text)
+    dated = _dated(STAMPS[0], PASSED)
     _store(old_table.database, [
-        Copy(MARYLAND, moment, text, fingerprint=dated),
-        Copy(MARYLAND, moment, text, fingerprint=_undated(text)),
+        Copy(MARYLAND, STAMPS[0], PASSED, fingerprint=dated),
+        Copy(MARYLAND, STAMPS[0], PASSED, fingerprint=_undated(PASSED)),
     ])
 
     old_table.through_verify()
@@ -1360,7 +1402,10 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
     hours_later,
 ) -> None:
     stamps = (STAMPS[0], STAMPS[0] + timedelta(hours=hours_later))
-    copies = [copy for run, stamp in enumerate(stamps) for copy in _feed(stamp, action, hours_in=run)]
+    # Another bill's passage at each time shows that it is a feed's.
+    copies = [copy for run, stamp in enumerate(stamps)
+              for copy in (*_feed(stamp, action, bills=[MARYLAND], hours_in=run),
+                           Copy(MARYLAND_B, stamp, PASSED, hours_in=run))]
     with _fresh_old_table(replayable, bills_schema) as cleanup:
         ids = _store(cleanup.database, copies)
         places = _places(cleanup.database, ids)
@@ -1372,8 +1417,8 @@ def test_cleanup_collapses_snapshots_after_event_key_migration(
         cleanup.step("swap")
 
         _assert_matches_the_model(cleanup, copies, ids, places)
-        # The kept row has the latest snapshot's id and the first snapshot's time.
-        assert cleanup.actions()[0]["id"] == ids[len(MARYLAND_BILLS)]
+        # The kept rows have the latest snapshot's ids and the first snapshot's time.
+        assert [row["id"] for row in cleanup.actions()] == ids[2:]
         cleanup.step("swap-back")
         _rebuild_the_unique_index(cleanup.database)
         cleanup.step("abort")
@@ -1683,7 +1728,7 @@ BREAKS = {
         "foreign keys reference",
     ),
     "a snapshot time build never collapsed": (
-        "insert into bill_action_cleanup.snapshot_times (occurred_at, bills) values (now(), 3)",
+        "insert into bill_action_cleanup.snapshot_times (occurred_at) values (now())",
         "build left Maryland snapshot times uncollapsed",
     ),
     "a missing row found by verify": (
@@ -1941,7 +1986,7 @@ def test_verify_finds_an_action_the_new_table_lost(old_table) -> None:
 
 
 def test_verify_finds_a_maryland_row_dated_after_the_old_one(old_table) -> None:
-    _store(old_table.database, _feed(STAMPS[0], "Passed"))
+    _store(old_table.database, _feed(STAMPS[0], PASSED))
     old_table.through_build()
     old_table.database.run(f"{PAST_THE_BLOCK} update {NEW} set occurred_at = occurred_at + interval '1 day'")
 
@@ -1961,7 +2006,7 @@ def test_verify_finds_a_dated_row_at_another_time_or_in_another_chamber(old_tabl
 
 
 def test_problems_counts_the_rows_build_removed(old_table) -> None:
-    _store(old_table.database, [*_feed(STAMPS[0], "Passed"), *_feed(STAMPS[1], "Passed")])
+    _store(old_table.database, [*_feed(STAMPS[0], PASSED), *_feed(STAMPS[1], PASSED)])
     old_table.through_verify()
     assert old_table.step("problems") == []
     status = old_table.step("status")
@@ -2007,7 +2052,7 @@ def test_abort_returns_the_old_table(old_table) -> None:
     assert old_table.step("status")["prepared"] is False
 
 
-WORKING_TABLES = ("state", "copied", "verified", "maryland_bills", "maryland_times", "snapshot_times")
+WORKING_TABLES = ("state", "copied", "verified", "maryland_bills", "maryland_events", "snapshot_times")
 
 
 def _filled_working_tables(database: Database) -> set[str]:
@@ -2017,7 +2062,7 @@ def _filled_working_tables(database: Database) -> set[str]:
 
 def test_the_cleanup_can_run_again_after_an_abort(old_table) -> None:
     copies = [*(Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(5)),
-              *_feed(STAMPS[0], "Passed"), *_feed(STAMPS[1], "Passed", hours_in=1)]
+              *_feed(STAMPS[0], PASSED), *_feed(STAMPS[1], PASSED, hours_in=1)]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
     old_table.through_verify()
@@ -2043,8 +2088,9 @@ def test_prepare_starts_from_empty_working_tables(old_table) -> None:
         insert into bill_action_cleanup.copied values (0, 1000, 2, 1, 1, 0, 0, 0);
         insert into bill_action_cleanup.verified values (0, 1000, 2, 0);
         insert into bill_action_cleanup.maryland_bills values ('{OTHER}');
-        insert into bill_action_cleanup.maryland_times values ('{STAMPS[0].isoformat()}', '{OTHER}');
-        insert into bill_action_cleanup.snapshot_times values ('{STAMPS[0].isoformat()}', 3);
+        insert into bill_action_cleanup.maryland_events values
+          ('{STAMPS[0].isoformat()}', '{OTHER}', 'Introduced', false), ('{STAMPS[1].isoformat()}', '{OTHER}', '{PASSED}', false);
+        insert into bill_action_cleanup.snapshot_times values ('{STAMPS[0].isoformat()}');
     """)
 
     old_table.step("prepare")
@@ -2152,7 +2198,7 @@ def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_ta
         assert holder.ask("""
             begin;
             lock table bill_action_cleanup.state, bill_action_cleanup.copied, bill_action_cleanup.verified,
-              bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_times,
+              bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_events,
               bill_action_cleanup.maryland_bills,
               bill_action_cleanup.bill_actions, bills.bill_actions
               in access exclusive mode;
@@ -2852,12 +2898,13 @@ def test_a_sync_after_finish_writes_a_dated_overlap_and_an_unrelated_action(
     }
     bill_id = bill_ids["HB1"]
     action = "Favorable"
-    # Bare hashes at a time 3 bills share fold into one undated row per bill;
-    # rows under their valid a2 fingerprint keep their times.
+    # Bare hashes at a feed's time fold into one undated row per bill; rows under
+    # their valid a2 fingerprint keep their times. HB3's passage shows the feed's times.
     copies = [Copy(bill, stamp, action, chamber="lower",
                    fingerprint=None if scheme == "bare" else _dated(stamp, action, "lower"))
               for stamp in STAMPS[:2] for bill in bill_ids.values()]
-    ids = _store(live_rest.database, copies)
+    passages = [Copy(bill_ids["HB3"], stamp, PASSED, chamber="lower") for stamp in STAMPS[:2]]
+    ids = _store(live_rest.database, [*copies, *passages])
     retired_id = ids[len(numbers)]
     live_rest.database.run_file(MIGRATION)
     cleanup = _owned_by_a_plain_role(live_rest.database)
@@ -2874,7 +2921,8 @@ def test_a_sync_after_finish_writes_a_dated_overlap_and_an_unrelated_action(
     bill = maryland_bill([dated, unrelated])
     counts = _ci_run(tmp_path, [bill], "overlap", jurisdiction="us-md")
 
-    after_sync = cleanup.actions()
+    [passage] = [row for row in cleanup.actions() if row["action_text"] == PASSED]
+    after_sync = [row for row in cleanup.actions() if row != passage]
     if scheme == "bare":
         assert counts["bill_actions"] == 2
         assert len(after_sync) == len(numbers) + 2
@@ -2892,10 +2940,9 @@ def test_a_sync_after_finish_writes_a_dated_overlap_and_an_unrelated_action(
 def test_a_maryland_sync_after_the_swap_adds_nothing(
     tmp_path, live_rest, monkeypatch, owner_role,  # noqa: F811 - fixtures
 ) -> None:
-    row = {**MARYLAND_ROW, "PassedByMGA": True}
-
     def scrape(stamp: str) -> list[Bill]:
-        feed = [parse_maryland({**row, "BillNumber": number, "StatusCurrentAsOf": stamp}, "2026", 2026)
+        feed = [parse_maryland({**MARYLAND_ROW, "BillNumber": number, "StatusCurrentAsOf": stamp,
+                                "PassedByMGA": number != "HB0002"}, "2026", 2026)
                 for number in ("HB0001", "HB0002", "SB0001")]
         assert all(bill is not None for bill in feed)
         return feed
@@ -2920,9 +2967,9 @@ def test_a_maryland_sync_after_the_swap_adds_nothing(
 
     assert counts["bill_actions"] == 0
     assert live_rest.actions() == kept
-    passed = [r for r in kept if r["action_text"] == "Passed by the General Assembly"]
-    assert len(passed) == 3
-    for snapshot in passed:
+    snapshots = [r for r in kept if r["action_text"] in (PASSED, MARYLAND_ROW["Status"])]
+    assert len(snapshots) == 5
+    for snapshot in snapshots:
         assert datetime.fromisoformat(snapshot["occurred_at"]) == datetime(
             2026, 2, 4, 17, 45, 8, 947000, tzinfo=UTC)
         assert snapshot["fingerprint"] == _undated(snapshot["action_text"])
