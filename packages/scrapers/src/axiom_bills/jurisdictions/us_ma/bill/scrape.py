@@ -90,9 +90,11 @@ def parse_bill(detail: dict, action_rows: list[dict], *, summary: dict, session:
     title = _clean_text(_get(detail, "Title") or _get(summary, "Title")) or number
     actions = _actions(action_rows, number)
     if not actions:
-        filed_at = _filed_at(detail, summary, session)
+        filed_at = _filed_at(detail, summary)
+        # The session's start stands in for a date the source doesn't give.
+        session_start = session.start_date and datetime.combine(session.start_date, time.min)
         actions.append(BillAction(
-            occurred_at=filed_at or datetime.now(),
+            occurred_at=filed_at or session_start or datetime.now(),
             chamber=_chamber_for_number(number),
             action_text="Filed",
             normalized_status=match_first("Filed", PATTERNS),
@@ -187,15 +189,9 @@ def _versions(detail: dict, number: str) -> list[BillVersion]:
     return versions
 
 
-def _filed_at(detail: dict, summary: dict, session: Session) -> datetime | None:
+def _filed_at(detail: dict, summary: dict) -> datetime | None:
     primary = _get(detail, "PrimarySponsor") or _get(summary, "PrimarySponsor")
-    if isinstance(primary, dict):
-        response_date = _parse_datetime(_get(primary, "ResponseDate"))
-        if response_date is not None:
-            return response_date
-    if session.start_date is not None:
-        return datetime.combine(session.start_date, time.min)
-    return None
+    return _parse_datetime(_get(primary, "ResponseDate")) if isinstance(primary, dict) else None
 
 
 def _chamber(raw: str | None) -> Chamber | None:

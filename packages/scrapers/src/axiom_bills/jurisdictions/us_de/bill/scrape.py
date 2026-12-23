@@ -123,6 +123,13 @@ def _sponsors(item: dict) -> list[Sponsor]:
 
 
 def _item_date(item: dict) -> datetime | None:
+    """The date the feed gives an item, or None if it gives none.
+
+    A date this can't read stops the scrape, since the feed's format has changed.
+    Taken for no date, each one would be stored as first seen today, and again
+    beside that under its real date once the format is read.
+    """
+    unread = []
     for key in ("IntroducedDate", "ActionDate", "Date"):
         raw = item.get(key)
         if not raw:
@@ -130,7 +137,9 @@ def _item_date(item: dict) -> datetime | None:
         try:
             return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
         except ValueError:
-            continue
+            unread.append(f"{key} {raw!r}")
+    if unread:
+        raise ValueError(f"can't read a date Delaware gives {item.get('Title')}: {', '.join(unread)}")
     return None
 
 

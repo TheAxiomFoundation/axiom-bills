@@ -997,15 +997,19 @@ def test_oregon_names_its_current_location_by_its_text() -> None:
         assert bill.actions[-1].undated
 
 
-def test_massachusetts_flags_a_filing_with_no_date_at_all() -> None:
-    session = Session(name="194th General Court", start_date=date(2025, 1, 1))
-    no_start = Session(name="194th General Court")
-    detail = {"BillNumber": "H1", "Title": "An Act"}
-    dated = parse_massachusetts(detail, [], summary={}, session=session)
-    undated = parse_massachusetts(detail, [], summary={}, session=no_start)
-    assert dated is not None and undated is not None
-    assert not dated.actions[0].undated
-    assert undated.actions[0].undated
+@pytest.mark.parametrize("start", [date(2025, 1, 1), None], ids=["known-start", "no-start"])
+@pytest.mark.parametrize("sponsor", [{"ResponseDate": "2025-01-16T10:11:12"}, {"ResponseDate": None}, None],
+                         ids=["dated", "no-date", "no-sponsor"])
+def test_massachusetts_dates_a_filing_only_by_its_source(sponsor, start) -> None:
+    """With no date there, the session's start stands in: the filing is undated."""
+    bill = parse_massachusetts({"BillNumber": "H1", "Title": "An Act", "PrimarySponsor": sponsor}, [],
+                               summary={}, session=Session(name="194th General Court", start_date=start))
+    assert bill is not None
+    [filed] = bill.actions
+    source_date = sponsor and sponsor["ResponseDate"]
+    assert (filed.action_text, filed.undated) == ("Filed", source_date is None)
+    if source_date or start:
+        assert filed.occurred_at == datetime.fromisoformat(source_date or f"{start}T00:00:00")
 
 
 # --- Whole syncs, against a stand-in for PostgREST -------------------------
