@@ -356,6 +356,10 @@ begin
   if extra is not null then
     raise exception 'not preparing: bills.bill_actions has columns the copy does not write: %', extra;
   end if;
+  -- Start from nothing, as abort leaves it. The ledgers decide which pages the
+  -- copy and verify still have to read, so a row left in either would skip some.
+  delete from bill_action_cleanup.copied;
+  delete from bill_action_cleanup.verified;
   delete from bill_action_cleanup.maryland_bills;
   delete from bill_action_cleanup.maryland_times;
   delete from bill_action_cleanup.snapshot_times;

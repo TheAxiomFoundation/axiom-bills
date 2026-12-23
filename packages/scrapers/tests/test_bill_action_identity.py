@@ -1256,6 +1256,38 @@ def test_event_key_conflicts_stop_when_no_winner_is_visible(rest) -> None:
     assert rejected == 1
 
 
+def test_an_event_key_held_by_a_shifted_row_stops_the_sync(rest) -> None:
+    """An a1 row stored at a shifted time (#135) can hold the key of the action
+    that belongs there. Reading it again changes nothing, so the sync reports
+    the refusal, and leaves that row to whoever repairs its time."""
+    moment = datetime(2026, 6, 1, tzinfo=UTC)
+    shifted = _stored((moment + timedelta(hours=5)).isoformat(), id="stored",
+                      fingerprint=action_fingerprint(moment, "Passed"))
+    rest.tables["bill_actions"] = [shifted.copy()]
+    local = _local_actions_table()
+    bills_db._insert_actions(local, BILL, [
+        BillAction(occurred_at=moment + timedelta(hours=5), action_text="Passed"),
+    ])
+    refused = 0
+
+    def event_key(request: httpx.Request) -> httpx.Response:
+        nonlocal refused
+        if request.method == "POST":
+            refused += 1
+            assert refused < 10
+            return httpx.Response(409, json={
+                "code": "23505",
+                "message": 'duplicate key value violates unique constraint "bill_actions_event_key"',
+            })
+        return rest(request)
+
+    with httpx.Client(transport=httpx.MockTransport(event_key), base_url="http://rest.test") as client:
+        with pytest.raises(RuntimeError, match="bill_actions_event_key"):
+            supabase_sync._sync_actions(client, local, {})
+    assert refused == 2
+    assert rest.tables["bill_actions"] == [shifted]
+
+
 @pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Tokyo"])
 def test_a_maryland_action_keeps_its_identity_on_any_machine(zone, monkeypatch) -> None:
     def fingerprints() -> set[str]:

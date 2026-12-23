@@ -17,6 +17,8 @@ They check that:
 - a stop anywhere loses nothing, a batch out of order fails, a batch waits
   for any step that changes the state before it checks its place, and swap
   refuses batches that leave a gap or overlap anywhere;
+- each step that changes the state locks it before it touches either table, and
+  prepare starts from empty working tables, as abort leaves them;
 - the kept rows are the same in any session zone, historical offsets with
   seconds included;
 - the driver reads each kind of reply the real Management API gives;
@@ -542,6 +544,12 @@ pool_texts = st.sampled_from(["Introduced", "Passed by the General Assembly", "S
 FEED = "feed"
 
 
+def _elsewhere(moment: datetime, text: str) -> str:
+    """The a1 fingerprint of a time five hours before the row's own: how a
+    database session outside UTC would have stored a zone-less time (#135)."""
+    return action_fingerprint(moment - timedelta(hours=5), text)
+
+
 def _arriving(rows: list[tuple]) -> list[Copy]:
     """Copies in the order they arrive, so later copies have later ingest times.
 
@@ -551,7 +559,12 @@ def _arriving(rows: list[tuple]) -> list[Copy]:
     copies, held = [], set()
     for place, (bill, moment, text, chamber, status, url, scheme) in enumerate(rows):
         for each in MARYLAND_BILLS if bill == FEED else (bill,):
-            fingerprint = None if scheme == "bare" else action_fingerprint(moment, text, undated=scheme == "u1")
+            fingerprint = {
+                "bare": None,
+                "a1": action_fingerprint(moment, text),
+                "u1": action_fingerprint(moment, text, undated=True),
+                "elsewhere": _elsewhere(moment, text),
+            }[scheme]
             if (each, fingerprint) in held:
                 fingerprint = None
             if fingerprint is not None:
@@ -569,7 +582,7 @@ copies_of_actions = st.lists(
         st.sampled_from([None, "lower", "upper"]),
         st.sampled_from([None, "introduced", "signed"]),
         st.sampled_from([None, "https://example.test/a", "https://example.test/b"]),
-        st.sampled_from(["bare", "bare", "a1", "u1"]),
+        st.sampled_from(["bare", "bare", "a1", "u1", "elsewhere"]),
     ),
     max_size=40,
 ).map(_arriving)
@@ -622,8 +635,19 @@ COINCIDES = [
 ]
 
 
+# An a1 fingerprint that names another time than its row's own says nothing
+# about that time: where three Maryland bills hold it, the rows still fold, and
+# a row that stays takes the fingerprint of its own time.
+ELSEWHERE = [
+    *[Copy(bill, STAMPS[0], _PASSED, fingerprint=_elsewhere(STAMPS[0], _PASSED)) for bill in MARYLAND_BILLS],
+    *_feed(STAMPS[1], _PASSED, hours_in=1),
+    Copy(OTHER, STAMPS[0], "Signed", fingerprint=_elsewhere(STAMPS[0], "Signed")),
+]
+
+
 @settings(max_examples=20, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(copies=copies_of_actions, pages=st.sampled_from([1, 2, 3, 1000]))
+@example(copies=ELSEWHERE, pages=1000)
 @example(copies=FOLDS, pages=1)
 @example(copies=FOLDS, pages=1000)
 @example(copies=ABSORBS, pages=1)
@@ -1256,6 +1280,23 @@ def test_the_steps_refuse_to_run_out_of_order(old_table) -> None:
         old_table.step("verify")
 
 
+def test_the_batch_functions_refuse_out_of_order_without_the_driver(old_table) -> None:
+    """The driver reads the status before it walks, so its own checks come first
+    above. The functions check too, for whoever calls them."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    copy, verify = (f"select bill_action_cleanup.{batch}" for batch in ("copy_batch", "verify_batch"))
+    old_table.step("install")
+    with pytest.raises(RuntimeError, match="run prepare first"):
+        old_table.connection.call(f"{copy}(0, 1000)")
+    old_table.step("prepare")
+    old_table.step("copy")
+    with pytest.raises(RuntimeError, match="run build first"):
+        old_table.connection.call(f"{verify}(0, 1000)")
+    old_table.step("build")
+    with pytest.raises(RuntimeError, match="build already ran, so the copy is finished"):
+        old_table.connection.call(f"{copy}(1000, 2000)")
+
+
 @settings(max_examples=8, deadline=None)
 @given(action=free_text, hours_later=st.integers(min_value=1, max_value=72))
 def test_cleanup_collapses_snapshots_after_event_key_migration(
@@ -1574,6 +1615,10 @@ BREAKS = {
         "create table bills.stray (action_id uuid references bills.bill_actions (id))",
         "foreign keys reference",
     ),
+    "a snapshot time build never collapsed": (
+        "insert into bill_action_cleanup.snapshot_times (occurred_at, bills) values (now(), 3)",
+        "build left Maryland snapshot times uncollapsed",
+    ),
     "a missing row found by verify": (
         "update bill_action_cleanup.verified set rows_missing = 1",
         "with no action in the new table",
@@ -1808,8 +1853,10 @@ def test_swap_refuses_while_the_copy_or_verify_stops_short(old_table) -> None:
     old_table.step("copy", pages=1, max_batches=1)
     assert any("copy has not reached" in problem for problem in old_table.step("problems"))
     old_table.step("copy")
+    assert "build has not run" in old_table.step("problems")
     old_table.step("build")
-    assert any("verify has not reached" in problem for problem in old_table.step("problems"))
+    assert old_table.step("problems") == ["verify has not reached the last page",
+                                          "the copy and verify read different numbers of rows"]
 
 
 def test_verify_finds_an_action_the_new_table_lost(old_table) -> None:
@@ -1832,6 +1879,17 @@ def test_verify_finds_a_maryland_row_dated_after_the_old_one(old_table) -> None:
     old_table.database.run(f"{PAST_THE_BLOCK} update {NEW} set occurred_at = occurred_at + interval '1 day'")
 
     assert old_table.step("verify")["rows_missing"] == len(MARYLAND_BILLS)
+
+
+def test_verify_finds_a_dated_row_at_another_time(old_table) -> None:
+    """The fingerprint names the action's time, but the page shows the column."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[1], "Referred")])
+    old_table.through_build()
+    old_table.database.run(
+        f"{PAST_THE_BLOCK} update {NEW} set occurred_at = occurred_at - interval '1 hour'"
+        " where action_text = 'Introduced'")
+
+    assert old_table.step("verify")["rows_missing"] == 1
 
 
 def test_problems_counts_the_rows_build_removed(old_table) -> None:
@@ -1881,15 +1939,52 @@ def test_abort_returns_the_old_table(old_table) -> None:
     assert old_table.step("status")["prepared"] is False
 
 
+WORKING_TABLES = ("state", "copied", "verified", "maryland_bills", "maryland_times", "snapshot_times")
+
+
+def _filled_working_tables(database: Database) -> set[str]:
+    return {table for table in WORKING_TABLES
+            if database.run(f"select exists (select from bill_action_cleanup.{table})") == "t"}
+
+
 def test_the_cleanup_can_run_again_after_an_abort(old_table) -> None:
-    copies = [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(5)]
+    copies = [*(Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(5)),
+              *_feed(STAMPS[0], "Passed"), *_feed(STAMPS[1], "Passed", hours_in=1)]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
     old_table.through_verify()
+    assert _filled_working_tables(old_table.database) == {*WORKING_TABLES}
     old_table.step("abort")
+    assert _filled_working_tables(old_table.database) == set()
 
     old_table.through_verify()
     old_table.step("swap")
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+
+
+def test_prepare_starts_from_empty_working_tables(old_table) -> None:
+    """Rows left in a ledger would say that pages were read that never were: the
+    copy would skip them, and a finished verify would let swap go ahead. Rows
+    left in the others would fold what isn't a Maryland snapshot."""
+    copies = [Copy(OTHER, STAMPS[run], "Introduced", hours_in=run) for run in range(2)]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    old_table.step("install")
+    old_table.database.run(f"""
+        insert into bill_action_cleanup.copied values (0, 1000, 2, 1, 1, 0, 0, 0);
+        insert into bill_action_cleanup.verified values (0, 1000, 2, 0);
+        insert into bill_action_cleanup.maryland_bills values ('{OTHER}');
+        insert into bill_action_cleanup.maryland_times values ('{STAMPS[0].isoformat()}', '{OTHER}');
+        insert into bill_action_cleanup.snapshot_times values ('{STAMPS[0].isoformat()}', 3);
+    """)
+
+    old_table.step("prepare")
+    assert _filled_working_tables(old_table.database) == {"state", "maryland_bills"}
+    assert sorted(old_table.database.run("select bill_id from bill_action_cleanup.maryland_bills").split()) == sorted(
+        MARYLAND_BILLS)
+    for step in ("copy", "build", "verify", "swap"):
+        old_table.step(step)
 
     _assert_matches_the_model(old_table, copies, ids, places)
 
@@ -1957,6 +2052,8 @@ def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) 
     assert again == first and again["rolled_back"] is True and again["swapped"] is False
     assert any(driver.REBUILD_UNIQUE_INDEX.strip() in line for line in said)
     assert _rows_exactly(old_table.database) == rows
+    with pytest.raises(RuntimeError, match="not swapping: swap-back already ran; run abort"):
+        old_table.step("swap")
     _rebuild_the_unique_index(old_table.database)
     old_table.step("abort")
     assert _rows_exactly(old_table.database) == rows
@@ -2118,6 +2215,71 @@ def test_prepare_holds_the_state_before_it_waits_for_the_table(old_table, opens,
     assert old_table.step("status")["prepared"] is True
 
 
+@pytest.mark.parametrize("step", ["build", "swap", "swap-back", "abort", "finish"])
+def test_a_step_that_changes_the_state_waits_for_a_running_batch_first(old_table, step) -> None:
+    """A batch holds the state from before it checks its place until it commits.
+    A step that locks the state before it reads it or touches a table can't end
+    the cleanup under a batch, or act on what another step is changing."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    before = ["install", "prepare", "copy", "build", "verify", "swap"]
+    for earlier in before[:{"build": 3, "swap": 5, "abort": 5}.get(step, 6)]:
+        old_table.step(earlier)
+    status = old_table.step("status")
+    call = {"build": "build_next()", "swap": "swap()", "swap-back": "swap_back()", "abort": "abort()",
+            "finish": f"finish('{status['cleanup']}')"}[step]
+
+    # A step gives up after 2 s on a lock, so an attempt that runs out of time
+    # runs again.
+    for _ in range(3):
+        tables_held = None
+        with (_open_psql(old_table.database) as batch, _open_psql(old_table.database) as stepping,
+              _open_psql(old_table.database) as watcher):
+            pid = stepping.ask("select pg_backend_pid();")
+            assert batch.ask(
+                "begin; lock table bill_action_cleanup.state in row share mode; select 'locked';") == "locked"
+            stepping.send(f"set role {OWNER}; select bill_action_cleanup.{call} is not null;")
+            if _waits_for(watcher, stepping, pid, "bill_action_cleanup.state", "ExclusiveLock"):
+                tables_held = watcher.ask(
+                    f"select count(*) from pg_locks join pg_class c on c.oid = relation"
+                    f" where pid = {pid} and c.relname = 'bill_actions';")
+                assert old_table.step("status") == status
+            assert batch.ask("commit; select 'committed';") == "committed"
+            code, errors = stepping.finish()
+        if "lock timeout" not in errors:
+            break
+
+    assert code == 0, errors
+    assert tables_held == "0"
+
+
+def test_swap_holds_both_tables_from_its_checks_until_it_moves_them(old_table) -> None:
+    """A reader holds swap at its first move, after the checks. By then swap has
+    kept writes, indexes and constraints off both tables since before them."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.through_verify()
+    # swap gives up after 2 s on a lock, so an attempt that runs out of time
+    # runs again.
+    for _ in range(3):
+        held = None
+        with (_open_psql(old_table.database) as reader, _open_psql(old_table.database) as swap,
+              _open_psql(old_table.database) as watcher):
+            pid = swap.ask("select pg_backend_pid();")
+            assert reader.ask("begin; select 'open' from bills.bill_actions limit 1;") == "open"
+            swap.send(f"set role {OWNER}; select bill_action_cleanup.swap() is not null;")
+            if _waits_for(watcher, swap, pid, "bills.bill_actions", "AccessExclusiveLock"):
+                held = watcher.ask(
+                    f"select count(*) from pg_locks where pid = {pid} and mode = 'ShareRowExclusiveLock' and granted"
+                    f" and relation in ('bills.bill_actions'::regclass, '{NEW}'::regclass);")
+            assert reader.ask("commit; select 'released';") == "released"
+            code, errors = swap.finish()
+        if "lock timeout" not in errors:
+            break
+
+    assert code == 0, errors
+    assert held == "2"
+    assert old_table.step("status")["swapped"] is True
+
+
 def test_prepare_prints_the_id_finish_takes(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
@@ -2189,13 +2351,15 @@ def test_a_step_that_moves_or_drops_a_table_waits_two_seconds_at_most(old_table,
     assert waits == "2s"
 
 
-def test_abort_refuses_after_the_swap(old_table) -> None:
+def test_abort_and_a_second_swap_refuse_after_the_swap(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     old_table.step("swap")
 
     with pytest.raises(RuntimeError, match="use swap-back"):
         old_table.step("abort")
+    with pytest.raises(RuntimeError, match="swap already ran"):
+        old_table.step("swap")
 
 
 def test_finish_leaves_only_the_new_table(old_table) -> None:
