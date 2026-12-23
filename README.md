@@ -184,8 +184,8 @@ table in batches, verifies it against the old table and swaps it in.
 `bill_action_cleanup.sql` explains each step and how to reverse it. From
 `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
 updates and deletes, so start no refresh in that time. A federal refresh that fails in that time can
-leave the next one's starting point past bills it never finished; the driver says how
-to note that starting point first and pass it back afterwards. The cleanup's checks
+leave the next one's starting point past bills it never finished; the driver's notes say how
+to record that starting point first and when to pass it back. The cleanup's checks
 assume one cleanup at a time and no other change to the tables while it runs.
 `finish` takes the id `prepare` prints, so a retried `finish` can't end a later
 cleanup. Cleanup

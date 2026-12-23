@@ -47,8 +47,9 @@
 
 -- The checks assume one cleanup at a time, from install to finish or abort, and
 -- no change but the steps' own to either table's columns, grants, policies or
--- triggers, or to this file's schema. They catch such a change that lasts until
--- swap, not one made and reversed before it.
+-- triggers, or to this file's schema. They don't promise to catch such a
+-- change: swap compares the tables and checks the ledgers as they stand when it
+-- runs.
 --
 -- What each kept row holds:
 -- - Its action: bill, moment and text. An action's copies share these.

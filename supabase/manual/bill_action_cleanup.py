@@ -21,13 +21,13 @@ cleanup's schema while it runs.
 Before you start:
 - Right before prepare, disable each refresh workflow that is enabled, then
   confirm that neither has a run left. A disabled workflow starts no new run.
-  Each loop asks GitHub for every run of one workflow in each unfinished
-  status, so go on only when both print nothing: any line names a run that may
-  still write, or a status the check couldn't read.
+  Each listing reads every run of one workflow and prints those not completed,
+  so go on only when both print nothing: any line names a run that may still
+  write, or a listing that failed.
     gh workflow disable refresh-federal-bills.yml -R TheAxiomFoundation/axiom-bills
     gh workflow disable refresh-state-bills.yml -R TheAxiomFoundation/axiom-bills
-    for s in requested queued pending waiting in_progress; do gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-federal-bills.yml/runs?status=$s&per_page=100" -q '.workflow_runs[] | [.id, .status] | @tsv' || echo "could not list $s runs"; done
-    for s in requested queued pending waiting in_progress; do gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-state-bills.yml/runs?status=$s&per_page=100" -q '.workflow_runs[] | [.id, .status] | @tsv' || echo "could not list $s runs"; done
+    gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-federal-bills.yml/runs?per_page=100" -q '.workflow_runs[] | select(.status != "completed") | [.id, .status] | @tsv' || echo "could not list the federal runs"
+    gh api --paginate "repos/TheAxiomFoundation/axiom-bills/actions/workflows/refresh-state-bills.yml/runs?per_page=100" -q '.workflow_runs[] | select(.status != "completed") | [.id, .status] | @tsv' || echo "could not list the state runs"
   Enable only the workflows you disabled, and only after finish or abort.
   Until then bills.bill_actions refuses inserts, updates and deletes, deletions
   that cascade from bills included. A refresh fails at its first new or changed
@@ -35,19 +35,26 @@ Before you start:
   swap-back returns it as it was.
 - Confirm in Studio's Backups page that a backup exists from after the last
   refresh: only a backup can undo finish.
-- Right before prepare, note where a federal refresh starts unless given
-  since: the newest last_scraped_at among federal bills (issue #95).
+- Right before prepare, note where an ordinary federal refresh, one given no
+  since, bills or full_refresh, starts: the newest last_scraped_at among
+  federal bills (issue #95).
     select max(last_scraped_at) from bills.bills where jurisdiction = 'us';
-  Run it again after finish or abort. A different answer means a federal
-  refresh ran during the cleanup, and it may have moved that starting point
-  past bills whose actions, versions and texts it never stored. Then pass the
-  value you noted as since to the next federal runs: one with no congress, for
-  the default Congress, and one naming each other Congress such a refresh
-  covered. The default Congress follows the calendar year, so it changes on 1
-  January. Only the workflow's last step, sync-supabase, writes bills, so a run
-  stopped earlier, by the workflow's 60-minute limit for instance, moves no
-  starting point. This doesn't promise a catch-up the limit allows; issue #95
-  tracks the starting point itself.
+  Run it again after finish or abort. If the answer is later than the one you
+  noted, look for federal runs during the cleanup: one may have moved that
+  starting point past bills whose actions, versions and texts it never stored.
+  Then run the federal workflow with since set to the answer you noted: once
+  with no congress, for the default Congress, and once naming each other
+  Congress such a run covered. The default Congress changes on 1 January of
+  odd years, next in 2027. A run lists bills from the newest update back to
+  since, so an earlier since only lists more: these runs start no later than
+  an ordinary refresh would. Keep the answer you noted until they succeed. A
+  run stopped before its last step, sync-supabase, writes no bills; one
+  stopped during it may already have moved the starting point, so run it again
+  with the same since. A run that named bills or set full_refresh doesn't use
+  that starting point: run it again with the same inputs. This note doesn't
+  cover a first answer of null, from no federal bills, and doesn't promise a
+  catch-up within the workflow's time limit; issue #95 tracks the starting
+  point itself.
   State refreshes keep no starting point: a rerun stores what the source still
   shows, but not a Maryland status or Oregon location the source has since
   replaced.

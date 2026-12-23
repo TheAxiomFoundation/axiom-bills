@@ -1329,6 +1329,20 @@ def _open_psql(database: Database) -> Iterator[OpenPsql]:
         session.process.wait(timeout=60)
 
 
+def _waits_for(watcher: OpenPsql, session: OpenPsql, pid: str, table: str, mode: str) -> bool:
+    """Wait until backend pid waits for mode on table, asking from watcher.
+    False if session's psql exits first, as it does when the statement gives up
+    on a lock: psql stops at the first error."""
+    waiting = (f"select count(*) from pg_locks where pid = {pid}"
+               f" and relation = '{table}'::regclass and mode = '{mode}' and not granted;")
+    give_up = time.monotonic() + 30
+    while watcher.ask(waiting) == "0":
+        if session.process.poll() is not None:
+            return False
+        assert time.monotonic() < give_up, f"backend {pid} never waited for {mode} on {table}"
+    return True
+
+
 @pytest.mark.parametrize(
     "write",
     [
@@ -1663,26 +1677,25 @@ def test_swap_refuses_a_grant_committed_while_it_checks(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
     acl = _catalog(old_table.database)["acl"]
-    # swap gives up after 2 s on a lock, so an attempt that runs out of time
-    # runs again. The reader holds the moves until the grant has committed.
+    # swap gives up after 2 s on a lock, so an attempt that runs out of time,
+    # before or after the grant, runs again. The reader holds the moves until
+    # the grant has committed.
     for _ in range(3):
+        granted = False
         with (_open_psql(old_table.database) as reader, _open_psql(old_table.database) as swap,
               _open_psql(old_table.database) as granter):
             pid = swap.ask("select pg_backend_pid();")
             assert reader.ask("begin; select count(*) from bills.bill_actions;") == "1"
             swap.send(f"set role {OWNER}; select bill_action_cleanup.swap();")
-            moves_waiting = (f"select count(*) from pg_locks where pid = {pid}"
-                             " and relation = 'bills.bill_actions'::regclass"
-                             " and mode = 'AccessExclusiveLock' and not granted;")
-            give_up = time.monotonic() + 30
-            while granter.ask(moves_waiting) == "0":
-                assert time.monotonic() < give_up, "swap never waited for its move"
-            assert granter.ask(f"{GRANT_WHILE_SWAPPING}; select 'granted';") == "granted"
+            if _waits_for(granter, swap, pid, "bills.bill_actions", "AccessExclusiveLock"):
+                assert granter.ask(f"{GRANT_WHILE_SWAPPING}; select 'granted';") == "granted"
+                granted = True
             assert reader.ask("commit; select 'released';") == "released"
             code, errors = swap.finish()
         if "lock timeout" not in errors:
             break
-        old_table.database.run("revoke references on bills.bill_actions from anon")
+        if granted:
+            old_table.database.run("revoke references on bills.bill_actions from anon")
 
     assert code != 0 and "not swapping: grants differ: one changed while swap checked" in errors, errors
     assert old_table.database.run("select to_regclass('bill_action_cleanup_old.bill_actions')") == ""
@@ -2066,6 +2079,49 @@ def test_a_batch_waits_for_a_prepare_that_has_not_committed(old_table) -> None:
 
     after = old_table.connection.call("select bill_action_cleanup.copy_batch(0, 1000)")
     assert after["copied_through"] == 1000
+
+
+def test_prepare_holds_the_state_before_it_waits_for_the_table(old_table) -> None:
+    """A reader holds prepare at its first change to bills.bill_actions. By
+    then prepare holds the state, so no batch can check its place meanwhile."""
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.step("install")
+    state_held = ("select count(*) from pg_locks where pid = {pid}"
+                  " and relation = 'bill_action_cleanup.state'::regclass"
+                  " and mode = 'ExclusiveLock' and granted;")
+    # prepare gives up after 5 s on a lock, so an attempt that runs out of time
+    # runs again.
+    for _ in range(3):
+        held = None
+        with (_open_psql(old_table.database) as reader, _open_psql(old_table.database) as preparing,
+              _open_psql(old_table.database) as watcher):
+            pid = preparing.ask("select pg_backend_pid();")
+            assert reader.ask("begin; select count(*) from bills.bill_actions;") == "1"
+            preparing.send(f"set role {OWNER}; select bill_action_cleanup.prepare() is not null;")
+            if _waits_for(watcher, preparing, pid, "bills.bill_actions", "AccessExclusiveLock"):
+                held = watcher.ask(state_held.format(pid=pid))
+            assert reader.ask("commit; select 'released';") == "released"
+            code, errors = preparing.finish()
+        if "lock timeout" not in errors:
+            break
+
+    assert code == 0, errors
+    assert held == "1"
+    assert old_table.step("status")["prepared"] is True
+
+
+def test_prepare_prints_the_id_finish_takes(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.step("install")
+    said: list[str] = []
+    driver.run_step(old_table.connection, "prepare", say=said.append)
+    printed = [m.group(1) for line in said if (m := re.search(r"cleanup id ([0-9a-f-]{36})", line))]
+    assert printed == [old_table.step("status")["cleanup"]]
+    for wrong in ["null", "'00000000-0000-4000-8000-000000000000'"]:
+        with pytest.raises(RuntimeError, match="no cleanup has id"):
+            old_table.connection.call(f"select bill_action_cleanup.finish({wrong})")
+    with pytest.raises(RuntimeError, match="swap has not run"):
+        old_table.step("finish", cleanup=printed[0])
 
 
 def test_abort_refuses_after_the_swap(old_table) -> None:
