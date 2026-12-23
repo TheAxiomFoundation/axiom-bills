@@ -8,8 +8,9 @@ prints the rebuild statements again. prepare and swap refuse a second run, so
 if one stops without a reply, check that pg_stat_activity no longer shows its
 query, then run status: its prepared or swapped field says whether the step
 committed. prepare prints the cleanup's id, which status shows as cleanup.
-finish needs it, so a finish retried after a lost reply can't end a later
-cleanup. finish drops the cleanup's schema in its own transaction, so if it
+swap-back, abort and finish need it, so one that is run again, after a lost
+reply or by mistake, can't undo or end a later cleanup. finish drops the
+cleanup's schema in its own transaction, so if it
 stops without a reply, rerun it with the same id: it runs again if the first
 one never committed, and fails because the cleanup's functions are gone if it
 did. prepare, swap, swap-back, abort and finish give up when they can't get a
@@ -88,7 +89,7 @@ environment), from the repository root:
 
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> install
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> prepare
-    # Keep the cleanup id it prints: finish needs it.
+    # Keep the cleanup id it prints: swap-back, abort and finish need it.
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> copy --pause 1
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> build
     python3 supabase/manual/bill_action_cleanup.py --ref <project ref> verify --pause 1
@@ -99,16 +100,16 @@ environment), from the repository root:
 
 To go back before swap:
 
-    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort --cleanup <id>
     # Then rebuild the fingerprint key with the statements abort prints, over
     # a direct connection.
 
 To go back after swap, before finish:
 
-    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap-back
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> swap-back --cleanup <id>
     # Rebuild the fingerprint key with the statements swap-back prints, over
     # a direct connection. abort refuses until the key is valid.
-    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort
+    python3 supabase/manual/bill_action_cleanup.py --ref <project ref> abort --cleanup <id>
 
 Either way, refreshes can resume once the key is back and abort has lifted
 the write block.
@@ -129,6 +130,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -152,6 +154,10 @@ DROP_STAGING_SCHEMAS = """\
 --   drop schema bill_action_cleanup cascade;
 --   drop schema bill_action_cleanup_old;
 """
+
+
+# The steps that undo or end a cleanup, and so have to be told which one.
+STEPS_BY_ID = ("swap-back", "abort", "finish")
 
 
 class Database:
@@ -277,6 +283,9 @@ def run_step(
     cleanup: str | None = None,
     say: Callable[[str], None] = print,
 ) -> dict | list:
+    if step in STEPS_BY_ID and not cleanup:
+        raise ValueError(f"{step} needs --cleanup, the id prepare printed")
+    this_one = f"'{uuid.UUID(cleanup)}'::uuid" if cleanup else ""
     if step == "install":
         database.run(SQL_FILE.read_text(encoding="utf-8"))
         return database.call("select bill_action_cleanup.status()")
@@ -284,22 +293,20 @@ def run_step(
         return database.call("select bill_action_cleanup.status()")
     if step == "prepare":
         status = database.call("select bill_action_cleanup.prepare()")
-        say(f"cleanup id {status['cleanup']}: finish needs it")
+        say(f"cleanup id {status['cleanup']}: {', '.join(STEPS_BY_ID)} need it")
         return status
     if step == "copy":
         return _walk(database, function="copy_batch", through="copied_through", pages=pages,
                      pause=pause, max_batches=max_batches, retries=retries, say=say)
     if step == "build":
-        snapshots = 0
+        calls: Counter[str] = Counter()
         while piece := database.run("select bill_action_cleanup.build_next()"):
-            if piece.startswith("snapshot "):
-                snapshots += 1
-                if snapshots % 100:
-                    continue
-                piece = f"{snapshots:,} snapshot times, through {piece.removeprefix('snapshot ')}"
+            kind = piece.split(" ")[0]
+            calls[kind] += 1
+            # Each of these can take thousands of calls, so report every 100th.
+            if kind in ("fields", "snapshot") and calls[kind] % 100:
+                continue
             say(f"built {piece}")
-        if snapshots % 100:
-            say(f"built {snapshots:,} snapshot times")
         return database.call("select bill_action_cleanup.status()")
     if step == "verify":
         return _walk(database, function="verify_batch", through="verified_through", pages=pages,
@@ -309,20 +316,18 @@ def run_step(
     if step == "swap":
         return database.call("select bill_action_cleanup.swap()")
     if step == "swap-back":
-        status = database.call("select bill_action_cleanup.swap_back()")
+        status = database.call(f"select bill_action_cleanup.swap_back({this_one})")
         say("The old table is back, and still refuses writes. Rebuild its fingerprint key, then run abort.")
         say(REBUILD_UNIQUE_INDEX)
         return status
     if step == "abort":
-        status = database.call("select bill_action_cleanup.abort()")
+        status = database.call(f"select bill_action_cleanup.abort({this_one})")
         if status["fingerprint_key_needs_rebuild"]:
             say(REBUILD_UNIQUE_INDEX)
         say(DROP_STAGING_SCHEMAS)
         return status
     if step == "finish":
-        if not cleanup:
-            raise ValueError("finish needs --cleanup, the id prepare printed")
-        return database.call(f"select bill_action_cleanup.finish('{uuid.UUID(cleanup)}'::uuid)")
+        return database.call(f"select bill_action_cleanup.finish({this_one})")
     raise ValueError(f"unknown step {step}")
 
 
@@ -336,7 +341,8 @@ def main() -> None:
     parser.add_argument("--pages", type=int, default=1000, help="heap pages per batch")
     parser.add_argument("--pause", type=float, default=0, help="seconds to wait between batches")
     parser.add_argument("--max-batches", type=int, help="stop after this many batches")
-    parser.add_argument("--cleanup", help="the cleanup's id, which prepare and status print; finish needs it")
+    parser.add_argument("--cleanup", help="the cleanup's id, which prepare and status print;"
+                                          f" {', '.join(STEPS_BY_ID)} need it")
     args = parser.parse_args()
     if args.ref:
         token = os.environ.get("SUPABASE_ACCESS_TOKEN")

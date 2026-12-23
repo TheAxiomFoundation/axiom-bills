@@ -198,11 +198,11 @@ updates and deletes, so start no refresh in that time. A federal refresh that
 fails in that time can leave the next one's starting point past bills it never
 finished; the driver's notes say how to record that starting point first and
 when to pass it back. After an `abort`, a sync can insert no action until the
-fingerprint key is rebuilt, with the statements `abort` prints. A step that
-can't get a lock within a few seconds gives up and changes nothing: run it
-again. The cleanup's checks assume one cleanup at a time and no other change to
-the tables while it runs. `finish` takes the id `prepare` prints, so a retried
-`finish` can't end a later cleanup.
+fingerprint key is rebuilt, with the statements `abort` prints. A step that can't get a lock within a few seconds gives up and
+changes nothing: run it again. The cleanup's checks assume one cleanup at a time
+and no other change to the tables while it runs. `swap-back`, `abort` and
+`finish` take the id `prepare` prints, so running one of them again can't undo or
+end a later cleanup.
 
 Cleanup keeps one row per bill, instant, text and chamber. Rows that differ only
 in chamber stay apart, because nothing in them tells two chambers' actions from
@@ -223,16 +223,18 @@ fingerprint keeps its time: sync writes that fingerprint only for an action its
 parser dated, and the cleanup writes it for the dated rows it keeps. Other rows
 keep their exact time too, so copies that older refreshes stored at different
 times, such as actions dated with the refresh's clock or Oregon locations dated
-by a record's modified time, stay. Which copy's metadata a kept row takes can
-depend on the batch size.
+by a record's modified time, stay. A kept row takes its status and source URL
+from its latest copy.
 
 `prepare` lists Maryland's bills once, so correcting a bill's jurisdiction later
 doesn't change that cleanup. `install` and every cleanup function that changes
 anything refuse to run at an isolation level other than read committed; `status`
 and `problems` only read. `install` refuses while a copy of the file with other
-rules is installed, and `prepare` and `swap` refuse a column the copy doesn't
-write. Run no `vacuum full` or `cluster` on `bills.bill_actions` until `swap`,
-which refuses after either. Plain vacuum is safe.
+rules is installed. `prepare` gives the new table the old one's grants, policies,
+options and comments, and refuses a table with something it doesn't carry over,
+such as a trigger, a publication or a column the copy doesn't write; `swap`
+compares it all again. Run no `vacuum full` or `cluster` on `bills.bill_actions`
+until `swap`, which refuses after either. Plain vacuum is safe.
 
 Until the cleanup runs, a sync reads every stored copy of its bills' actions,
 so a refresh of a state with many copies may hit the statement timeout after
@@ -242,11 +244,12 @@ The event-key migration adds a unique index on bill, instant, action text hash
 and chamber, with no chamber counted as one. An index already under the key's
 name must be that key, valid and
 immediate, and then the migration does nothing more, whatever its guard
-setting. Otherwise it fails on exact copies of an event, and it refuses a
-table over its guard, 5 million rows unless `axiom_bills.event_key_row_guard`
-sets another (an empty setting keeps the default), by the table's row estimate
-or, when it has none, by counting. A table holding exact copies needs the
-cleanup first, and so does one over the guard unless the guard is raised. Apply
+setting. Otherwise it fails on exact copies of an event, saying so, and it
+refuses a table over its guard, 5 million rows unless
+`axiom_bills.event_key_row_guard` sets another (an empty setting keeps the
+default), by the table's row estimate or, when it has none, by counting. A table
+holding exact copies needs the cleanup first, and so does one over the guard
+unless the guard is raised. Apply
 the migration after the cleanup's `finish`: a `swap-back` before then takes the
 replacement table's key with it. When an insert hits the event key, sync
 re-reads the bills and replans while each re-read shows a new winning row.

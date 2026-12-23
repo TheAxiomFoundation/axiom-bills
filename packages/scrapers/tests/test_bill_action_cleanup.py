@@ -7,9 +7,10 @@ They check that:
 
 - the SQL fingerprint matches db.action_fingerprint, in any session zone;
 - the kept rows match a model worked out without SQL: one row per action, the
-  earliest stored time, the last copy's metadata, and one row per Maryland text
-  for the feed's snapshot times, found from the rows themselves, whatever the
-  batch size;
+  first copy's id, the earliest stored time, the latest copy's status and URL, and
+  one row per Maryland text for the feed's snapshot times, found from the rows
+  themselves;
+- no batch size changes any kept row, however the heap mixes up the ingest times;
 - actions that differ only in chamber, no chamber included, are different ones;
 - a Maryland row folds only where the stored rows show a feed's snapshot: at a
   time with seconds or fractions at which a Maryland bill holds its passage, that
@@ -29,14 +30,17 @@ They check that:
   schemas;
 - after the swap, the table's columns, constraints, indexes, policies and grants
   match what it held before prepare, plus the event key;
-- prepare and swap refuse a column the copy doesn't write, and swap compares
-  columns by position among live ones, past a dropped column;
+- the new table takes over the old one's column grants, comments, options and
+  policies, and prepare refuses at once what it doesn't carry over, such as a
+  trigger, a publication or a column the copy doesn't write;
+- a read that a row-level security policy would filter fails;
+- swap compares columns by position among live ones, past a dropped column;
 - swap refuses a new table or an old table that doesn't match, naming the problem,
   including a grant that changes while it checks;
 - swap-back and abort return the original table, row for row, once its unique
   index is back;
-- finish takes the id prepare returned, so a retried finish can't end a later
-  cleanup;
+- swap-back, abort and finish take the id prepare returned, so none of them,
+  run again, can undo or end a later cleanup;
 - abort and finish, which also lock bills.bills, give up behind a long read and
   change nothing, and a later try lifts the write block;
 - a sync through real PostgREST after the swap adds nothing, and one after an
@@ -138,9 +142,15 @@ class Cleanup:
     connection: driver.Psql
 
     def step(self, step: str, **options):
-        if step == "finish" and "cleanup" not in options:
-            options["cleanup"] = self.step("status")["cleanup"]
+        if step in driver.STEPS_BY_ID:
+            options.setdefault("cleanup", self.step("status")["cleanup"])
         return driver.run_step(self.connection, step, say=lambda _: None, **options)
+
+    def call(self, step: str) -> str:
+        """The SQL call the driver makes for a step that changes the state."""
+        name = {"build": "build_next", "swap-back": "swap_back"}.get(step, step)
+        cleanup = f"'{self.step('status')['cleanup']}'" if step in driver.STEPS_BY_ID else ""
+        return f"bill_action_cleanup.{name}({cleanup})"
 
     def through_build(self, **options) -> None:
         self.step("install")
@@ -337,20 +347,18 @@ def _snapshots(copies: list[Copy]) -> set[tuple]:
             if moment in feed_times and not dated and (text == PASSED or others[bill, moment] == 1)}
 
 
-def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pages: int) -> list[dict]:
+def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]]) -> list[dict]:
     """What the kept rows should hold, worked out without any SQL.
 
-    A kept row's id comes from one of its copies, so "ids" lists them. "places"
-    gives each copy's heap page and item, and "pages" the copy's batch size. An
-    action is one moment and text in one chamber. It takes its metadata from the
-    copy in the last batch that holds one, and within that batch from the latest
-    ingest, then the later heap place.
+    "places" gives each copy's heap page and item. An action is one moment and
+    text in one chamber. It keeps the id of its first copy in the heap, and the
+    metadata of its latest: the latest ingest, then the later heap place.
 
     A stored u1 row goes by its text unless another copy shares its exact time
     and text, in whatever chamber. Maryland snapshots fold into a stored u1 row
     of their text and keep its metadata; otherwise they take the metadata of
-    their action at its latest time, in the chamber first stored last. Either way
-    the row takes the earliest date.
+    their action at its latest time, in the chamber first stored last, and that
+    action's id. Either way the row takes the earliest date.
     """
     exact = Counter((copy.bill, action_instant(copy.occurred), copy.text) for copy in copies)
     events: dict[tuple, dict] = {}
@@ -361,15 +369,17 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
         key = ((copy.bill, None, copy.text, None) if stored_undated
                else (copy.bill, moment, copy.text, copy.chamber))
         stored = FIRST_REFRESH + timedelta(hours=copy.hours_in)
-        rank = (page // pages, stored, page, item)
+        rank = (stored, page, item)
         known = events.get(key)
         metadata = {
             "chamber": copy.chamber,
             "normalized_status": copy.status,
             "source_url": f"{copy.url}{PADDING}" if copy.url else None,
         } if known is None or rank > known["rank"] else {c: known[c] for c in METADATA}
+        first = known is None or (page, item) < known["first"]
         events[key] = {
-            "ids": {*(known["ids"] if known else ()), row_id},
+            "id": row_id if first else known["id"],
+            "first": (page, item) if first else known["first"],
             "occurred_at": moment,
             "ingested_at": min(stored, known["ingested_at"]) if known else stored,
             "rank": max(rank, known["rank"]) if known else rank,
@@ -394,7 +404,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
         key = (bill, text) if undated else (bill, moment, text, chamber)
         known = kept.get(key)
         kept[key] = {
-            "ids": {*(known["ids"] if known else ()), *event["ids"]},
+            "id": (known or event)["id"],
             "bill_id": bill,
             "action_text": text,
             "occurred_at": min(moment, known["occurred_at"]) if known else moment,
@@ -403,7 +413,7 @@ def _model(copies: list[Copy], ids: list[str], places: list[tuple[int, int]], pa
             "fingerprint": _undated(text) if undated else _dated(moment, text, chamber),
         }
     return sorted(
-        ({k: row[k] for k in ("ids", "bill_id", "action_text", "occurred_at", "ingested_at", *METADATA,
+        ({k: row[k] for k in ("id", "bill_id", "action_text", "occurred_at", "ingested_at", *METADATA,
                               "fingerprint")} for row in kept.values()),
         key=_reading_order,
     )
@@ -426,14 +436,9 @@ def _parsed(rows: list[dict]) -> list[dict]:
 
 
 def _assert_matches_the_model(
-    cleanup: Cleanup, copies: list[Copy], ids: list[str], places: list[tuple[int, int]], *, pages: int = 1000,
+    cleanup: Cleanup, copies: list[Copy], ids: list[str], places: list[tuple[int, int]],
 ) -> None:
-    """pages is the copy's batch size; 1000 is the driver's default."""
-    found, expected = _parsed(cleanup.actions()), _model(copies, ids, places, pages)
-    for row, model in zip(found, expected, strict=False):
-        assert row["id"] in model["ids"]
-    without_ids = [{k: v for k, v in row.items() if k != "id"} for row in found]
-    assert without_ids == [{k: v for k, v in row.items() if k != "ids"} for row in expected]
+    assert _parsed(cleanup.actions()) == _model(copies, ids, places)
 
 
 def _catalog(database: Database) -> dict:
@@ -455,7 +460,14 @@ def _catalog(database: Database) -> dict:
                         where p.schemaname = 'bills' and p.tablename = 'bill_actions'),
           'acl', (select jsonb_agg(item::text order by item::text)
                     from pg_class c, unnest(c.relacl) as item where c.oid = 'bills.bill_actions'::regclass),
-          'security', (select jsonb_build_array(relrowsecurity, relforcerowsecurity, reloptions)
+          'column_acl', (select jsonb_object_agg(attname, attacl::text) from pg_attribute
+                          where attrelid = 'bills.bill_actions'::regclass and attacl is not null),
+          'comments', (select jsonb_agg(jsonb_build_array(a.attname, d.description) order by d.objsubid)
+                         from pg_description d
+                         left join pg_attribute a on a.attrelid = d.objoid and a.attnum = d.objsubid
+                        where d.objoid = 'bills.bill_actions'::regclass),
+          'security', (select jsonb_build_array(relrowsecurity, relforcerowsecurity, reloptions, relowner::regrole,
+                                                relreplident)
                          from pg_class where oid = 'bills.bill_actions'::regclass),
           'triggers', (select coalesce(jsonb_agg(tgname order by tgname), '[]') from pg_trigger
                         where tgrelid = 'bills.bill_actions'::regclass and not tgisinternal)
@@ -675,7 +687,7 @@ COINCIDES = [
 # a copy that has no chamber and an undated row there too: each stays apart. At a
 # snapshot time the chambers of one text still fold into its one undated row.
 CHAMBERS = [
-    *[Copy(OTHER, DAYS[0], "Passed", hours_in=run, chamber=chamber, url=f"https://example.test/{run}")
+    *[Copy(OTHER, DAYS[0], "Passed", hours_in=run, chamber=chamber, url=f"https://example.test/{run}/{chamber}")
       for run in range(2) for chamber in ("upper", None, "lower")],
     Copy(OTHER, DAYS[1], "Passed", hours_in=1, chamber="upper"),
     Copy(OTHER, DAYS[1], "Passed", hours_in=2, chamber="lower", fingerprint=_undated("Passed")),
@@ -728,24 +740,23 @@ def test_the_kept_rows_match_the_model(
         problems = cleanup.step("problems")
         cleanup.step("swap")
 
-        _assert_matches_the_model(cleanup, copies, ids, places, pages=pages)
+        _assert_matches_the_model(cleanup, copies, ids, places)
         assert problems == []
         assert status["rows_read"] == status["rows_verified"] == len(copies)
         assert status["rows_missing"] == 0
-        assert status["rows_kept"] == len(_model(copies, ids, places, pages))
+        assert status["rows_kept"] == len(_model(copies, ids, places))
 
 
 @pytest.mark.parametrize("pages", [2, 3])
 def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
     # Refreshes of 16 padded rows, at least three, and more until the rows span
     # more than two batches and every action has copies in several, however
-    # many rows the server's pages hold. Later refreshes hold earlier ingest
-    # times, so the last batch, and not the latest ingest, has to decide the
-    # metadata.
+    # many rows the server's pages hold. The second refresh holds the latest
+    # ingest, so neither the first batch nor the last can decide the metadata.
     copies, ids = [], []
     for refresh in range(200):
         batch = [
-            Copy(bill, moment, PASSED, hours_in=2 - refresh,
+            Copy(bill, moment, PASSED, hours_in=5 if refresh == 1 else -refresh,
                  url=f"https://example.test/{refresh}")
             for moment in (DAYS[0], DAYS[1], STAMPS[0], STAMPS[1])
             for bill in (*MARYLAND_BILLS, OTHER)
@@ -773,7 +784,7 @@ def test_batches_of_a_few_pages_match_the_model(old_table, pages) -> None:
     expected = -(-heap_pages // pages)
     assert expected > 2
     assert walked == f"{expected} {expected}"
-    _assert_matches_the_model(old_table, copies, ids, places, pages=pages)
+    _assert_matches_the_model(old_table, copies, ids, places)
 
 
 @pytest.mark.parametrize("pages", [1, 1000])
@@ -870,7 +881,7 @@ def test_maryland_stamps_collapse_and_real_dates_stay(old_table) -> None:
     status = old_table.step("status")
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids, places, pages=1)
+    _assert_matches_the_model(old_table, copies, ids, places)
     assert status["snapshot_times"] == status["snapshot_times_done"] == 4
     assert status["snapshot_rows_removed"] == 7
     rows = _parsed(old_table.actions())
@@ -919,7 +930,8 @@ def test_build_resumes_partway_through_the_snapshot_times(old_table) -> None:
 
     pieces = [old_table.connection.run("select bill_action_cleanup.build_next()") for _ in range(5)]
     assert pieces[:3] == ["bill_actions_pkey", "idx_actions_bill_occurred", "snapshot_times"]
-    assert pieces[3].startswith("snapshot ") and pieces[4].startswith("snapshot ")
+    for left, piece in zip((3, 2), pieces[3:]):
+        assert re.fullmatch(rf"snapshot \S+ \S+, {left} left", piece)
     assert old_table.step("problems") != []
     old_table.step("build")
     old_table.step("verify")
@@ -1018,7 +1030,7 @@ def test_a_parser_dated_event_at_a_snapshot_time_keeps_its_time(old_table, pages
     old_table.step("swap")
 
     assert status["snapshot_times"] == 2 and status["rows_missing"] == 0
-    _assert_matches_the_model(old_table, MIXED, ids, places, pages=pages)
+    _assert_matches_the_model(old_table, MIXED, ids, places)
     rows = _parsed(old_table.actions())
     [amended] = [row for row in rows if (row["bill_id"], row["action_text"]) == (MARYLAND, "Amended")]
     assert (amended["occurred_at"], amended["fingerprint"]) == (STAMPS[0], _dated(STAMPS[0], "Amended"))
@@ -1036,7 +1048,7 @@ def test_a_passage_its_parser_dated_shows_no_feed_time(old_table, pages) -> None
     assert old_table.step("status")["snapshot_times"] == 0
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, DATED_PASSAGES, ids, places, pages=pages)
+    _assert_matches_the_model(old_table, DATED_PASSAGES, ids, places)
     assert Counter((row["bill_id"], row["action_text"]) for row in old_table.actions()) == {
         (MARYLAND, PASSED): 2, (MARYLAND_B, "Signed"): 2}
 
@@ -1091,7 +1103,7 @@ def test_a_corrected_jurisdiction_changes_nothing_once_prepare_has_run(old_table
         else:
             old_table.step(step)
 
-    _assert_matches_the_model(old_table, copies, ids, places, pages=half)
+    _assert_matches_the_model(old_table, copies, ids, places)
     assert Counter(row["action_text"] for row in old_table.actions())["Signed"] == statuses
 
 
@@ -1181,21 +1193,6 @@ def test_install_resumes_a_cleanup_prepared_under_the_same_rules(old_table) -> N
     old_table.step("swap")
 
 
-def test_the_latest_ingest_wins_within_a_batch_even_when_the_heap_disagrees(old_table) -> None:
-    _store(old_table.database, [
-        Copy(OTHER, DAYS[0], "Introduced", hours_in=5, url="https://example.test/latest"),
-        Copy(OTHER, DAYS[0], "Introduced", hours_in=1, url="https://example.test/older"),
-    ])
-
-    old_table.through_verify()
-    old_table.step("swap")
-
-    rows = _parsed(old_table.actions())
-    assert len(rows) == 1
-    assert rows[0]["source_url"].startswith("https://example.test/latest")
-    assert rows[0]["ingested_at"] == FIRST_REFRESH + timedelta(hours=1)
-
-
 def _pages_holding(database: Database, text: str) -> set[str]:
     return set(database.run(f"""
         select distinct (ctid::text::point)[0]::bigint from bills.bill_actions
@@ -1209,47 +1206,77 @@ FILLER = [
 ]
 
 
-def test_a_later_batch_brings_the_kept_row_up_to_date(old_table) -> None:
+def test_the_latest_copy_can_change_or_clear_a_field(old_table) -> None:
     _store(old_table.database, [
         Copy(OTHER, DAYS[0], "Introduced", hours_in=0, status="introduced", url="https://example.test/first"),
         Copy(OTHER, DAYS[0], "Referred", hours_in=0, status="introduced", url="https://example.test/first"),
         *FILLER,
         Copy(OTHER, DAYS[0], "Introduced", hours_in=2, status="signed", url="https://example.test/last"),
-        # A later copy can also clear a field.
         Copy(OTHER, DAYS[0], "Referred", hours_in=2, url="https://example.test/last"),
     ])
     assert len(_pages_holding(old_table.database, "Introduced")) == 2
     assert len(_pages_holding(old_table.database, "Referred")) == 2
 
     old_table.through_verify(pages=1)
-    changed = old_table.step("status")["rows_changed"]
+    contested = old_table.step("status")["contested"]
     old_table.step("swap")
 
     rows = {row["action_text"]: row for row in _parsed(old_table.actions())}
-    assert changed == 2
+    assert contested == 2
     assert rows["Introduced"]["normalized_status"] == "signed"
     assert rows["Introduced"]["source_url"].startswith("https://example.test/last")
     assert rows["Referred"]["normalized_status"] is None
     assert rows["Introduced"]["ingested_at"] == FIRST_REFRESH
 
 
-def test_between_batches_the_last_page_decides_even_over_a_later_ingest(old_table) -> None:
-    """Intended. A batch can't tell which ingest time the kept row's fields came from,
-    and tracking it would add a write for nearly every row of the old table. These
-    fields rarely differ, and the next scrape writes over them whichever copy won."""
-    _store(old_table.database, [
-        Copy(OTHER, DAYS[0], "Introduced", hours_in=5, url="https://example.test/latest-ingest"),
-        *FILLER,
-        Copy(OTHER, DAYS[0], "Introduced", hours_in=1, url="https://example.test/last-page"),
-    ])
-    assert len(_pages_holding(old_table.database, "Introduced")) == 2
+@pytest.mark.parametrize("pages", [1, 2, 1000])
+@pytest.mark.parametrize("ingests", [(5, 1, 3), (1, 5, 3), (3, 1, 5), (5, 5, 1), (1, 5, 5)],
+                         ids=lambda hours: "-".join(map(str, hours)))
+def test_the_latest_ingest_decides_whatever_the_batch_size(old_table, ingests, pages) -> None:
+    """One action in three heap pages, out of ingest order. Two copies tie on the
+    latest ingest in the last cases, and then the later place decides. Another
+    text and another chamber at that moment have copies later than all of them."""
+    copies = [copy for hours, url in zip(ingests, "abc")
+              for copy in (Copy(OTHER, DAYS[0], "Introduced", hours_in=hours, url=f"https://example.test/{url}"),
+                           *FILLER)]
+    copies += [Copy(OTHER, DAYS[0], "Referred", hours_in=9, url="https://example.test/another-text"),
+               Copy(OTHER, DAYS[0], "Introduced", hours_in=9, chamber="upper", url="https://example.test/upper")]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    assert len({page for copy, (page, _) in zip(copies, places)
+                if (copy.text, copy.chamber) == ("Introduced", None)}) == 3
 
-    old_table.through_verify(pages=1)
+    old_table.through_verify(pages=pages)
     old_table.step("swap")
 
-    row = next(row for row in _parsed(old_table.actions()) if row["action_text"] == "Introduced")
-    assert row["source_url"].startswith("https://example.test/last-page")
-    assert row["ingested_at"] == FIRST_REFRESH + timedelta(hours=1)
+    _assert_matches_the_model(old_table, copies, ids, places)
+    [row] = [row for row in _parsed(old_table.actions())
+             if (row["action_text"], row["chamber"]) == ("Introduced", None)]
+    latest = max(range(3), key=lambda copy: (ingests[copy], copy))
+    assert row["source_url"] == f"https://example.test/{'abc'[latest]}{PADDING}"
+    assert row["id"] == ids[0]
+    assert row["ingested_at"] == FIRST_REFRESH + timedelta(hours=min(ingests))
+
+
+def test_build_settles_a_hundred_contested_actions_per_call_and_resumes(old_table) -> None:
+    copies = [Copy(OTHER, DAYS[0], f"Action {n}", hours_in=1 - run, status=status)
+              for run, status in enumerate((None, "signed")) for n in range(150)]
+    ids = _store(old_table.database, copies)
+    places = _places(old_table.database, ids)
+    old_table.step("install")
+    old_table.step("prepare")
+    # The two runs in a batch each, so that every action is contested.
+    second = min(page for page, _ in places[150:])
+    old_table.step("copy", pages=1)
+    assert second > 0 and old_table.step("status")["contested"] == 150
+
+    pieces = [old_table.connection.run("select bill_action_cleanup.build_next()") for _ in range(3)]
+    assert pieces == ["bill_actions_pkey", "idx_actions_bill_occurred", "fields of 100 actions, 50 left"]
+    for step in ("build", "verify", "swap"):
+        old_table.step(step)
+
+    _assert_matches_the_model(old_table, copies, ids, places)
+    assert {row["normalized_status"] for row in old_table.actions()} == {None}
 
 
 def test_every_scheme_the_sync_writes_lands_in_the_new_table(old_table) -> None:
@@ -1293,7 +1320,7 @@ def test_a_stop_at_any_batch_loses_nothing(old_table) -> None:
     old_table.step("verify", pages=2)
     old_table.step("swap")
 
-    _assert_matches_the_model(old_table, copies, ids, places, pages=1)
+    _assert_matches_the_model(old_table, copies, ids, places)
 
 
 def test_a_failing_batch_retries_from_the_ledger(old_table, monkeypatch) -> None:
@@ -1361,10 +1388,9 @@ def test_the_steps_refuse_to_run_out_of_order(old_table) -> None:
     ]:
         with pytest.raises(RuntimeError, match=message):
             old_table.step(early_step)
-    with pytest.raises(RuntimeError, match="no cleanup has id"):
-        old_table.step("finish", cleanup="00000000-0000-4000-8000-000000000000")
-    with pytest.raises(RuntimeError, match="swap has not run"):
-        old_table.step("swap-back")
+    for early_step in ("finish", "swap-back"):
+        with pytest.raises(RuntimeError, match="no cleanup has id"):
+            old_table.step(early_step, cleanup="00000000-0000-4000-8000-000000000000")
 
     old_table.step("prepare")
     with pytest.raises(RuntimeError, match="prepare already ran"):
@@ -1582,8 +1608,7 @@ def test_no_api_role_reaches_the_cleanup(old_table, role) -> None:
         "select * from bill_action_cleanup.bill_actions",
         "select bill_action_cleanup.status()",
         "select bill_action_cleanup.swap()",
-        "select bill_action_cleanup.abort()",
-        "select bill_action_cleanup.finish('00000000-0000-4000-8000-000000000000')",
+        *(f"select {old_table.call(step)}" for step in driver.STEPS_BY_ID),
         "select * from bill_action_cleanup_old.bill_actions",
     ]:
         with pytest.raises(PsqlError, match="permission denied for schema"):
@@ -1620,9 +1645,27 @@ def test_the_api_reads_the_same_actions_through_every_step(old_table, role) -> N
 WRITE_BLOCK = ["bill_actions_frozen", "bill_actions_frozen_truncate"]
 
 
-def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table) -> None:
+# What production's table lacks, but a table could have, and prepare carries over.
+CARRIED = """
+    grant update (source_url), select (chamber) on bills.bill_actions to authenticated;
+    grant insert (action_text) on bills.bill_actions to service_role;
+    comment on table bills.bill_actions is 'What happened to a bill, and when: it''s a log';
+    comment on column bills.bill_actions.chamber is 'The chamber that acted';
+    alter table bills.bill_actions set (fillfactor = 90, autovacuum_vacuum_scale_factor = 0.05);
+    create policy "Staff add rows" on bills.bill_actions as restrictive for insert to authenticated
+      with check (action_text <> '');
+    create policy "Staff fix rows" on bills.bill_actions for update to authenticated
+      using (chamber is null) with check (chamber is not null);
+"""
+
+
+@pytest.mark.parametrize("extras", [None, CARRIED], ids=["as-migrated", "with-extras"])
+def test_the_swap_leaves_the_table_as_it_was_plus_the_event_key(old_table, extras) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    if extras:
+        old_table.database.run(extras)
     before = _catalog(old_table.database)
+    assert (before["column_acl"] is None, before["comments"] is None) == ((False, False) if extras else (True, True))
 
     old_table.through_verify()
     old_table.step("swap")
@@ -1657,13 +1700,40 @@ def test_the_event_key_refuses_a_second_copy_of_an_action_and_takes_each_chamber
     assert Counter(row["chamber"] for row in old_table.actions()) == {None: 1, "lower": 1, "upper": 1}
 
 
-# --- What stops the swap -------------------------------------------------------
+# --- What stops prepare and the swap -------------------------------------------
 
 
 NEW = "bill_action_cleanup.bill_actions"
 # Skips the write block that build adds, to stage damage the block would stop.
 PAST_THE_BLOCK = "set session_replication_role = replica;"
+# What would stay behind on the old table, and the words for it.
+LEFT_BEHIND = {
+    "a trigger": (
+        "create function bills.stray() returns trigger language plpgsql as 'begin return null; end';"
+        " create trigger stray after insert on bills.bill_actions for each row execute function bills.stray()",
+        "the new table lacks the old one's trigger stray",
+    ),
+    "a rule": ("create rule stray as on insert to bills.bill_actions do also nothing",
+               "the new table lacks the old one's rule stray"),
+    "a publication": ("create publication stray for table bills.bill_actions",
+                      "the new table lacks the old one's publication stray"),
+    "statistics": ("create statistics bills.stray on bill_id, chamber from bills.bill_actions",
+                   "the new table lacks the old one's statistics stray"),
+    "a replica identity": ("alter table bills.bill_actions replica identity full",
+                           "the new table lacks the old one's replica identity f"),
+    "row-level security forced on the owner": ("alter table bills.bill_actions force row level security",
+                                               "row-level security or storage options differ"),
+}
 BREAKS = {
+    **LEFT_BEHIND,
+    "a column grant on the old table": ("grant update (source_url) on bills.bill_actions to anon", "grants differ"),
+    "a column grant on the new table": (f"grant update (source_url) on {NEW} to anon", "grants differ"),
+    "a comment on the old table": ("comment on table bills.bill_actions is 'It''s new'",
+                                   "the new table lacks the old one's comment on the table 'It''s new'"),
+    "a comment on an old column": ("comment on column bills.bill_actions.chamber is 'New'",
+                                   "the new table lacks the old one's comment on column chamber 'New'"),
+    "a comment on the new table": (f"comment on table {NEW} is 'New'",
+                                   "only the new table has comment on the table 'New'"),
     "a missing grant": (f"revoke select on {NEW} from anon", "grants differ"),
     "an extra grant": (f"grant insert on {NEW} to anon", "grants differ"),
     "a missing policy": (f'drop policy "Public read" on {NEW}', "policies differ"),
@@ -1730,6 +1800,11 @@ BREAKS = {
     "a snapshot time build never collapsed": (
         "insert into bill_action_cleanup.snapshot_times (occurred_at) values (now())",
         "build left Maryland snapshot times uncollapsed",
+    ),
+    "actions build never settled": (
+        "insert into bill_action_cleanup.contested (bill_id, fingerprint)"
+        " select bill_id, fingerprint from bill_action_cleanup.bill_actions",
+        "build left actions whose copies disagree unsettled",
     ),
     "a missing row found by verify": (
         "update bill_action_cleanup.verified set rows_missing = 1",
@@ -1827,16 +1902,67 @@ def test_prepare_refuses_a_column_the_copy_does_not_write(old_table, column) -> 
     assert _rows_exactly(old_table.database) == rows
 
 
-GRANT_WHILE_SWAPPING = "grant references on bills.bill_actions to anon"
+UNCOPIED = {
+    **LEFT_BEHIND,
+    "a grant to everyone": ("grant select on bills.bill_actions to public", "grants differ"),
+    "a column grant to everyone": ("grant select (chamber) on bills.bill_actions to public", "grants differ"),
+    "a grant that can be passed on": ("grant select on bills.bill_actions to anon with grant option", "grants differ"),
+}
 
 
-def test_swap_refuses_a_grant_committed_while_it_checks(old_table) -> None:
+@pytest.mark.parametrize("name", UNCOPIED)
+def test_prepare_refuses_what_it_does_not_carry_over(old_table, name) -> None:
+    """The swap would refuse it too, but only hours later, once the copy is done."""
+    statement, message = UNCOPIED[name]
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    old_table.database.run(statement)
+    old_table.step("install")
+    catalog, rows = _catalog(old_table.database), _rows_exactly(old_table.database)
+
+    with pytest.raises(RuntimeError, match=re.escape(message)) as refused:
+        old_table.step("prepare")
+
+    assert "not preparing: " in str(refused.value)
+    assert old_table.step("status")["prepared"] is False
+    assert _catalog(old_table.database) == catalog
+    assert _rows_exactly(old_table.database) == rows
+
+
+def test_prepare_refuses_to_run_as_another_role_than_the_owner(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
+    superuser = driver.Psql(old_table.database.url)
+    driver.run_step(superuser, "install", say=lambda _: None)
+
+    with pytest.raises(RuntimeError, match=f"the new table lacks the old one's owner {OWNER}"):
+        driver.run_step(superuser, "prepare", say=lambda _: None)
+
+
+@pytest.mark.parametrize("step", ["copy", "build", "verify"])
+def test_a_policy_that_hides_rows_stops_the_steps_that_read_them(old_table, step) -> None:
+    """Forced after prepare, a policy would hide every row from the owner. The
+    copy and verify would read none, agree, and let an empty table go in."""
+    _store(old_table.database, [
+        Copy(OTHER, DAYS[0], "Introduced", hours_in=run, status=status, url="https://example.test/a")
+        for run, status in enumerate(("introduced", "signed")) for _ in range(8)])
+    for earlier in ("install", "prepare", "copy", "build")[:{"copy": 2, "build": 3, "verify": 4}[step]]:
+        old_table.step(earlier, **({"pages": 1} if earlier == "copy" else {}))
+    if step == "build":
+        assert old_table.step("status")["contested"] == 1
+    old_table.database.run("alter table bills.bill_actions force row level security")
+
+    with pytest.raises(RuntimeError, match="would be affected by row-level security policy"):
+        old_table.step(step, **({} if step == "build" else {"retries": 1}))
+
+
+@pytest.mark.parametrize("columns", ["", " (action_text)"], ids=["table", "column"])
+def test_swap_refuses_a_grant_committed_while_it_checks(old_table, columns) -> None:
     """A grant takes no lock on the table, so it can commit after swap's checks
     read the catalog. A reader holds the moves back while one does, so only the
     check after the moves can see it."""
+    grant = f"grant references{columns} on bills.bill_actions to anon"
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.through_verify()
-    acl = _catalog(old_table.database)["acl"]
+    before = _catalog(old_table.database)
     # swap gives up after 2 s on a lock, so an attempt that runs out of time,
     # before or after the grant, runs again. The reader holds the moves until
     # the grant has committed.
@@ -1848,22 +1974,24 @@ def test_swap_refuses_a_grant_committed_while_it_checks(old_table) -> None:
             assert reader.ask("begin; select count(*) from bills.bill_actions;") == "1"
             swap.send(f"set role {OWNER}; select bill_action_cleanup.swap();")
             if _waits_for(granter, swap, pid, "bills.bill_actions", "AccessExclusiveLock"):
-                assert granter.ask(f"{GRANT_WHILE_SWAPPING}; select 'granted';") == "granted"
+                assert granter.ask(f"{grant}; select 'granted';") == "granted"
                 granted = True
             assert reader.ask("commit; select 'released';") == "released"
             code, errors = swap.finish()
         if "lock timeout" not in errors:
             break
         if granted:
-            old_table.database.run("revoke references on bills.bill_actions from anon")
+            old_table.database.run(f"revoke references{columns} on bills.bill_actions from anon")
 
     assert code != 0 and "not swapping: grants differ: one changed while swap checked" in errors, errors
     assert old_table.database.run("select to_regclass('bill_action_cleanup_old.bill_actions')") == ""
-    assert _catalog(old_table.database)["acl"] != acl
+    granted = _catalog(old_table.database)
+    assert (granted["acl"], granted["column_acl"]) != (before["acl"], before["column_acl"])
     # Granting the same on the new table lets the swap go ahead, keeping it.
-    old_table.database.run(GRANT_WHILE_SWAPPING.replace("bills.bill_actions", NEW))
+    old_table.database.run(grant.replace("bills.bill_actions", NEW))
     old_table.step("swap")
-    assert any(item.startswith("anon=rx/") for item in _catalog(old_table.database)["acl"])
+    after = _catalog(old_table.database)
+    assert (after["acl"], after["column_acl"]) == (granted["acl"], granted["column_acl"])
 
 
 def _leave_dead_pages(database: Database) -> None:
@@ -1876,8 +2004,9 @@ def _leave_dead_pages(database: Database) -> None:
 
 def _vacuum(database: Database, how: str) -> None:
     database.run(f"vacuum ({how}) bills.bill_actions")
-    # The swap compares the two tables' options.
-    database.run("alter table bills.bill_actions reset (autovacuum_enabled)")
+    # The swap compares the two tables' options, and prepare may have copied this one.
+    for table in ("bills.bill_actions", NEW):
+        database.run(f"alter table if exists {table} reset (autovacuum_enabled)")
 
 
 @pytest.mark.parametrize("before", ["copy", "build", "verify", "swap"])
@@ -2052,7 +2181,8 @@ def test_abort_returns_the_old_table(old_table) -> None:
     assert old_table.step("status")["prepared"] is False
 
 
-WORKING_TABLES = ("state", "copied", "verified", "maryland_bills", "maryland_events", "snapshot_times")
+WORKING_TABLES = ("state", "copied", "verified", "contested", "maryland_bills", "maryland_events",
+                  "snapshot_times")
 
 
 def _filled_working_tables(database: Database) -> set[str]:
@@ -2061,11 +2191,12 @@ def _filled_working_tables(database: Database) -> set[str]:
 
 
 def test_the_cleanup_can_run_again_after_an_abort(old_table) -> None:
-    copies = [*(Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(5)),
+    copies = [*(Copy(OTHER, DAYS[0], "Introduced", hours_in=run, url=f"https://example.test/{run}")
+                for run in range(8)),
               *_feed(STAMPS[0], PASSED), *_feed(STAMPS[1], PASSED, hours_in=1)]
     ids = _store(old_table.database, copies)
     places = _places(old_table.database, ids)
-    old_table.through_verify()
+    old_table.through_verify(pages=1)
     assert _filled_working_tables(old_table.database) == {*WORKING_TABLES}
     old_table.step("abort")
     assert _filled_working_tables(old_table.database) == set()
@@ -2087,6 +2218,7 @@ def test_prepare_starts_from_empty_working_tables(old_table) -> None:
     old_table.database.run(f"""
         insert into bill_action_cleanup.copied values (0, 1000, 2, 1, 1, 0, 0, 0);
         insert into bill_action_cleanup.verified values (0, 1000, 2, 0);
+        insert into bill_action_cleanup.contested values ('{OTHER}', '{_dated(STAMPS[0], "Introduced")}');
         insert into bill_action_cleanup.maryland_bills values ('{OTHER}');
         insert into bill_action_cleanup.maryland_events values
           ('{STAMPS[0].isoformat()}', '{OTHER}', 'Introduced', false), ('{STAMPS[1].isoformat()}', '{OTHER}', '{PASSED}', false);
@@ -2101,6 +2233,33 @@ def test_prepare_starts_from_empty_working_tables(old_table) -> None:
         old_table.step(step)
 
     _assert_matches_the_model(old_table, copies, ids, places)
+
+
+def test_an_abort_sent_again_changes_nothing_and_cannot_end_the_next_cleanup(old_table) -> None:
+    _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced", hours_in=run) for run in range(2)])
+    old_table.through_verify()
+    first = old_table.step("status")["cleanup"]
+    assert old_table.step("abort")["fingerprint_key_needs_rebuild"] is True
+    catalog = _catalog(old_table.database)
+
+    # Its reply was lost: it still says what to rebuild.
+    assert old_table.step("abort", cleanup=first)["fingerprint_key_needs_rebuild"] is True
+    assert _catalog(old_table.database) == catalog
+    _rebuild_the_unique_index(old_table.database)
+    assert old_table.step("abort", cleanup=first)["fingerprint_key_needs_rebuild"] is False
+
+    # The next cleanup, before its swap and after its swap-back.
+    old_table.through_verify()
+    second = old_table.step("status")
+    assert second["cleanup"] != first
+    with pytest.raises(RuntimeError, match=f"not aborting: no cleanup has id {first}"):
+        old_table.step("abort", cleanup=first)
+    assert old_table.step("status") == second
+    old_table.step("swap")
+    with pytest.raises(RuntimeError, match=f"not swapping back: no cleanup has id {first}"):
+        old_table.step("swap-back", cleanup=first)
+    assert old_table.step("status")["swapped"] is True
+    assert _catalog(old_table.database)["triggers"] == WRITE_BLOCK
 
 
 def test_swap_back_and_abort_return_the_old_table(old_table) -> None:
@@ -2161,7 +2320,7 @@ def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) 
     first = old_table.step("swap-back")
 
     said: list[str] = []
-    again = driver.run_step(old_table.connection, "swap-back", say=said.append)
+    again = driver.run_step(old_table.connection, "swap-back", cleanup=first["cleanup"], say=said.append)
 
     assert again == first and again["rolled_back"] is True and again["swapped"] is False
     assert any(driver.REBUILD_UNIQUE_INDEX.strip() in line for line in said)
@@ -2176,8 +2335,9 @@ def test_a_second_swap_back_reports_the_first_and_prints_the_rebuild(old_table) 
 STRICTER = pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
 # Every function that changes anything.
 CHANGES = (
-    "prepare()", "copy_batch(0, 1)", "build_next()", "collapse_snapshot(now())", "verify_batch(0, 1)",
-    "swap()", "swap_back()", "abort()", "finish('00000000-0000-4000-8000-000000000000')",
+    "prepare()", "copy_batch(0, 1)", "build_next()", "settle_fields(1)", "collapse_snapshot(now())",
+    "verify_batch(0, 1)", "swap()",
+    *(f"{step}('00000000-0000-4000-8000-000000000000')" for step in ("swap_back", "abort", "finish")),
 )
 
 
@@ -2199,6 +2359,7 @@ def test_every_step_refuses_a_stricter_isolation_before_it_reads_or_locks(old_ta
             begin;
             lock table bill_action_cleanup.state, bill_action_cleanup.copied, bill_action_cleanup.verified,
               bill_action_cleanup.snapshot_times, bill_action_cleanup.maryland_events,
+              bill_action_cleanup.contested,
               bill_action_cleanup.maryland_bills,
               bill_action_cleanup.bill_actions, bills.bill_actions
               in access exclusive mode;
@@ -2338,9 +2499,7 @@ def test_a_step_that_changes_the_state_waits_for_a_running_batch_first(old_table
     before = ["install", "prepare", "copy", "build", "verify", "swap"]
     for earlier in before[:{"build": 3, "swap": 5, "abort": 5}.get(step, 6)]:
         old_table.step(earlier)
-    status = old_table.step("status")
-    call = {"build": "build_next()", "swap": "swap()", "swap-back": "swap_back()", "abort": "abort()",
-            "finish": f"finish('{status['cleanup']}')"}[step]
+    status, call = old_table.step("status"), old_table.call(step)
 
     # A step gives up after 2 s on a lock, so an attempt that runs out of time
     # runs again.
@@ -2351,7 +2510,7 @@ def test_a_step_that_changes_the_state_waits_for_a_running_batch_first(old_table
             pid = stepping.ask("select pg_backend_pid();")
             assert batch.ask(
                 "begin; lock table bill_action_cleanup.state in row share mode; select 'locked';") == "locked"
-            stepping.send(f"set role {OWNER}; select bill_action_cleanup.{call} is not null;")
+            stepping.send(f"set role {OWNER}; select {call} is not null;")
             if _waits_for(watcher, stepping, pid, "bill_action_cleanup.state", "ExclusiveLock"):
                 tables_held = watcher.ask(
                     f"select count(*) from pg_locks join pg_class c on c.oid = relation"
@@ -2394,18 +2553,26 @@ def test_swap_holds_both_tables_from_its_checks_until_it_moves_them(old_table) -
     assert old_table.step("status")["swapped"] is True
 
 
-def test_prepare_prints_the_id_finish_takes(old_table) -> None:
+def test_prepare_prints_the_id_the_last_steps_take(old_table) -> None:
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced")])
     old_table.step("install")
     said: list[str] = []
     driver.run_step(old_table.connection, "prepare", say=said.append)
     printed = [m.group(1) for line in said if (m := re.search(r"cleanup id ([0-9a-f-]{36})", line))]
     assert printed == [old_table.step("status")["cleanup"]]
-    for wrong in ["null", "'00000000-0000-4000-8000-000000000000'"]:
-        with pytest.raises(RuntimeError, match="no cleanup has id"):
-            old_table.connection.call(f"select bill_action_cleanup.finish({wrong})")
-    with pytest.raises(RuntimeError, match="swap has not run"):
-        old_table.step("finish", cleanup=printed[0])
+    before = old_table.step("status"), _catalog(old_table.database)
+    for step in ("swap-back", "abort", "finish"):
+        with pytest.raises(ValueError, match=f"{step} needs --cleanup"):
+            driver.run_step(old_table.connection, step, say=lambda _: None)
+        for wrong in ["null", "'00000000-0000-4000-8000-000000000000'"]:
+            with pytest.raises(RuntimeError, match="no cleanup has id"):
+                old_table.connection.call(f"select bill_action_cleanup.{step.replace('-', '_')}({wrong})")
+    assert (old_table.step("status"), _catalog(old_table.database)) == before
+    for step in ("finish", "swap-back"):
+        with pytest.raises(RuntimeError, match="swap has not run"):
+            old_table.step(step, cleanup=printed[0])
+    old_table.step("abort", cleanup=printed[0])
+    assert old_table.step("status")["prepared"] is False
 
 
 @pytest.mark.parametrize("held", ["bills.bills", "bills.bill_actions"])
@@ -2452,7 +2619,7 @@ def test_a_bill_page_can_read_its_actions_while_the_last_step_waits(old_table, s
     old_table.through_verify()
     if step == "finish":
         old_table.step("swap")
-    call = {"abort": "abort()", "finish": f"finish('{old_table.step('status')['cleanup']}')"}[step]
+    call = old_table.call(step)
     # The step gives up after 2 s on a lock, so an attempt that runs out of time
     # runs again.
     for _ in range(3):
@@ -2461,7 +2628,7 @@ def test_a_bill_page_can_read_its_actions_while_the_last_step_waits(old_table, s
               _open_psql(old_table.database) as watcher):
             pid = stepping.ask("select pg_backend_pid();")
             assert page.ask("begin; select 'bills' from bills.bills limit 1;") == "bills"
-            stepping.send(f"set role {OWNER}; select bill_action_cleanup.{call} is not null;")
+            stepping.send(f"set role {OWNER}; select {call} is not null;")
             waited = _waits_for(watcher, stepping, pid, "bills.bills", "AccessExclusiveLock")
             assert page.ask("select 'actions' from bills.bill_actions limit 1;") == "actions"
             assert page.ask("commit; select 'read';") == "read"
@@ -2480,13 +2647,10 @@ def test_a_step_that_moves_or_drops_a_table_waits_two_seconds_at_most(old_table,
     old_table.through_verify()
     if step in ("swap-back", "finish"):
         old_table.step("swap")
-    call = {"swap": "swap()", "swap-back": "swap_back()", "abort": "abort()",
-            "finish": f"finish('{old_table.step('status')['cleanup']}')"}[step]
-
     waits = old_table.connection.run(f"""
         set lock_timeout = '1min';
         begin;
-        do $$ begin perform bill_action_cleanup.{call}; end $$;
+        do $$ begin perform {old_table.call(step)}; end $$;
         show lock_timeout;
         rollback;
     """)
@@ -2533,9 +2697,6 @@ def test_finish_drops_the_cleanup_itself_and_a_retry_cannot_end_the_next_one(old
     old_table.through_verify()
     old_table.step("swap")
     first = old_table.step("status")["cleanup"]
-    with pytest.raises(ValueError, match="finish needs --cleanup"):
-        driver.run_step(old_table.connection, "finish", say=lambda _: None)
-
     assert old_table.connection.call(f"select bill_action_cleanup.finish('{first}')") == {"rows_now": 1}
 
     assert old_table.database.run(
@@ -2630,6 +2791,22 @@ def test_build_through_the_api_stops_when_nothing_is_left(api) -> None:
 
     assert driver.run_step(connection, "build", say=said.append) == {"built": True}
     assert said == ["built bill_actions_pkey", "built statistics"]
+
+
+def test_build_reports_every_hundredth_of_the_pieces_that_take_many_calls(api) -> None:
+    pieces = ["bill_actions_pkey", *(f"fields of 100 actions, {left} left" for left in range(249, -1, -1)),
+              "snapshot_times", *(f"snapshot 2026-06-02, {left} left" for left in range(99, -1, -1)), None]
+    connection = api({
+        "select bill_action_cleanup.build_next()": [(201, json.dumps([{"build_next": piece}])) for piece in pieces],
+        "select bill_action_cleanup.status()": [(201, '[{"status": {"built": true}}]')],
+    })
+    said: list[str] = []
+
+    driver.run_step(connection, "build", say=said.append)
+
+    assert said == ["built bill_actions_pkey", "built fields of 100 actions, 150 left",
+                    "built fields of 100 actions, 50 left", "built snapshot_times",
+                    "built snapshot 2026-06-02, 0 left"]
 
 
 def test_an_api_failure_raises_what_the_walk_retries(api) -> None:
@@ -2820,9 +2997,13 @@ def test_the_migration_fails_on_exact_copies_and_leaves_no_key(old_table) -> Non
     _store(old_table.database, [Copy(OTHER, DAYS[0], "Introduced"), Copy(OTHER, DAYS[0], "Introduced")])
     catalog = _catalog(old_table.database)
 
-    with pytest.raises(PsqlError, match="could not create unique index"):
+    with pytest.raises(PsqlError) as refused:
         old_table.database.run_file(MIGRATION)
 
+    message = str(refused.value)
+    assert "holds more than one row for an event: run supabase/manual/bill_action_cleanup.py first" in message
+    # Which event, as Postgres says it.
+    assert re.search(rf"DETAIL: .*\({OTHER}, .*\) is duplicated", message)
     assert _catalog(old_table.database) == catalog
 
 

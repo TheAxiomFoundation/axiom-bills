@@ -12,7 +12,8 @@
 -- the table's size: it uses the estimated row count, and when the table has no
 -- estimate yet it counts rows, stopping one past the guard. The setting
 -- axiom_bills.event_key_row_guard lowers or raises the guard of 5,000,000 rows.
--- Exact event duplicates would prevent the index from building.
+-- A table that still holds copies of an event can't take the key: the migration
+-- then fails, names the cleanup and shows the first event it met twice.
 
 do $$
 declare
@@ -21,6 +22,7 @@ declare
   guard bigint;
   estimate real;
   too_big boolean;
+  copy_found text;
 begin
   if existing is not null then
     if not exists (
@@ -56,5 +58,9 @@ begin
   end if;
   create unique index bill_actions_event_key
     on bills.bill_actions (bill_id, occurred_at, md5(action_text), chamber) nulls not distinct;
+exception when unique_violation then
+  get stacked diagnostics copy_found = pg_exception_detail;
+  raise exception 'bills.bill_actions holds more than one row for an event: run supabase/manual/bill_action_cleanup.py first'
+    using errcode = 'unique_violation', detail = copy_found;
 end
 $$;

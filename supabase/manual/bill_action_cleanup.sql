@@ -14,29 +14,33 @@
 --   prepare    Blocks writes to the old table and drops its unique index on
 --              (bill_id, fingerprint) to free its disk space. It keeps the
 --              bill page's idx_actions_bill_occurred index for reads and the
---              event key if already installed. Creates
---              the new table in this file's own schema,
---              where no API role can reach it.
+--              event key if already installed. Creates the new table in this
+--              file's own schema, where no API role can reach it, with the old
+--              one's columns, grants, policies, options and comments. It refuses
+--              a table with something it doesn't carry over, such as a trigger
+--              or a publication.
 --   copy       Reads the old table in heap order, 1,000 pages at a time unless told
 --              otherwise, and adds each action the new table doesn't hold yet. Each batch
 --              commits with its place in the ledger, so a stop loses nothing and
 --              a rerun picks up where it stopped.
 --   build      Adds the remaining indexes and the foreign key to the new table,
---              one statement each, collapses Maryland's snapshot actions, one
---              snapshot time per call, and blocks writes to the new table.
+--              one statement each. Gives each action whose copies disagree on
+--              status or source URL those of its latest copy, 100 actions per
+--              call, collapses Maryland's snapshot actions, one snapshot time per
+--              call, and blocks writes to the new table.
 --   verify     Reads the old table again and checks that every row has its action
 --              in the new table, by date, text, chamber and identity scheme. It counts
 --              any row it can't find in rows_missing, and swap refuses while
 --              that count is above zero.
 --   swap       Checks that the new table matches the old one's columns,
---              constraints, indexes, policies and grants, then moves the old
---              table out of the bills schema and the new one in, in one
---              transaction.
+--              constraints, indexes, policies, grants, comments and the rest
+--              that prepare checked, then moves the old table out of the bills
+--              schema and the new one in, in one transaction.
 --   finish     Drops the old table, lifts the write block and drops this file's
---              schema with anything built on it, in one transaction. It takes
---              the id prepare returned, so a retried finish can't end a later
---              cleanup. Only this step can't be undone from here. Run it once
---              the bill pages look right.
+--              schema with anything built on it, in one transaction. Only this
+--              step can't be undone from here. Run it once the bill pages look
+--              right. Like swap-back and abort, it takes the id prepare returned,
+--              so running one again can't touch a later cleanup.
 --
 -- Triggers on bills.bill_actions refuse inserts, updates, deletes and truncates
 -- from prepare until finish or abort, and on the new table from the end of build,
@@ -62,18 +66,19 @@
 --   chambers can pass a bill on one day, and nothing here tells that from one
 --   action whose chamber changed.
 -- - ingested_at: the earliest copy's, so it still says when we first stored it.
--- - normalized_status, source_url: among an action's copies, those of a copy in
---   the last batch that holds one: within that batch the latest ingest, then the
---   later heap place. A folded Maryland snapshot row keeps those of its bill's
---   undated row of that text, or else of its latest snapshot, and that row's
---   chamber too. A later sync updates all three when the source values change,
---   except on a dated row whose action the scrapers now leave undated, such as a
---   Delaware row dated with the refresh's clock or an Oregon location dated by
---   its record's ModifiedDate: an undated action updates only a u1 row.
+-- - id: its first copy's in the old table's own order.
+-- - normalized_status, source_url: its latest copy's, by ingest time and then by
+--   place in the old table. A folded Maryland snapshot row keeps those of its
+--   bill's undated row of that text, or else of its latest snapshot, and that
+--   row's chamber too. A later sync updates all three when the source values
+--   change, except on a dated row whose action the scrapers now leave undated,
+--   such as a Delaware row dated with the refresh's clock or an Oregon location
+--   dated by its record's ModifiedDate: an undated action updates only a u1 row.
 -- - fingerprint: the current scheme's, which the sync computes the same way. A u1
 --   row that shares its exact time and text with another row becomes a dated
 --   one, and merges with the dated row of its chamber. A Maryland snapshot time
 --   can still fold that row, as below.
+-- None of these depends on how many pages a batch reads.
 --
 -- Maryland's feed gives its current status and passage by the General Assembly
 -- no date, so the old parser dated them with the feed's StatusCurrentAsOf. The
@@ -141,7 +146,7 @@ revoke all on schema bill_action_cleanup from public;
 -- lack what these steps need, so this file installs only over its own rules.
 do $$
 declare
-  rules constant text := 'proven-snapshots-2026-12-23';
+  rules constant text := 'compare-at-prepare-2026-12-23';
 begin
   if to_regclass('bill_action_cleanup.state') is not null
      and obj_description('bill_action_cleanup'::regnamespace, 'pg_namespace') is distinct from rules then
@@ -195,6 +200,17 @@ create table if not exists bill_action_cleanup.verified (
 create table if not exists bill_action_cleanup.maryland_bills (
   bill_id uuid primary key
 );
+
+-- The actions whose copies disagree on status or source URL, as the copy finds
+-- them, and whether build has given the kept row its latest copy's.
+create table if not exists bill_action_cleanup.contested (
+  bill_id uuid not null,
+  fingerprint text not null,
+  settled boolean not null default false,
+  primary key (bill_id, fingerprint)
+);
+create index if not exists contested_left
+  on bill_action_cleanup.contested (bill_id, fingerprint) where not settled;
 
 -- What each Maryland bill holds at each time with seconds or fractions, as the
 -- copy reads it. The key hashes the text, as the event key does.
@@ -293,10 +309,39 @@ language sql stable as $$
                          'normalized_status', 'source_url', 'fingerprint', 'ingested_at')
 $$;
 
--- A table's table-level grants, in a fixed order. Column grants aren't compared.
+-- A table's grants, its columns' included, in a fixed order.
 create or replace function bill_action_cleanup.grants(target oid) returns text[]
 language sql stable as $$
-  select array_agg(item::text order by item::text) from pg_class c, unnest(c.relacl) item where c.oid = $1
+  select array_agg(item order by item) from (
+    select item::text from pg_class c, unnest(c.relacl) item where c.oid = $1
+    union all
+    select a.attname || ': ' || item from pg_attribute a, unnest(a.attacl) item
+     where a.attrelid = $1 and not a.attisdropped
+  ) as all_grants(item)
+$$;
+
+-- What else belongs to a table and stays with it when another takes its place,
+-- one line each. The write block's triggers have their own check.
+create or replace function bill_action_cleanup.belongings(target oid) returns setof text
+language sql stable as $$
+  select 'owner ' || relowner::regrole from pg_class where oid = $1
+  union all
+  select 'replica identity ' || relreplident::text from pg_class where oid = $1
+  union all
+  select 'comment on ' || coalesce('column ' || a.attname, 'the table') || ' ' || quote_literal(d.description)
+    from pg_description d
+    left join pg_attribute a on a.attrelid = d.objoid and a.attnum = d.objsubid and d.objsubid > 0
+   where d.objoid = $1 and d.classoid = 'pg_class'::regclass
+  union all
+  select 'publication ' || p.pubname from pg_publication_rel r join pg_publication p on p.oid = r.prpubid
+   where r.prrelid = $1
+  union all
+  select 'trigger ' || tgname from pg_trigger
+   where tgrelid = $1 and not tgisinternal and tgname not in ('bill_actions_frozen', 'bill_actions_frozen_truncate')
+  union all
+  select 'rule ' || rulename from pg_rewrite where ev_class = $1
+  union all
+  select 'statistics ' || stxname from pg_statistic_ext where stxrelid = $1
 $$;
 
 create or replace function bill_action_cleanup.refuse_write() returns trigger
@@ -346,6 +391,7 @@ language sql stable as $$
     'rows_changed', (select coalesce(sum(rows_changed), 0) from bill_action_cleanup.copied),
     'undated_rows', (select coalesce(sum(undated_rows), 0) from bill_action_cleanup.copied),
     'undated_on_whole_seconds', (select coalesce(sum(undated_on_whole_seconds), 0) from bill_action_cleanup.copied),
+    'contested', (select count(*) from bill_action_cleanup.contested),
     'snapshot_times', (select count(*) from bill_action_cleanup.snapshot_times),
     'snapshot_times_done', (select count(rows_changed) from bill_action_cleanup.snapshot_times),
     'snapshot_rows_removed', (select coalesce(sum(rows_removed), 0) from bill_action_cleanup.snapshot_times),
@@ -358,12 +404,85 @@ language sql stable as $$
   )
 $$;
 
+-- What a swap would change about the table, other than the indexes and
+-- constraints, which build adds. prepare checks the table it has just made, so
+-- nothing swap would refuse for this waits until the copy is done.
+create or replace function bill_action_cleanup.differences(old_table oid, new_table oid) returns text[]
+language plpgsql stable set search_path = pg_catalog as $$
+declare
+  found text[] := '{}';
+  extra text;
+begin
+  -- The columns: same names, order, types, nullability and defaults. Position
+  -- counts live columns, since a dropped one keeps its number on the old table.
+  select string_agg(x, '; ') into extra from (
+    select coalesce(o.c, n.c) as x from (
+      select row_number() over (order by a.attnum) as position,
+             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               || case when a.attnotnull then ' not null' else '' end
+               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
+        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+       where a.attrelid = old_table and a.attnum > 0 and not a.attisdropped
+    ) o full join (
+      select row_number() over (order by a.attnum) as position,
+             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               || case when a.attnotnull then ' not null' else '' end
+               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
+        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+       where a.attrelid = new_table and a.attnum > 0 and not a.attisdropped
+    ) n using (position)
+    where o.c is distinct from n.c
+  ) differing;
+  if extra is not null then
+    found := found || format('columns differ: %s', extra);
+  end if;
+  extra := bill_action_cleanup.columns_the_copy_drops(old_table);
+  if extra is not null then
+    found := found || format('the old table has columns the copy does not write: %s', extra);
+  end if;
+
+  -- Who can read it, and through what.
+  if (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = old_table)
+     is distinct from
+     (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = new_table) then
+    found := found || 'row-level security or storage options differ'::text;
+  end if;
+  if bill_action_cleanup.grants(old_table) is distinct from bill_action_cleanup.grants(new_table) then
+    found := found || 'grants differ'::text;
+  end if;
+  if (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
+        from pg_policies where schemaname = 'bills' and tablename = 'bill_actions')
+     is distinct from
+     (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
+        from pg_policies where schemaname = 'bill_action_cleanup' and tablename = 'bill_actions') then
+    found := found || 'policies differ'::text;
+  end if;
+  select string_agg(item, ', ') into extra from (
+    select * from bill_action_cleanup.belongings(old_table)
+    except select * from bill_action_cleanup.belongings(new_table)) missing(item);
+  if extra is not null then
+    found := found || format('the new table lacks the old one''s %s', extra);
+  end if;
+  select string_agg(item, ', ') into extra from (
+    select * from bill_action_cleanup.belongings(new_table)
+    except select * from bill_action_cleanup.belongings(old_table)) surplus(item);
+  if extra is not null then
+    found := found || format('only the new table has %s', extra);
+  end if;
+  return found;
+end
+$$;
+
+-- Row-level security forced on the owner could hide rows from the copy and from
+-- verify alike, which would then agree. So prepare refuses such a table, and
+-- with row_security off, a read that a policy would filter fails instead.
 create or replace function bill_action_cleanup.prepare() returns jsonb
-language plpgsql as $$
+language plpgsql set row_security = off as $$
 declare
   acl record;
   policy record;
-  extra text;
+  old_table pg_class;
+  found text[];
 begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '5s', true);
@@ -377,16 +496,12 @@ begin
   execute 'create trigger bill_actions_frozen_truncate before truncate on bills.bill_actions
            for each statement execute function bill_action_cleanup.refuse_write()';
   alter table bills.bill_actions drop constraint if exists bill_actions_bill_id_fingerprint_key;
-  -- The table's lock, held from here, stops any column change until commit.
-  extra := bill_action_cleanup.columns_the_copy_drops('bills.bill_actions'::regclass);
-  if extra is not null then
-    raise exception 'not preparing: bills.bill_actions has columns the copy does not write: %', extra;
-  end if;
   -- Start from nothing, as abort leaves it. The ledgers decide which pages the
   -- copy and verify still have to read, so a row left in either would skip some.
   delete from bill_action_cleanup.copied;
   delete from bill_action_cleanup.verified;
   delete from bill_action_cleanup.maryland_bills;
+  delete from bill_action_cleanup.contested;
   delete from bill_action_cleanup.maryland_events;
   delete from bill_action_cleanup.snapshot_times;
 
@@ -406,19 +521,43 @@ begin
   loop
     execute format('grant %s on bill_action_cleanup.bill_actions to %I', acl.privilege_type, acl.rolname);
   end loop;
+  for acl in
+    select r.rolname, a.privilege_type, c.attname
+      from pg_attribute c
+      cross join lateral aclexplode(c.attacl) a
+      join pg_roles r on r.oid = a.grantee
+     where c.attrelid = 'bills.bill_actions'::regclass and not c.attisdropped
+  loop
+    execute format('grant %s (%I) on bill_action_cleanup.bill_actions to %I',
+                   acl.privilege_type, acl.attname, acl.rolname);
+  end loop;
+  -- The columns' comments came with the columns.
+  execute format('comment on table bill_action_cleanup.bill_actions is %L',
+                 obj_description('bills.bill_actions'::regclass, 'pg_class'));
+  select * into old_table from pg_class where oid = 'bills.bill_actions'::regclass;
+  if old_table.reloptions is not null then
+    execute format('alter table bill_action_cleanup.bill_actions set (%s)',
+                   array_to_string(old_table.reloptions, ', '));
+  end if;
 
   for policy in
     select * from pg_policies where schemaname = 'bills' and tablename = 'bill_actions'
   loop
     execute format(
-      'create policy %I on bill_action_cleanup.bill_actions as %s for %s to %s using (%s)',
+      'create policy %I on bill_action_cleanup.bill_actions as %s for %s to %s',
       policy.policyname, policy.permissive, policy.cmd,
-      (select string_agg(quote_ident(role_name), ', ') from unnest(policy.roles) as role_name),
-      policy.qual
-    );
+      (select string_agg(quote_ident(role_name), ', ') from unnest(policy.roles) as role_name)
+    ) || coalesce(' using (' || policy.qual || ')', '')
+      || coalesce(' with check (' || policy.with_check || ')', '');
   end loop;
-  if (select relrowsecurity from pg_class where oid = 'bills.bill_actions'::regclass) then
+  if old_table.relrowsecurity then
     alter table bill_action_cleanup.bill_actions enable row level security;
+  end if;
+  -- The old table's lock, held since the first trigger, keeps its columns and
+  -- triggers as they are until commit. swap compares everything once more.
+  found := bill_action_cleanup.differences('bills.bill_actions'::regclass, 'bill_action_cleanup.bill_actions'::regclass);
+  if cardinality(found) > 0 then
+    raise exception 'not preparing: %', array_to_string(found, '; ');
   end if;
 
   insert into bill_action_cleanup.maryland_bills (bill_id)
@@ -436,6 +575,7 @@ $$;
 create or replace function bill_action_cleanup.copy_batch(first_page bigint, next_page bigint)
 returns jsonb
 language plpgsql
+set row_security = off
 set work_mem = '32MB'
 set enable_hashjoin = off
 set enable_mergejoin = off
@@ -478,9 +618,10 @@ begin
       from raw r
   ), actions as materialized (
     -- One row per action in this batch: the copy with the latest ingest, with the
-    -- earliest dates among the batch's copies.
+    -- earliest dates among the batch's copies and the first one's id.
     select distinct on (i.bill_id, i.fingerprint)
-           i.id, i.bill_id, i.chamber, i.action_text, i.normalized_status, i.source_url, i.fingerprint,
+           first_value(i.id) over (same_action order by i.place) as id,
+           i.bill_id, i.chamber, i.action_text, i.normalized_status, i.source_url, i.fingerprint,
            min(i.occurred_at) over same_action as first_occurred,
            min(i.ingested_at) over same_action as first_ingested
       from identified i
@@ -488,7 +629,7 @@ begin
      order by i.bill_id, i.fingerprint, i.ingested_at desc, i.place desc
   ), matched as materialized (
     select a.*, s.ctid as stored_place, s.occurred_at as stored_occurred, s.ingested_at as stored_ingested,
-           s.chamber as stored_chamber, s.normalized_status as stored_status, s.source_url as stored_url
+           s.normalized_status as stored_status, s.source_url as stored_url
       from actions a
       left join bill_action_cleanup.bill_actions s
         on s.bill_id = a.bill_id and s.fingerprint = a.fingerprint
@@ -500,20 +641,24 @@ begin
       from matched m
      where m.stored_place is null
     returning 1
+  ), noted as (
+    -- Which copy is the latest can't be told from one batch, so build looks for
+    -- it. When every batch's latest copy agrees with the stored row, there is
+    -- nothing to look for.
+    insert into bill_action_cleanup.contested (bill_id, fingerprint)
+    select m.bill_id, m.fingerprint
+      from matched m
+     where m.stored_place is not null
+       and (m.normalized_status is distinct from m.stored_status
+            or m.source_url is distinct from m.stored_url)
+    on conflict do nothing
   ), changed as (
     update bill_action_cleanup.bill_actions s
-       set chamber = m.chamber,
-           normalized_status = m.normalized_status,
-           source_url = m.source_url,
-           occurred_at = least(m.stored_occurred, m.first_occurred),
+       set occurred_at = least(m.stored_occurred, m.first_occurred),
            ingested_at = least(m.stored_ingested, m.first_ingested)
       from matched m
      where m.stored_place is not null
-       and (m.chamber is distinct from m.stored_chamber
-            or m.normalized_status is distinct from m.stored_status
-            or m.source_url is distinct from m.stored_url
-            or m.first_occurred < m.stored_occurred
-            or m.first_ingested < m.stored_ingested)
+       and (m.first_occurred < m.stored_occurred or m.first_ingested < m.stored_ingested)
        and s.ctid = m.stored_place
     returning 1
   )
@@ -528,6 +673,44 @@ begin
          (select count(*) from raw r where r.undated and r.occurred_at = date_trunc('second', r.occurred_at, 'UTC'));
 
   return bill_action_cleanup.status();
+end
+$$;
+
+-- Gives the next contested actions the status and source URL of their latest copy:
+-- the latest ingest, then the later heap place. Each reads every stored copy of
+-- one action, so a call takes only a few. Returns how many it settled.
+create or replace function bill_action_cleanup.settle_fields(most integer) returns bigint
+language plpgsql
+set row_security = off
+set enable_hashjoin = off
+set enable_mergejoin = off
+set enable_seqscan = off
+as $$
+declare
+  settled_now bigint;
+begin
+  perform bill_action_cleanup.require_read_committed();
+  with batch as materialized (
+    select c.bill_id, c.fingerprint from bill_action_cleanup.contested c
+     where not c.settled order by c.bill_id, c.fingerprint limit most
+  ), latest as materialized (
+    select s.ctid as place, l.normalized_status, l.source_url
+      from batch b
+      join bill_action_cleanup.bill_actions s on s.bill_id = b.bill_id and s.fingerprint = b.fingerprint
+      cross join lateral (
+        select o.normalized_status, o.source_url from bills.bill_actions o
+         where o.bill_id = s.bill_id and o.occurred_at = s.occurred_at
+           and o.action_text = s.action_text and o.chamber is not distinct from s.chamber
+         order by o.ingested_at desc, o.ctid desc limit 1) l
+  ), given as (
+    update bill_action_cleanup.bill_actions s
+       set normalized_status = l.normalized_status, source_url = l.source_url
+      from latest l where s.ctid = l.place
+  )
+  update bill_action_cleanup.contested c set settled = true
+    from batch b where c.bill_id = b.bill_id and c.fingerprint = b.fingerprint;
+  get diagnostics settled_now = row_count;
+  return settled_now;
 end
 $$;
 
@@ -603,6 +786,7 @@ language plpgsql as $$
 declare
   through bigint;
   pages bigint;
+  settled bigint;
   snapshot_time timestamptz;
 begin
   perform bill_action_cleanup.require_read_committed();
@@ -626,6 +810,12 @@ begin
     create index idx_actions_bill_occurred on bill_action_cleanup.bill_actions (bill_id, occurred_at desc);
     return 'idx_actions_bill_occurred';
   end if;
+  -- Before the snapshots, which take the status and source URL of a row at their time.
+  if exists (select from bill_action_cleanup.contested where not contested.settled) then
+    settled := bill_action_cleanup.settle_fields(100);
+    return format('fields of %s actions, %s left', settled,
+                  (select count(*) from bill_action_cleanup.contested where not contested.settled));
+  end if;
   if (select snapshots_found_at from bill_action_cleanup.state) is null then
     insert into bill_action_cleanup.snapshot_times (occurred_at)
     select distinct e.occurred_at from bill_action_cleanup.maryland_events e
@@ -637,7 +827,8 @@ begin
    where t.rows_changed is null order by t.occurred_at desc limit 1;
   if snapshot_time is not null then
     perform bill_action_cleanup.collapse_snapshot(snapshot_time);
-    return 'snapshot ' || snapshot_time;
+    return format('snapshot %s, %s left', snapshot_time,
+                  (select count(*) from bill_action_cleanup.snapshot_times where rows_changed is null));
   end if;
   if to_regclass('bill_action_cleanup.bill_actions_event_key') is null then
     create unique index bill_actions_event_key on bill_action_cleanup.bill_actions
@@ -671,6 +862,7 @@ $$;
 create or replace function bill_action_cleanup.verify_batch(first_page bigint, next_page bigint)
 returns jsonb
 language plpgsql
+set row_security = off
 set work_mem = '32MB'
 set enable_hashjoin = off
 set enable_mergejoin = off
@@ -736,6 +928,8 @@ begin
     found := found || 'build has not run'::text;
   elsif exists (select from bill_action_cleanup.snapshot_times where rows_changed is null) then
     found := found || 'build left Maryland snapshot times uncollapsed'::text;
+  elsif exists (select from bill_action_cleanup.contested where not settled) then
+    found := found || 'build left actions whose copies disagree unsettled'::text;
   end if;
   if (select rolled_back_at from bill_action_cleanup.state) is not null then
     found := found || 'swap-back already ran; run abort before preparing again'::text;
@@ -804,33 +998,7 @@ begin
     found := found || format('foreign keys reference the old table: %s', extra);
   end if;
 
-  -- The columns: same names, order, types, nullability and defaults. Position
-  -- counts live columns, since a dropped one keeps its number on the old table.
-  select string_agg(x, '; ') into extra from (
-    select coalesce(o.c, n.c) as x from (
-      select row_number() over (order by a.attnum) as position,
-             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
-               || case when a.attnotnull then ' not null' else '' end
-               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
-        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
-       where a.attrelid = old_table and a.attnum > 0 and not a.attisdropped
-    ) o full join (
-      select row_number() over (order by a.attnum) as position,
-             a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
-               || case when a.attnotnull then ' not null' else '' end
-               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') as c
-        from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
-       where a.attrelid = new_table and a.attnum > 0 and not a.attisdropped
-    ) n using (position)
-    where o.c is distinct from n.c
-  ) differing;
-  if extra is not null then
-    found := found || format('columns differ: %s', extra);
-  end if;
-  extra := bill_action_cleanup.columns_the_copy_drops(old_table);
-  if extra is not null then
-    found := found || format('the old table has columns the copy does not write: %s', extra);
-  end if;
+  found := found || bill_action_cleanup.differences(old_table, new_table);
 
   -- The constraints: the new table holds every one of the old table's, plus the
   -- unique key prepare dropped from the old table, and nothing else.
@@ -900,22 +1068,6 @@ begin
     found := found || format('missing or invalid keys on the new table: %s', extra);
   end if;
 
-  -- Who can read it, and through what. Grants here are table-level ones.
-  if (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = old_table)
-     is distinct from
-     (select (relrowsecurity, relforcerowsecurity, coalesce(reloptions, '{}')) from pg_class where oid = new_table) then
-    found := found || 'row-level security or storage options differ'::text;
-  end if;
-  if bill_action_cleanup.grants(old_table) is distinct from bill_action_cleanup.grants(new_table) then
-    found := found || 'grants differ'::text;
-  end if;
-  if (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
-        from pg_policies where schemaname = 'bills' and tablename = 'bill_actions')
-     is distinct from
-     (select array_agg((policyname, permissive, roles, cmd, qual, with_check)::text order by policyname)
-        from pg_policies where schemaname = 'bill_action_cleanup' and tablename = 'bill_actions') then
-    found := found || 'policies differ'::text;
-  end if;
   return found;
 end
 $$;
@@ -960,13 +1112,18 @@ begin
 end
 $$;
 
--- Moves the tables back. Both still refuse writes until abort.
-create or replace function bill_action_cleanup.swap_back() returns jsonb
+-- Moves the tables back. Both still refuse writes until abort. Like abort and
+-- finish, it takes the id prepare returned, so a request sent again after a lost
+-- reply, or a command run again later, can't undo a later cleanup.
+create or replace function bill_action_cleanup.swap_back(cleanup uuid) returns jsonb
 language plpgsql as $$
 begin
   perform bill_action_cleanup.require_read_committed();
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
+  if not exists (select from bill_action_cleanup.state where cleanup_id = cleanup) then
+    raise exception 'not swapping back: no cleanup has id %; status shows the current one', cleanup;
+  end if;
   -- A retry after a reply was lost finds the work done and reports it, so the
   -- driver prints the rebuild statements again.
   if exists (select from bill_action_cleanup.state
@@ -995,7 +1152,9 @@ $$;
 
 -- Drops the replacement and lifts the write block. After swap_back, first
 -- rebuild the original fingerprint key while both tables are still protected.
-create or replace function bill_action_cleanup.abort() returns jsonb
+-- With no cleanup under way it changes nothing and says whether the key is
+-- missing, so an abort whose reply was lost can be sent again.
+create or replace function bill_action_cleanup.abort(cleanup uuid) returns jsonb
 language plpgsql as $$
 declare
   fingerprint_key_valid boolean;
@@ -1005,6 +1164,9 @@ begin
   -- references, and every new read of bills queues behind a waiting lock.
   perform set_config('lock_timeout', '2s', true);
   lock table bill_action_cleanup.state in exclusive mode;
+  if exists (select from bill_action_cleanup.state where cleanup_id is distinct from cleanup) then
+    raise exception 'not aborting: no cleanup has id %; status shows the current one', cleanup;
+  end if;
   if (select swapped_at from bill_action_cleanup.state) is not null then
     raise exception 'swap already ran: use swap-back';
   end if;
@@ -1028,6 +1190,7 @@ begin
   drop trigger if exists bill_actions_frozen on bills.bill_actions;
   drop trigger if exists bill_actions_frozen_truncate on bills.bill_actions;
   delete from bill_action_cleanup.maryland_bills;
+  delete from bill_action_cleanup.contested;
   delete from bill_action_cleanup.maryland_events;
   delete from bill_action_cleanup.snapshot_times;
   delete from bill_action_cleanup.copied;
@@ -1038,8 +1201,7 @@ begin
 end
 $$;
 
--- The one step this file can't undo. It takes the id prepare returned, so a
--- request retried after a lost reply can't finish a later cleanup.
+-- The one step this file can't undo. It takes the id prepare returned, as above.
 create or replace function bill_action_cleanup.finish(cleanup uuid) returns jsonb
 language plpgsql as $$
 declare
