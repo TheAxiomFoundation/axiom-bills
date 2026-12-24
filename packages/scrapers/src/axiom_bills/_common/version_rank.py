@@ -7,7 +7,7 @@ story depends on always encoding against the latest stage: enrolled
 beats engrossed beats introduced.
 
 Uses Congress.gov edition ranks for federal bills and the established
-keyword ranks for other jurisdictions.
+keyword ranks for other jurisdictions. New York's amendments rank by letter.
 Unknown labels rank 0 — better an explicit floor than a guess.
 """
 from __future__ import annotations
@@ -88,6 +88,11 @@ def stage_rank(
     if not label:
         return 0
     lowered = label.lower()
+    if jurisdiction == "us-ny":
+        # The original (no letter) ranks 0, then A is 1, B is 2 and so on.
+        amendment = re.fullmatch(r"version-([a-z])", lowered)
+        if amendment:
+            return ord(amendment[1]) - ord("a") + 1
     if jurisdiction != "us":
         best = 0
         for keyword, rank in _STAGE_KEYWORDS:
