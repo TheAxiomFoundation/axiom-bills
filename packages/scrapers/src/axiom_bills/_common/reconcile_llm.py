@@ -23,8 +23,8 @@ a noted follow-up.
 
 Idempotency mirrors ``variants._ops_fingerprint``: each stored row
 records a sha256 fingerprint over the canonical JSON of the section's
-ops (with applied flags), before/after text shas, and the encoding
-file path. Re-running with unchanged inputs skips the LLM calls.
+ops (with applied flags), before/after text shas, and the encoded model
+the prompt is fed. Re-running with unchanged inputs skips the LLM calls.
 """
 from __future__ import annotations
 
@@ -294,6 +294,22 @@ def _resolve_provision(conn: sqlite3.Connection, citation: str) -> str:
     return f"{row['citation']} — {heading}:\n{_truncate(row['body'] or '')}"
 
 
+def _bill_variant(conn: sqlite3.Connection, bill_id: str,
+                  file_path: str) -> dict | None:
+    """The bill's rule_variants row for one file. None in a database from
+    before the table existed; columns added later are absent."""
+    try:
+        row = conn.execute(
+            "SELECT * FROM rule_variants WHERE bill_id = ? AND file_path = ?",
+            (bill_id, file_path),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None
+    return dict(row) if row is not None else None
+
+
 def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
                       bill_id: str | None) -> dict:
     rules = []
@@ -324,22 +340,11 @@ def _encoding_payload(conn: sqlite3.Connection, enc: sqlite3.Row,
         "file_path": enc["file_path"], "rules": rules,
     }
     if bill_id:
-        try:
-            v = conn.execute(
-                """
-                SELECT tier, note, proposed_by, patched_yaml
-                  FROM rule_variants WHERE bill_id = ? AND file_path = ?
-                """, (bill_id, enc["file_path"]),
-            ).fetchone()
-        except sqlite3.OperationalError as exc:
-            if ("no such table" not in str(exc)
-                    and "no such column" not in str(exc)):
-                raise
-            v = None
+        v = _bill_variant(conn, bill_id, enc["file_path"])
         if v is not None:
             payload["bill_variant"] = {
                 "tier": v["tier"], "note": v["note"],
-                "proposed_by": v["proposed_by"],
+                "proposed_by": v.get("proposed_by"),
                 "patched_yaml": _truncate(v["patched_yaml"], 4000)
                 if v["patched_yaml"] else None,
             }
@@ -675,9 +680,11 @@ def _sha_or_none(text: str | None) -> str | None:
 
 
 def section_fingerprint(section: dict) -> str:
-    """Stable hash of everything the verdicts depend on (mirrors
+    """Stable hash of the bill's side of a verdict (mirrors
     variants._ops_fingerprint): every parsed field of every op with its
     applied flag, the before/after text shas, and the encoding file path.
+    Stored verdicts are keyed by verdict_fingerprint, which adds the
+    encoded model.
 
     The analyst prompts read each op's verbatim text (`raw`) and its
     `note`, and the section's `heading`; the applier acts on `anchor`
@@ -687,12 +694,6 @@ def section_fingerprint(section: dict) -> str:
     op fields are the only thing that can move. Hashing them all means a
     parse that reads the same text differently never reuses a verdict
     drawn from the old reading.
-
-    Not hashed: what the model-analyst prompt reads about the encoding.
-    Only `encoding.file_path` is; the encoded rules and atoms, and the
-    bill variant's tier, note, proposer and patched YAML are not, so a
-    re-encoding of the same path or a later LLM draft reuses the verdict
-    (axiom-bills#103).
     """
 
     def op_doc(op: dict, applied: bool) -> dict:
@@ -721,9 +722,58 @@ def section_fingerprint(section: dict) -> str:
         "after_sha256": _sha_or_none(section.get("applied_text")),
         "encoding_file_path": (section.get("encoding") or {}).get("file_path"),
     }
+    return _digest(doc)
+
+
+def _digest(doc: dict) -> str:
     return hashlib.sha256(
         json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _section_encoding(conn: sqlite3.Connection,
+                      section: dict) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT id, repo, citation, file_path FROM axiom_encodings
+         WHERE file_path = ?
+        """, ((section.get("encoding") or {}).get("file_path"),),
+    ).fetchone()
+
+
+def verdict_fingerprint(conn: sqlite3.Connection, bill_id: str,
+                        diffs: dict, section: dict) -> str:
+    """The key a stored verdict is reused under: the bill's side
+    (section_fingerprint) and the encoded model the prompt is fed.
+
+    The model is every rule and atom of the file, and the bill variant's
+    tier, proposer, draft and `source_ops_fingerprint`. That last one
+    covers the baseline YAML, so a re-encoding that changes only a formula,
+    which the rule index doesn't store, counts too.
+
+    Left out, because they move while the bill and the encoding don't:
+
+    * the variant's `note`. It either follows from the inputs above or
+      reports the last drafting attempt (rejected, failed, superseded);
+    * the effective date in an automatic draft, unless the bill states
+      it. Otherwise it is the date of the bill's latest action, or today.
+    """
+    enc = _section_encoding(conn, section)
+    model = None
+    if enc is not None:
+        model = _encoding_payload(conn, enc, None)
+        v = _bill_variant(conn, bill_id, enc["file_path"])
+        if v is not None:
+            draft = v["patched_yaml"]
+            if (draft and v.get("proposed_by") != "llm" and v["effective_from"]
+                    and not diffs.get("statutory_effective_from")):
+                draft = draft.replace(v["effective_from"], "")
+            model["bill_variant"] = {
+                "tier": v["tier"], "proposed_by": v.get("proposed_by"),
+                "patched_yaml": draft,
+                "source_ops_fingerprint": v.get("source_ops_fingerprint"),
+            }
+    return _digest({"section": section_fingerprint(section), "model": model})
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -775,7 +825,7 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
     for section in candidate_sections(diffs):
         counts["sections"] += 1
         citation = section["citation"]
-        fingerprint = section_fingerprint(section)
+        fingerprint = verdict_fingerprint(conn, bill_id, diffs, section)
         existing = conn.execute(
             """
             SELECT fingerprint FROM bill_reconciliations
@@ -796,12 +846,7 @@ def reconcile_for_bill(conn: sqlite3.Connection, bill_id: str, *,
             client = get_client() if get_client else make_client()
 
             file_path = (section.get("encoding") or {}).get("file_path")
-            enc = conn.execute(
-                """
-                SELECT id, repo, citation, file_path FROM axiom_encodings
-                 WHERE file_path = ?
-                """, (file_path,),
-            ).fetchone()
+            enc = _section_encoding(conn, section)
             encoded_model_json = (
                 _truncate(json.dumps(
                     _encoding_payload(conn, enc, bill_id), indent=2), 8000)

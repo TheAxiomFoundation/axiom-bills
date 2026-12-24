@@ -15,13 +15,14 @@ from pathlib import Path
 import pytest
 
 from axiom_bills._common import supabase_sync
-from axiom_bills._common.reconcile_llm import section_fingerprint
+from axiom_bills._common.reconcile_llm import verdict_fingerprint
 
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
 SCHEMA_MIGRATIONS = [
     "001_init.sql",
     "004_encodings_and_citations.sql",
+    "006_encoded_rules.sql",
     "007_rule_variants.sql",             # 056 alters it
     "056_variant_source_tracking.sql",   # adds bills.diffs
     "057_bill_touch_flags.sql",          # adds bills.touches_rulespec
@@ -85,6 +86,15 @@ def _make_db(tmp_path, migrations=SCHEMA_MIGRATIONS) -> str:
     return str(path)
 
 
+def _fingerprint(db_path: str) -> str:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return verdict_fingerprint(conn, "b1", {}, _encoded_section())
+    finally:
+        conn.close()
+
+
 class _FakeClientCM:
     def __enter__(self):
         return object()
@@ -129,7 +139,7 @@ def _local_rows(db_path: str) -> list[sqlite3.Row]:
 
 def test_hydrates_row_with_matching_fingerprint(tmp_path, monkeypatch):
     db_path = _make_db(tmp_path)
-    fingerprint = section_fingerprint(_encoded_section())
+    fingerprint = _fingerprint(db_path)
     _patch_remote(monkeypatch, [{
         "bill_id": "remote-b1",
         "section_citation": "26 USC 32(a)",
@@ -175,12 +185,34 @@ def test_stale_remote_fingerprint_is_not_hydrated(tmp_path, monkeypatch):
     assert _local_rows(db_path) == []
 
 
+def test_verdict_on_an_older_encoding_is_not_hydrated(tmp_path, monkeypatch):
+    db_path = _make_db(tmp_path)
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        INSERT INTO axiom_encodings (id, jurisdiction, repo, kind, citation, file_path)
+        VALUES ('e1', 'us', 'rulespec-us', 'statute', '26 USC 32(a)', 'statutes/26/32.yaml');
+        INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source)
+        VALUES ('r1', 'e1', 'credit', '26 USC 32(a)');
+    """)
+    _patch_remote(monkeypatch, [{
+        "bill_id": "remote-b1", "section_citation": "26 USC 32(a)",
+        "payload": PAYLOAD, "fingerprint": _fingerprint(db_path),
+        "model": "claude-x", "computed_at": "2026-07-20T01:02:03+00:00",
+    }])
+    conn.execute("UPDATE encoded_rules SET rule_name = 'credit_amount'")
+    conn.commit()
+    conn.close()
+
+    counts = supabase_sync.hydrate_reconciliations(db_path)
+    assert counts == {"candidates": 1, "hydrated": 0, "stale_remote": 1}
+
+
 def test_hydrates_failure_sentinel_rows(tmp_path, monkeypatch):
     # reconcile stores a layer-less {"failed": true} sentinel when both
     # analyst attempts fail; it must round-trip through hydration like
     # any row so the fingerprint skip fires on fresh CI databases too.
     db_path = _make_db(tmp_path)
-    fingerprint = section_fingerprint(_encoded_section())
+    fingerprint = _fingerprint(db_path)
     sentinel = {
         "topic": "Earned income credit",
         "section": "26 USC 32(a)",

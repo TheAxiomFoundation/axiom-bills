@@ -31,6 +31,7 @@ from axiom_bills._common.reconcile_llm import (
     reconcile_for_bill,
     section_fingerprint,
     valid_verdict,
+    verdict_fingerprint,
 )
 
 
@@ -82,6 +83,10 @@ def _encoded_section(**kwargs) -> dict:
 
 def _diffs(sections: list[dict]) -> str:
     return json.dumps({"source_text_sha256": "sha-v1", "sections": sections})
+
+
+def _key(conn, section: dict, **diffs) -> str:
+    return verdict_fingerprint(conn, "b1", diffs, section)
 
 
 @pytest.fixture
@@ -610,7 +615,7 @@ def test_sdk_invalid_verdict_retries_or_records_failure(conn, issue, recovers):
         "SELECT payload, fingerprint FROM bill_reconciliations WHERE bill_id='b1'",
     ).fetchone()
     payload = json.loads(row["payload"])
-    assert row["fingerprint"] == section_fingerprint(_encoded_section())
+    assert row["fingerprint"] == _key(conn, _encoded_section())
     if recovers:
         expected = {key: value for key, value in VALID_VERDICT.items()
                     if value is not None}
@@ -685,7 +690,7 @@ def test_invalid_enum_then_retry_records_row(conn):
     assert payload["topic"] == "Earned income credit"
     assert payload["billVsLaw"]["status"] == "conflicts"
     assert payload["modelVsLaw"]["status"] == "missing"
-    assert row["fingerprint"] == section_fingerprint(_encoded_section())
+    assert row["fingerprint"] == _key(conn, _encoded_section())
 
 
 def test_persistent_invalid_records_failure_sentinel(conn):
@@ -710,7 +715,7 @@ def test_persistent_invalid_records_failure_sentinel(conn):
     assert payload["failed"] is True
     assert "billVsLaw" in payload["error"]
     assert "billVsLaw" not in payload and "modelVsLaw" not in payload
-    assert row["fingerprint"] == section_fingerprint(_encoded_section())
+    assert row["fingerprint"] == _key(conn, _encoded_section())
 
     # Re-run with unchanged inputs: the sentinel satisfies the
     # fingerprint skip, so no attempts × max_turns re-burn.
@@ -747,7 +752,7 @@ def test_failure_after_input_change_evicts_stale_verdicts(conn):
     payload = json.loads(rows[0]["payload"])
     assert payload["failed"] is True
     assert "billVsLaw" not in payload  # stale verdicts gone
-    assert rows[0]["fingerprint"] == section_fingerprint(new_section)
+    assert rows[0]["fingerprint"] == _key(conn, new_section)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -827,7 +832,7 @@ def test_changed_inputs_update_row_in_place(conn):
     assert len(rows) == 1  # UNIQUE(bill_id, section_citation) upsert
     payload = json.loads(rows[0]["payload"])
     assert payload["billVsLaw"]["divergence"] == "Credit rises to $900."
-    assert rows[0]["fingerprint"] == section_fingerprint(new_section)
+    assert rows[0]["fingerprint"] == _key(conn, new_section)
 
 
 def test_limit_caps_analyzed_sections(conn):
@@ -862,3 +867,82 @@ def test_limit_counts_failed_sections_too(conn):
     assert counts["analyzed"] == 0
     # Section 2 was never attempted: the failure consumed the limit.
     assert len(fake.calls) == 2
+
+
+# ────────────────────────────────────────────────────────────────────
+#  The encoded model is part of the verdict's key (#103)
+# ────────────────────────────────────────────────────────────────────
+
+def _add_variant(conn, **values) -> None:
+    row = {"id": "v1", "bill_id": "b1", "encoding_id": "e1",
+           "file_path": "statutes/26/32.yaml", "tier": "structural",
+           "patched_rule_names": "[]",
+           "effective_from": "2026-01-05", "source_ops_fingerprint": "v2:a"}
+    row |= values
+    conn.execute(
+        f"INSERT INTO rule_variants ({', '.join(row)})"
+        f" VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE encoded_rules SET rule_name = 'other'",
+    "UPDATE encoded_rules SET rule_kind = 'parameter'",
+    "UPDATE encoded_rules SET rule_source = '26 USC 32(b)'",
+    "UPDATE encoded_rules SET rule_dtype = 'Money'",
+    "INSERT INTO encoded_rules (id, encoding_id, rule_name, rule_source)"
+    " VALUES ('r2', 'e1', 'second', '26 USC 32(a)')",
+    "UPDATE encoded_rule_atoms SET text = '750'",
+    "UPDATE encoded_rule_atoms SET atom_kind = 'condition'",
+    "DELETE FROM encoded_rule_atoms",
+    "UPDATE rule_variants SET patched_yaml = 'drafted', proposed_by = 'llm'",
+    "UPDATE rule_variants SET tier = 'list'",
+    # A re-encoding that moves only a formula: the rule index doesn't hold
+    # formulas, but the variant's inputs include the whole file.
+    "UPDATE rule_variants SET source_ops_fingerprint = 'v2:b'",
+    "DELETE FROM rule_variants",
+    "DELETE FROM axiom_encodings",
+])
+def test_changed_encoded_model_is_analyzed_again(conn, change):
+    conn.execute("PRAGMA foreign_keys = ON")
+    _add_variant(conn)
+    fake = FakeClient([_verdict_resp(VALID_VERDICT)] * 4)
+    reconcile_for_bill(conn, "b1", get_client=lambda: fake)
+    assert reconcile_for_bill(conn, "b1", get_client=lambda: fake)["skipped"] == 1
+
+    conn.execute(change)
+    assert reconcile_for_bill(conn, "b1", get_client=lambda: fake)["analyzed"] == 1
+
+
+def test_changes_past_the_prompt_cut_still_count(conn):
+    _add_variant(conn, patched_yaml="x" * 5000 + "1", proposed_by="llm")
+    before = _key(conn, _encoded_section())
+    conn.execute("UPDATE rule_variants SET patched_yaml = ?", ("x" * 5000 + "2",))
+    assert _key(conn, _encoded_section()) != before
+
+
+def test_a_rebuilt_database_keeps_the_verdict(conn):
+    """CI rebuilds SQLite each run: new ids, a new drafting note and, for an
+    automatic draft, the date of the bill's latest action."""
+    draft = "- effective_from: '{}'"
+    _add_variant(conn, patched_yaml=draft.format("2026-01-05"),
+                 proposed_by="auto", note="LLM proposal error (retriable): a")
+    before = _key(conn, _encoded_section())
+    stated = _key(conn, _encoded_section(), statutory_effective_from="2026-01-05")
+
+    conn.execute("UPDATE encoded_rules SET id = 'r9'")
+    conn.execute("UPDATE encoded_rule_atoms SET id = 'a9', rule_id = 'r9'")
+    conn.execute("DELETE FROM rule_variants")
+    _add_variant(conn, id="v9", patched_yaml=draft.format("2026-02-06"),
+                 proposed_by="auto", note="Superseded", effective_from="2026-02-06")
+    assert _key(conn, _encoded_section()) == before
+    # A date the bill itself states is part of the draft.
+    assert _key(conn, _encoded_section(),
+                statutory_effective_from="2026-02-06") != stated
+
+
+def test_an_llm_draft_is_hashed_as_stored(conn):
+    # The row's date can move under a stored draft, which keeps its own.
+    _add_variant(conn, patched_yaml="from 2026-01-05", proposed_by="llm")
+    before = _key(conn, _encoded_section())
+    conn.execute("UPDATE rule_variants SET effective_from = '2026-02-06'")
+    assert _key(conn, _encoded_section()) == before
