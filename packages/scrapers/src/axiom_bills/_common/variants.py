@@ -35,11 +35,18 @@ from .reencoder import Atom, Op, Tier, _classify_op, reencode_rule_file
 # constant, never a bare string.
 SUPERSEDED_MARKER = "Superseded"
 
+# Starts the note of a variant whose file is touched by an op the parser
+# marked for review. Such a row carries no patch: hydrate_llm_proposals and
+# propose-llm-variants leave it alone.
+REVIEW_NOTE_PREFIX = "Held for review:"
+
 # Prefix of every fingerprint _ops_fingerprint writes. Bump it when the
 # fingerprint's definition changes: a stored fingerprint from an older
 # scheme then says nothing about whether the bill changed, so the row is
 # re-proposed without being marked superseded (no false stale signal to
-# the encode queue, no "bill amendments changed" note).
+# the encode queue, no "bill amendments changed" note). A bump also makes
+# every stored verdict on a file with a variant miss once and be redone:
+# reconcile_llm.verdict_fingerprint includes this fingerprint.
 FINGERPRINT_SCHEME = "v2"
 
 
@@ -153,7 +160,8 @@ def _effective_from_for_bill(row: sqlite3.Row,
 
 def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
                      baseline_yaml: str | None,
-                     block_raws: tuple[str, ...] = ()) -> str:
+                     block_raws: tuple[str, ...] = (),
+                     review: str | None = None) -> str:
     """Stable hash of everything the variant's output depends on.
 
     `ops` carries each op with the verbatim bill text it was parsed from
@@ -169,6 +177,9 @@ def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
     about heuristic scoping disappears when an exact corpus row arrives),
     so a re-ingest can move this fingerprint with the bill unchanged; the
     prompt did change, so the redraft is right.
+
+    `review` is why the file is held for review. It is hashed only when
+    there is a reason, so no other row's fingerprint moves.
 
     Not hashed: `effective_from`. It falls back to the bill's status
     date (see `_upsert_variant`), which moves with every action.
@@ -190,6 +201,7 @@ def _ops_fingerprint(ops: list[tuple[Op, str, bool]],
             hashlib.sha256(baseline_yaml.encode()).hexdigest()
             if baseline_yaml is not None else None
         ),
+        **({"scope_review": review} if review else {}),
     }
     digest = hashlib.sha256(
         json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
@@ -251,6 +263,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
     unapplied_by_enc: dict[str, list[tuple[Op, str]]] = {}
     block_raw_by_enc: dict[str, set[str]] = {}
     encoding_by_id: dict[str, sqlite3.Row] = {}
+    review_by_enc: dict[str, str] = {}
     for section in payload.get("sections", []):
         section_ops = (
             [(raw, True) for raw in section.get("applied_ops") or []]
@@ -270,6 +283,8 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 if not op_affects_encoding(enc["citation"], op_target, op_kind):
                     continue
                 encoding_by_id[enc["id"]] = enc
+                if raw_op.get("scope_review"):
+                    review_by_enc.setdefault(enc["id"], raw_op["scope_review"])
                 bucket = applied_by_enc if was_applied else unapplied_by_enc
                 bucket.setdefault(enc["id"], []).append((Op(
                     kind=op_kind,
@@ -292,6 +307,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
             + [(o, raw, False) for o, raw in unapplied_with_raw]
         )
         block_raws = tuple(sorted(block_raw_by_enc.get(encoding_id, ())))
+        review = review_by_enc.get(encoding_id)
         file_path = enc["file_path"]
         repo = enc["repo"]
         repo_root = (Path(os.environ.get(
@@ -311,19 +327,26 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 note=f"Baseline YAML not on disk at {baseline_path}",
                 effective_from=eff_from,
                 ops_fingerprint=_ops_fingerprint(
-                    fingerprint_ops, None, block_raws),
+                    fingerprint_ops, None, block_raws, review=review),
                 legacy_fingerprint=_legacy_ops_fingerprint(
                     fingerprint_ops, None),
                 text_sha256=text_sha,
                 proposed_by=None,
+                review=review,
             )
             counts["unchanged" if outcome == "unchanged" else "no_op"] += 1
             continue
         baseline_yaml = baseline_path.read_text()
         fingerprint = _ops_fingerprint(
-            fingerprint_ops, baseline_yaml, block_raws)
+            fingerprint_ops, baseline_yaml, block_raws, review=review)
 
-        if applied_ops:
+        if review:
+            # One marked instruction holds the whole file: a patch from the
+            # others would show only part of what the bill may do to it.
+            tier = _needs_review_tier(applied_ops + unapplied_ops)
+            patched_rules, patched_yaml, diff_summary = [], None, None
+            note = f"{REVIEW_NOTE_PREFIX} {review}."
+        elif applied_ops:
             atoms = _load_atoms(conn, encoding_id)
             result = reencode_rule_file(
                 baseline_yaml, applied_ops, atoms, effective_from=eff_from,
@@ -369,6 +392,7 @@ def compute_for_bill(conn: sqlite3.Connection, bill_id: str) -> dict[str, int]:
                 fingerprint_ops, baseline_yaml),
             text_sha256=text_sha,
             proposed_by="auto" if patched_yaml else None,
+            review=review,
         )
         if outcome == "unchanged":
             counts["unchanged"] += 1
@@ -418,7 +442,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
                     ops_fingerprint: str,
                     text_sha256: str | None,
                     proposed_by: str | None,
-                    legacy_fingerprint: str | None = None) -> str:
+                    legacy_fingerprint: str | None = None,
+                    review: str | None = None) -> str:
     """Insert/update one variant row. Returns 'inserted' | 'updated' |
     'unchanged'.
 
@@ -443,8 +468,8 @@ def _upsert_variant(conn: sqlite3.Connection, bill_id: str, encoding_id: str,
             return "unchanged"
         # A fingerprint from an older scheme is compared under its own
         # definition, so a definition change alone does not claim the
-        # bill changed.
-        superseded_llm = (row["proposed_by"] == "llm"
+        # bill changed. Nor does a hold for review.
+        superseded_llm = (not review and row["proposed_by"] == "llm"
                           and inputs_changed(row["source_ops_fingerprint"],
                                              ops_fingerprint,
                                              legacy_fingerprint))

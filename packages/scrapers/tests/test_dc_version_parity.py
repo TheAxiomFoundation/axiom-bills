@@ -262,6 +262,7 @@ def _expect(versions, *, before=None, requested=None, fetched=False, stored=(), 
             "versions_seen": len(versions) + alternates,
             "fetched": int(fetched),
             "skipped": int(not fetched),
+            "unreadable_format": 0,
         },
         {"bills": 1, "with_sections": 0, "with_ops": 0},
         sorted(

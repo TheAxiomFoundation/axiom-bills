@@ -1155,8 +1155,11 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
     row is stamped superseded so the encode queue sees it. A remote
     fingerprint from an older scheme is compared under its own
     definition (variants.inputs_changed): if only the definition moved,
-    the row is left for redrafting with no stamp.
+    the row is left for redrafting with no stamp. A row held for review
+    gets neither the proposal nor the stamp.
     """
+    from .variants import REVIEW_NOTE_PREFIX
+
     counts = {"candidates": 0, "hydrated": 0, "stale_remote": 0,
               "older_scheme": 0}
     local = _local(db_path)
@@ -1172,7 +1175,8 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
              WHERE v.patched_yaml IS NULL
                AND v.tier IN ('list', 'structural')
                AND v.source_ops_fingerprint IS NOT NULL
-        """)]
+               AND coalesce(v.note, '') NOT LIKE ? || '%'
+        """, (REVIEW_NOTE_PREFIX,))]
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "no such column" in str(exc):
             local.close()
@@ -1289,12 +1293,14 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
     hourly. Run after ``hydrate-diffs`` and before ``reconcile``: the
     fingerprints have to come from the hydrated diffs, or every section
     ``hydrate-diffs`` keeps would miss its stored verdict.
+    For the same reason, run it after ``index-encodings`` and
+    ``propose-llm-variants``.
     Every candidate section's fingerprint is recomputed from the fresh
-    local diffs (the exact skip key ``reconcile`` uses), and any remote
+    local rows (the exact skip key ``reconcile`` uses), and any remote
     row whose fingerprint still matches is copied down so the LLM is
     only called for genuinely new or changed sections.
     """
-    from .reconcile_llm import candidate_sections, section_fingerprint
+    from .reconcile_llm import candidate_sections, verdict_fingerprint
 
     counts = {"candidates": 0, "hydrated": 0, "stale_remote": 0}
     local = _local(db_path)
@@ -1322,7 +1328,7 @@ def hydrate_reconciliations(db_path: str) -> dict[str, int]:
         diffs = (json.loads(row["diffs"])
                  if isinstance(row["diffs"], str) else row["diffs"])
         for section in candidate_sections(diffs):
-            fingerprint = section_fingerprint(section)
+            fingerprint = verdict_fingerprint(local, row["id"], diffs, section)
             existing = local.execute(
                 """
                 SELECT fingerprint FROM bill_reconciliations

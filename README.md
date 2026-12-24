@@ -193,7 +193,7 @@ precompute-variants                    # ops × encodings → rule_variants
 hydrate-variants                       # reuse prior LLM proposals from Supabase
 propose-llm-variants                   # draft the rest via Claude
 hydrate-reconciliations                # reuse prior verdicts from Supabase
-reconcile -j us                        # agentic bill↔encoding verdicts → bill_reconciliations
+reconcile -j us --limit 10             # agentic bill↔encoding verdicts → bill_reconciliations
 sync-supabase                          # push everything up
 export-variants --out ./patches        # patched YAML + manifest for downstream
 ```

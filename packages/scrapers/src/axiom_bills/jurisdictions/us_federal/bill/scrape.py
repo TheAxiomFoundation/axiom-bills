@@ -13,12 +13,15 @@ events.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
-from axiom_bills._common.base import BillScraper
+import httpx
+
+from axiom_bills._common.base import BillScraper, ScrapeFailed
 from axiom_bills._common.models import (
     Bill,
     BillAction,
@@ -58,6 +61,7 @@ TYPE_DISPLAY: dict[str, str] = {
 }
 
 ET = ZoneInfo("America/New_York")
+BILL_ID = re.compile(rf"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]{{0,4}}")
 
 
 def _action_text_chamber(text: str) -> Chamber | None:
@@ -80,6 +84,13 @@ def _parse_action_datetime(action: dict) -> datetime:
     else:
         iso = f"{date_str}T00:00:00"
     return datetime.fromisoformat(iso).replace(tzinfo=ET)
+
+
+def _reason(error: Exception) -> str:
+    """Why a request or a bill failed. Leaves out other errors' text, which can hold the API key."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return str(error) if isinstance(error, ScrapeFailed) else type(error).__name__
 
 
 class FederalScraper(BillScraper):
@@ -137,27 +148,55 @@ class FederalScraper(BillScraper):
 
         Internal pagination breaks early on the since-cursor so refresh
         runs don't traverse the entire Congress every time.
+
+        Raises ScrapeFailed at the first bill it can't read: going on would move
+        the cursor past that bill.
         """
         if self.bill_ids:
-            for raw in self.bill_ids:
-                bill_type, _, number = raw.partition("/")
-                stub = {"type": bill_type, "number": number}
-                full = self._fetch_bill(stub)
-                if full is not None:
-                    print(f"  fetched {full.number}", file=sys.stderr, flush=True)
-                    yield full
-            return
+            bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
+        else:
+            bill_ids = self._list_bill_ids()
+            if self.limit is None:
+                # Read it all first: saving only the newest would move the cursor past the rest.
+                bill_ids = list(bill_ids)
 
-        count = 0
-        for stub in self._list_bills():
-            full = self._fetch_bill(stub)
-            if full is None:
+        count, seen = 0, set()
+        for bill_id in bill_ids:
+            if bill_id in seen:
                 continue
+            seen.add(bill_id)
+            if not BILL_ID.fullmatch(bill_id):
+                raise ScrapeFailed(f"Couldn't read {bill_id!r}: not an id like hr/7024")
+            try:
+                full = self._fetch_bill(bill_id)
+            except Exception as error:
+                raise ScrapeFailed(f"Couldn't read {bill_id}: {_reason(error)}") from None
             count += 1
             print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
-            if self.limit is not None and count >= self.limit:
+            if self.limit is not None and not self.bill_ids and count >= self.limit:
                 return
+
+    def _get(self, url: str, **params) -> dict:
+        """One JSON reply. A failure's message has its status and never the API key."""
+        params = {"api_key": self.api_key, "format": "json", **params}
+        try:
+            response = self.http.get(url, params=params)
+        except httpx.HTTPError as error:
+            raise ScrapeFailed(_reason(error)) from None
+        if not response.is_success:
+            raise ScrapeFailed(f"HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ScrapeFailed("a reply that isn't JSON") from None
+        return payload if isinstance(payload, dict) else {}
+
+    def _list_bill_ids(self) -> Iterator[str]:
+        for place, stub in self._list_bills():
+            if not (isinstance(stub, dict) and stub.get("type") and stub.get("number")):
+                raise ScrapeFailed(f"The bill list has no bill type or number at {place}")
+            yield f"{stub['type']}/{stub['number']}".lower()
 
     def _list_bills(self):
         """Paginate the recent-bills endpoint for the active Congress.
@@ -171,42 +210,39 @@ class FederalScraper(BillScraper):
         page_size = 250
         while True:
             url = f"{API_ROOT}/bill/{self.congress}"
-            params = {
-                "api_key": self.api_key,
-                "format": "json",
-                "limit": page_size,
-                "offset": offset,
-                "sort": "updateDate desc",
-            }
-            payload = self.http.get_json(url, params=params)
-            stubs = payload.get("bills", [])
+            try:
+                payload = self._get(url, limit=page_size, offset=offset, sort="updateDate desc")
+            except ScrapeFailed as error:
+                raise ScrapeFailed(f"Couldn't read the bill list: {error}") from None
+            stubs = payload.get("bills")
+            if not isinstance(stubs, list):
+                raise ScrapeFailed("The bill list reply has no list of bills")
             if not stubs:
                 return
-            for stub in stubs:
-                if self.since is not None:
+            for position, stub in enumerate(stubs, start=1):
+                if self.since is not None and isinstance(stub, dict):
                     upd = stub.get("updateDate")
                     if upd and _parse_update_date(upd) < self.since:
                         return
-                yield stub
+                yield f"page {offset // page_size + 1}, position {position}", stub
             offset += page_size
             if self.limit is not None and offset >= self.limit:
                 return
             if not payload.get("pagination", {}).get("next"):
                 return
 
-    def _fetch_bill(self, stub: dict) -> Bill | None:
-        bill_type = stub["type"].lower()
-        number = stub["number"]
-        chamber = TYPE_CHAMBER.get(bill_type)
-        if chamber is None:
-            return None
+    def _fetch_bill(self, bill_id: str) -> Bill:
+        bill_type, _, number = bill_id.partition("/")
+        chamber = TYPE_CHAMBER[bill_type]
 
         url = f"{API_ROOT}/bill/{self.congress}/{bill_type}/{number}"
-        try:
-            detail = self.http.get_json(url, params={"api_key": self.api_key, "format": "json"})
-        except Exception:
-            return None
-        body = detail.get("bill", {})
+        detail = self._get(url)
+        if "bill" not in detail:
+            raise ScrapeFailed("no bill in the reply")
+        body = detail["bill"]
+        got = tuple(str(body.get(key)).lower() for key in ("congress", "type", "number"))
+        if got != (str(self.congress), bill_type, number):
+            raise ScrapeFailed("the reply is for another bill, or names none")
 
         actions = list(self._fetch_actions(bill_type, number))
         versions = list(self._fetch_text_versions(bill_type, number))
@@ -241,10 +277,13 @@ class FederalScraper(BillScraper):
 
     def _fetch_actions(self, bill_type: str, number: int):
         url = f"{API_ROOT}/bill/{self.congress}/{bill_type}/{number}/actions"
-        payload = self.http.get_json(
-            url, params={"api_key": self.api_key, "format": "json", "limit": 250}
-        )
-        for action in payload.get("actions", []):
+        try:
+            payload = self._get(url, limit=250)
+        except ScrapeFailed as error:
+            raise ScrapeFailed(f"its actions: {error}") from None
+        if not isinstance(payload.get("actions"), list):
+            raise ScrapeFailed("no list of actions in the reply")
+        for action in payload["actions"]:
             text = action.get("text", "").strip()
             if not text:
                 continue

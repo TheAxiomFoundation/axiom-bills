@@ -721,7 +721,8 @@ def fetch_texts(jurisdiction: str, limit: int | None) -> None:
         f"Bills seen: {counts['bills_seen']}  "
         f"versions: {counts['versions_seen']}  "
         f"fetched: {counts['fetched']}  "
-        f"skipped: {counts['skipped']}"
+        f"skipped: {counts['skipped']}  "
+        f"unreadable format: {counts['unreadable_format']}"
     )
 
 
@@ -872,11 +873,15 @@ def hydrate_reconciliations() -> None:
     """Copy still-valid reconciliation verdicts from Supabase into
     local SQLite.
 
-    Run after `precompute-diffs` and before `reconcile` when working
-    from a fresh database (CI does this every run): any remote verdict
-    whose section fingerprint still matches the locally recomputed one
-    is copied down, so `reconcile` skips those sections instead of
-    re-spending tokens. Requires SUPABASE_URL and SUPABASE_SERVICE_KEY.
+    Run after `index-encodings`, `precompute-diffs`, `hydrate-diffs`,
+    `precompute-variants`, `hydrate-variants` and `propose-llm-variants`,
+    in that order, and before `reconcile`, when working from a fresh
+    database (CI does this every run): any remote verdict whose
+    fingerprint still matches the locally recomputed one is copied down,
+    so `reconcile` skips those sections instead of re-spending tokens.
+    The fingerprint covers the section, the encoded rules and the bill's
+    variant, so a step that runs later makes stored verdicts miss.
+    Requires SUPABASE_URL and SUPABASE_SERVICE_KEY.
     """
     from ._common.supabase_sync import hydrate_reconciliations as hydrate
     from ._common.db import DEFAULT_DB

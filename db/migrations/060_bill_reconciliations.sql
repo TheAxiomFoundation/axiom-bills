@@ -6,9 +6,14 @@
 -- where LayerDiff is { status, divergence, materiality, action,
 -- confidence, rationale, ambiguity?, upstreamQuote?, downstreamQuote? }.
 --
--- fingerprint = sha256 over canonical JSON of the section's ops (with
--- applied flags), before/after text shas, and the encoding file path —
--- unchanged inputs skip the LLM calls on re-runs.
+-- fingerprint = sha256 over canonical JSON of the bill's side (the
+-- section's heading, ops with applied flags, before/after text shas and
+-- encoding file path) and of the encoded model (every rule and atom of
+-- that file, and the bill's variant of it).
+-- reconcile_llm.verdict_fingerprint computes it and says what is left
+-- out. Unchanged inputs skip the LLM calls on re-runs, so everything it
+-- covers has to be in place before `hydrate-reconciliations` and
+-- `reconcile` run.
 CREATE TABLE IF NOT EXISTS bill_reconciliations (
   id               TEXT PRIMARY KEY,
   bill_id          TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,

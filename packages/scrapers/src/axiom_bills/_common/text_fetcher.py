@@ -59,7 +59,12 @@ def fetch_for_jurisdiction(
     prefer_format: tuple[str, ...] = ("html", "xml", "txt", "pdf"),
     db_path: str = DEFAULT_DB,
 ) -> dict[str, int]:
-    counts = {"bills_seen": 0, "versions_seen": 0, "fetched": 0, "skipped": 0}
+    # `unreadable_format` counts the skipped bills that have versions, but none in
+    # a format we read. D.C. works out formats its own way, so its count stays 0.
+    counts = {
+        "bills_seen": 0, "versions_seen": 0, "fetched": 0, "skipped": 0,
+        "unreadable_format": 0,
+    }
     http = RateLimitedClient(min_interval_per_host=0.3)
     is_dc = jurisdiction == "us-dc"
     try_fallbacks = is_dc or jurisdiction == "us"
@@ -114,6 +119,8 @@ def fetch_for_jurisdiction(
                             fmt_pref[v["format"].lower()],
                         ),
                     )
+                    if not candidates:
+                        counts["unreadable_format"] += 1
                 if not try_fallbacks:
                     candidates = candidates[:1]
                 for chosen in candidates:
