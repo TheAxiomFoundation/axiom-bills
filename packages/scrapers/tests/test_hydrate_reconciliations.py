@@ -26,8 +26,7 @@ SCHEMA_MIGRATIONS = [
     "001_init.sql",
     "004_encodings_and_citations.sql",
     "006_encoded_rules.sql",
-    "007_rule_variants.sql",             # 008 and 056 alter it
-    "008_rule_variant_provenance.sql",
+    "007_rule_variants.sql",             # 056 alters it
     "056_variant_source_tracking.sql",   # adds bills.diffs
     "057_bill_touch_flags.sql",          # adds bills.touches_rulespec
     "060_bill_reconciliations.sql",
@@ -216,7 +215,8 @@ def test_verdict_on_a_draft_with_the_stated_date_is_hydrated(tmp_path, monkeypat
     # hydration has to pass the bill's stated date on, as reconcile does.
     # Otherwise these verdicts are never copied down and every run pays again.
     stated = {"statutory_effective_from": "2027-01-01"}
-    db_path = _make_db(tmp_path)
+    db_path = _make_db(tmp_path, [*SCHEMA_MIGRATIONS,
+                                  "008_rule_variant_provenance.sql"])
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.executescript("""
