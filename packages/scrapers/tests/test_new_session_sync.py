@@ -350,16 +350,19 @@ def test_only_the_workflows_own_cursor_is_kept_to_the_congress(
 
 
 @pytest.mark.parametrize("url, key", [("", ""), ("", "test-key"), ("https://x.invalid", "")])
-def test_without_supabase_the_given_cursor_is_used_as_it_is(
-    tmp_path, monkeypatch, refresh, url, key
-):
+def test_without_supabase_the_given_cursor_is_used_as_it_is(monkeypatch, url, key):
     def no_client():
         raise AssertionError("asked Supabase")
 
+    monkeypatch.setenv("CONGRESS_API_KEY", "test-key")
     monkeypatch.setattr(supabase_sync, "_client", no_client)
     monkeypatch.setattr(supabase_sync, "SUPABASE_URL", url)
     monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", key)
-    assert refresh(_db(tmp_path, "fresh"), "--since", "2027-01-02") == 0
+    since = datetime(2027, 1, 2)
+    scraper = federal.FederalScraper(congress=120, since=since)
+    cli._keep_cursor_to_its_congress(scraper, from_option=True)
+
+    assert scraper.since == since
 
 
 @pytest.mark.parametrize("stored, fetched", [
