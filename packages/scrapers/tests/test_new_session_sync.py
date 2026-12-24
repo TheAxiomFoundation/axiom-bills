@@ -7,11 +7,17 @@ primary keys and the bills key (jurisdiction, session_id, chamber, number).
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
+from textwrap import dedent
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from axiom_bills import cli
@@ -31,6 +37,7 @@ from .test_section_preservation import _matched, _missed, _payload
 remote_db = remote_db_fake.remote_db
 
 NEW_YORK = ZoneInfo("America/New_York")
+WORKFLOW = Path(__file__).parents[3] / ".github/workflows/refresh-federal-bills.yml"
 
 
 class FakeHttp:
@@ -295,6 +302,8 @@ def test_a_congress_is_named_by_its_ordinal(monkeypatch, congress, ordinal):
 
 # ----------------------------------------------------------- the refresh cursor
 
+BEFORE, AFTER = "2026-12-30 12:00:00", "2027-01-02 12:00:00"
+
 
 @pytest.fixture
 def refresh(tmp_path, monkeypatch, remote_db):
@@ -302,6 +311,7 @@ def refresh(tmp_path, monkeypatch, remote_db):
     two bills Congress.gov lists was updated on January 1."""
     _on(monkeypatch, datetime(2027, 1, 3, 13, tzinfo=NEW_YORK))
     monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test-key")
 
     def run(db: str, *args: str) -> int:
         monkeypatch.setattr(cli, "DEFAULT_DB", db)
@@ -313,7 +323,8 @@ def refresh(tmp_path, monkeypatch, remote_db):
     return run
 
 
-def _store(db: str, congress: int, scraped: str) -> None:
+def _store(db: str, congress: int, scraped: str, error: str | None = None) -> None:
+    """An earlier scrape of a Congress."""
     _scrape_congress(db, congress)
     with connect(db) as conn:
         conn.execute(
@@ -321,56 +332,105 @@ def _store(db: str, congress: int, scraped: str) -> None:
             " (SELECT id FROM sessions WHERE name = ?)", (scraped, f"{congress}th Congress"))
         # The newest bill counts, so leave an older one next to it.
         conn.execute("UPDATE bills SET last_scraped_at = '2026-11-01 12:00:00' WHERE number = 'S.1'")
-        conn.execute("UPDATE scrape_runs SET started_at = ?", (scraped,))
+        conn.execute("UPDATE scrape_runs SET started_at = ?, finished_at = ?, error = ?"
+                     " WHERE rowid = (SELECT max(rowid) FROM scrape_runs)", (scraped, scraped, error))
 
 
-@pytest.mark.parametrize("since, stored, fetched", [
-    # The workflow's --since is the newest bill of any Congress.
-    ("2027-01-02T12:00:00+00:00", {119: "2027-01-02 12:00:00"}, 2),
-    ("2027-01-02T12:00:00+00:00", {120: "2026-12-30 12:00:00", 119: "2027-01-02 12:00:00"}, 2),
-    ("2027-01-02T12:00:00+00:00", {119: "2026-12-30 12:00:00", 120: "2027-01-02 12:00:00"}, 0),
-    # Any other --since was chosen by hand, whether later or earlier.
-    ("2027-01-02T12:00:00+00:00", {119: "2026-12-30 12:00:00"}, 0),
-    ("2027-01-02T12:00:00+00:00", {120: "2026-12-30 12:00:00"}, 0),
-    ("2026-12-30T12:00:00+00:00", {120: "2027-01-02 12:00:00"}, 2),
-    ("2027-01-02T11:00:00+00:00", {119: "2027-01-02 12:00:00"}, 0),
-    ("2027-01-02T12:00:00+00:00", {}, 0),
+@pytest.fixture
+def workflow(tmp_path, monkeypatch, capsys):
+    """Run the refresh workflow's cursor step and the start of its refresh step in
+    bash, as GitHub does, and return the arguments it gives `scrape`. In place of
+    `uv`, a stub prints what the cursor step's Python printed here."""
+    steps = {step.get("name"): step.get("run")
+             for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["refresh"]["steps"]}
+    cursor, refresh = steps["Determine federal cursor"], steps["Refresh federal bills"]
+    script = re.search(r"<<'PY'.*?\n(.*?)^PY$", cursor, re.DOTALL | re.MULTILINE)[1]
+    outputs, arguments, stub = (tmp_path / name for name in ("outputs", "arguments", "uv"))
+    stub.write_text(dedent("""\
+        #!/usr/bin/env bash
+        case "$*" in
+          *" python -") printf '%s' "$PRINTED" ;;
+          *" scrape "*) printf '%s\\n' "${@:6}" > "$ARGUMENTS"; exit 9 ;;
+        esac
+    """))
+    stub.chmod(0o755)
+
+    def run(**inputs: str) -> list[str]:
+        monkeypatch.setenv("REQUESTED_CONGRESS", inputs.get("congress", ""))
+        capsys.readouterr()
+        exec(script, {})
+        env = {
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "CONGRESS_API_KEY": "test-key",
+            "FULL_REFRESH": inputs.get("full_refresh", "false"), "REQUESTED_LIMIT": "",
+            **{f"REQUESTED_{name}": inputs.get(name.lower(), "") for name in ("SINCE", "BILLS", "CONGRESS")},
+            "PRINTED": capsys.readouterr().out, "GITHUB_OUTPUT": str(outputs), "ARGUMENTS": str(arguments),
+        }
+        outputs.write_text("")
+        bash = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+        subprocess.run([*bash, cursor], env=env, check=True, timeout=30)
+        printed = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+        filled = re.sub(r"\$\{\{ steps\.cursor\.outputs\.(\w+) \}\}",
+                        lambda output: printed.get(output[1], ""), refresh)
+        assert subprocess.run([*bash, filled], env=env, timeout=30).returncode == 9
+        return arguments.read_text().splitlines()
+
+    return run
+
+
+@pytest.mark.parametrize("stored, inputs, congress, fetched", [
+    ({}, {}, 120, 2),
+    ({119: AFTER}, {}, 120, 2),
+    ({120: BEFORE, 119: AFTER}, {}, 120, 2),
+    ({119: BEFORE, 120: AFTER}, {}, 120, 0),
+    ({119: BEFORE, 120: AFTER}, {"congress": "119"}, 119, 2),
+    ({120: BEFORE, 119: AFTER}, {"congress": "119"}, 119, 0),
+    # What a person asks for goes before the stored bills.
+    ({120: BEFORE}, {"since": "2027-01-02"}, 120, 0),
+    ({}, {"since": "2027-01-02", "congress": "118"}, 118, 0),
+    ({120: AFTER}, {"since": "2026-12-30"}, 120, 2),
+    ({120: AFTER}, {"full_refresh": "true"}, 120, 2),
 ])
-def test_only_the_workflows_own_cursor_is_kept_to_the_congress(
-    tmp_path, monkeypatch, remote_db, refresh, since, stored, fetched
+def test_the_refresh_workflow_has_a_cursor_for_each_congress(
+    tmp_path, remote_db, refresh, workflow, stored, inputs, congress, fetched
 ):
-    earlier = _db(tmp_path, "earlier")
-    for congress, scraped in stored.items():
-        _store(earlier, congress, scraped)
+    earlier, fresh = _db(tmp_path, "earlier"), _db(tmp_path, "fresh")
+    for stored_congress, scraped in stored.items():
+        _store(earlier, stored_congress, scraped)
     supabase_sync.sync(earlier)
-    monkeypatch.setattr(supabase_sync, "SUPABASE_URL", "https://remote.example.invalid")
-    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test-key")
 
-    assert refresh(_db(tmp_path, "fresh"), "--since", since) == fetched
+    assert refresh(fresh, *workflow(**inputs)) == fetched
+    with connect(fresh) as conn:
+        [[name]] = conn.execute("SELECT name FROM sessions WHERE jurisdiction = 'us'").fetchall()
+    assert name == f"{congress}th Congress"
 
 
-@pytest.mark.parametrize("url, key", [("", ""), ("", "test-key"), ("https://x.invalid", "")])
-def test_without_supabase_the_given_cursor_is_used_as_it_is(
-    tmp_path, monkeypatch, refresh, url, key
+def test_a_refresh_that_begins_before_noon_stays_with_its_congress(
+    tmp_path, monkeypatch, remote_db, refresh, workflow
 ):
-    def no_client():
-        raise AssertionError("asked Supabase")
+    earlier, fresh = _db(tmp_path, "earlier"), _db(tmp_path, "fresh")
+    _store(earlier, 119, AFTER)
+    supabase_sync.sync(earlier)
+    _on(monkeypatch, datetime(2027, 1, 3, 11, 59, tzinfo=NEW_YORK))
+    arguments = workflow()
+    _on(monkeypatch, datetime(2027, 1, 3, 12, 0, tzinfo=NEW_YORK))
 
-    monkeypatch.setattr(supabase_sync, "_client", no_client)
-    monkeypatch.setattr(supabase_sync, "SUPABASE_URL", url)
-    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", key)
-    assert refresh(_db(tmp_path, "fresh"), "--since", "2027-01-02") == 0
+    assert refresh(fresh, *arguments) == 0
+    with connect(fresh) as conn:
+        [session] = conn.execute("SELECT * FROM sessions WHERE jurisdiction = 'us'").fetchall()
+    assert (session["name"], session["is_current"]) == ("119th Congress", 0)
 
 
 @pytest.mark.parametrize("stored, fetched", [
-    ({}, 2),
-    ({119: "2027-01-02 12:00:00"}, 2),
-    ({120: "2026-12-30 12:00:00", 119: "2027-01-02 12:00:00"}, 2),
-    ({119: "2026-12-30 12:00:00", 120: "2027-01-02 12:00:00"}, 0),
+    ([], 2),
+    ([(119, AFTER)], 2),
+    ([(120, BEFORE), (119, AFTER)], 2),
+    ([(119, BEFORE), (120, AFTER)], 0),
+    # After a scrape that failed halfway, the older bills are still unread.
+    ([(119, AFTER), (120, "2027-01-03 12:00:00", "ScrapeFailed: HTTP 503")], 2),
 ])
 def test_the_local_cursor_is_kept_to_the_congress(tmp_path, refresh, stored, fetched):
     db = _db(tmp_path, "local")
-    for congress, scraped in stored.items():
-        _store(db, congress, scraped)
+    for scrape in stored:
+        _store(db, *scrape)
 
     assert refresh(db) == fetched
