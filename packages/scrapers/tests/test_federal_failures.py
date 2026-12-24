@@ -150,6 +150,18 @@ def test_the_workflow_saves_the_rest_and_then_fails_with_the_missed_bills(congre
     assert run("sync-supabase").exit_code == 0
 
 
+def test_the_note_of_missed_bills_cannot_be_pushed(congress, run) -> None:
+    congress.broken = {"hr/2": NOT_FOUND}
+    run(*SCRAPE)
+    assert run("push-refresh-state", "-j", "us").exit_code == 2
+
+
+def test_an_older_database_still_scrapes_and_syncs(congress, run) -> None:
+    with sqlite3.connect(cli.DEFAULT_DB) as conn:
+        conn.execute("DROP TABLE refresh_state")
+    assert (run(*SCRAPE).exit_code, run("sync-supabase").exit_code) == (0, 0)
+
+
 def test_a_clean_scrape_forgets_what_an_earlier_one_missed(congress, run) -> None:
     congress.broken = {"hr/2": NOT_FOUND}
     run(*SCRAPE)

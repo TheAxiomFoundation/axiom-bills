@@ -9,6 +9,7 @@ axiom-bills list
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -592,7 +593,12 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
 
 def _take_federal_misses() -> list[str]:
     """Read the bills the last federal scrape missed, and forget them."""
-    note = read_refresh_state("us", FEDERAL_MISSES, DEFAULT_DB)
+    try:
+        note = read_refresh_state("us", FEDERAL_MISSES, DEFAULT_DB)
+    except sqlite3.OperationalError as error:
+        if "no such table" not in str(error):
+            raise
+        return []  # a database from before the table was added
     with connect(DEFAULT_DB) as conn:
         conn.execute("DELETE FROM refresh_state WHERE jurisdiction = 'us'")
     return note.pending if note else []
@@ -887,6 +893,8 @@ def push_refresh_state(jurisdiction: str) -> None:
     SUPABASE_SERVICE_KEY.
     """
     from ._common.supabase_sync import push_refresh_state as push
+    if jurisdiction == "us":
+        raise click.UsageError("The federal scrape has no refresh state to save.")
     counts = push(DEFAULT_DB, jurisdiction)
     click.echo(f"  sessions {counts['sessions']}")
 
