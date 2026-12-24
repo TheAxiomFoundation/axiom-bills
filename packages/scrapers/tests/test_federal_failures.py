@@ -233,6 +233,7 @@ def test_the_note_of_fetched_bills_stays_out_of_supabase(congress, runner) -> No
     congress.broken = {"hr/1": NOT_FOUND}
     again = ["scrape", "-j", "us", "--since", "2026-11-01"]
     assert CliRunner().invoke(cli.main, again).exit_code == 0
+    assert CliRunner().invoke(cli.main, ["push-refresh-state", "-j", "us"]).exit_code == 2
     assert runner.sync() == 3
     assert list(runner.table.rows) == [("us", "119th Congress")]
 
@@ -243,6 +244,10 @@ def test_a_list_that_cannot_be_read_does_not_pass_for_an_empty_one(congress, run
     congress.broken, congress.listed = {}, []
     runner.table.error = httpx.Response(400, text="down")
     assert runner.run() == (0, 1)
+    # Syncing the same database again finishes the job.
+    assert runner.sync() == 1
+    runner.table.error = None
+    assert (runner.sync(), runner.pending) == (3, ["hr/1"])
 
 
 def test_a_saved_row_that_names_no_congress_is_reported_and_kept(congress, runner) -> None:

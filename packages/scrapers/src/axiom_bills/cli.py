@@ -12,6 +12,7 @@ import json
 import re
 import time
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -605,6 +606,12 @@ def _forget_federal_fetches() -> dict[str, list[str]]:
     return {row["session_name"].removeprefix(FETCHED): json.loads(row["pending"]) for row in rows}
 
 
+def _note_federal_fetches(fetched: Mapping[str, Iterable[str]]) -> None:
+    for name, bills in fetched.items():
+        note = RefreshState(feed_cursor="", pending=sorted(bills))
+        write_refresh_state("us", FETCHED + name, note, DEFAULT_DB)
+
+
 def _scrape_federal(scraper: FederalScraper) -> None:
     """Scrape, and keep the bills it misses in Supabase for the next run.
 
@@ -662,10 +669,8 @@ def _scrape_federal(scraper: FederalScraper) -> None:
         push_refresh_state(DEFAULT_DB, "us")
     if named and NOT_FOUND in scraper.failed.values():
         raise SystemExit(1)
-    for name, bills in fetched.items():
-        # sync-supabase takes these off the list once they are stored.
-        note = RefreshState(feed_cursor="", pending=sorted(bills))
-        write_refresh_state("us", FETCHED + name, note, DEFAULT_DB)
+    # sync-supabase takes these off the list once they are stored.
+    _note_federal_fetches(fetched)
 
 
 def _settle_federal_retries() -> None:
@@ -680,20 +685,21 @@ def _settle_federal_retries() -> None:
         return
     try:
         hydrate_refresh_state(DEFAULT_DB, "us")
-    except RuntimeError as error:
+        states = refresh_states("us", DEFAULT_DB)
+        stored = 0
+        for name, state in states.items():
+            left = [b for b in state.pending if b not in fetched.get(name, ())]
+            stored += len(state.pending) - len(left)
+            state.pending = left
+            write_refresh_state("us", name, state, DEFAULT_DB)
+        if stored:
+            push_refresh_state(DEFAULT_DB, "us")
+    except Exception as error:
         if "refresh_state is missing" not in str(error):
+            _note_federal_fetches(fetched)  # so that another sync tries again
             raise
         click.echo(f"No list of missed bills: {error}", err=True)
         return
-    states = refresh_states("us", DEFAULT_DB)
-    stored = 0
-    for name, state in states.items():
-        left = [b for b in state.pending if b not in fetched.get(name, ())]
-        stored += len(state.pending) - len(left)
-        state.pending = left
-        write_refresh_state("us", name, state, DEFAULT_DB)
-    if stored:
-        push_refresh_state(DEFAULT_DB, "us")
     missed = [f"{b} ({name})" for name, state in states.items() for b in state.pending]
     if missed:
         click.echo(f"Synced, but still missing {len(missed)} bills: {', '.join(missed)}", err=True)
@@ -989,6 +995,9 @@ def push_refresh_state(jurisdiction: str) -> None:
     SUPABASE_SERVICE_KEY.
     """
     from ._common.supabase_sync import push_refresh_state as push
+    if jurisdiction == "us":
+        # An older local list would erase what other runs have saved since.
+        raise click.UsageError("scrape and sync-supabase save the federal list themselves.")
     counts = push(DEFAULT_DB, jurisdiction)
     click.echo(f"  sessions {counts['sessions']}")
 
