@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 from datetime import datetime
 from typing import Iterator
 from zoneinfo import ZoneInfo
@@ -61,7 +60,6 @@ TYPE_DISPLAY: dict[str, str] = {
 }
 
 ET = ZoneInfo("America/New_York")
-NOT_FOUND = "HTTP 404"  # the reason for a bill Congress.gov doesn't have
 
 
 def _action_text_chamber(text: str) -> Chamber | None:
@@ -124,17 +122,10 @@ class FederalScraper(BillScraper):
         # updateDate is older than this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
-        # Bill ids that earlier runs missed, then what this run did.
-        self.pending: list[str] = []
-        self.max_retries = 0
-        self.reads_list = True  # off for an earlier Congress, which only has retries
-        self.retry_until = float("inf")  # on time.monotonic()'s clock
-        self.fetched: set[str] = set()
-        self.failed: dict[str, str] = {}  # id → reason
+        self.failed: dict[str, str] = {}  # the bills the last run missed, and why
 
     def session(self) -> Session:
-        return Session(name=f"{self.congress}th Congress",
-                       is_current=self.congress == _current_congress())
+        return Session(name=f"{self.congress}th Congress", is_current=True)
 
     def scrape(self) -> ScrapeResult:
         """Bulk-mode entrypoint (used by tests and one-shot backfills).
@@ -156,30 +147,24 @@ class FederalScraper(BillScraper):
 
         Raises ScrapeFailed at the end, naming any bills it couldn't fetch.
         """
-        self.fetched, self.failed = set(), {}
+        self.failed = {}
         if self.bill_ids:
-            bill_ids = [bill_id.lower() for bill_id in self.bill_ids]
-        elif self.reads_list:
+            bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
+        else:
             # Read it all first: saving only the newest would move the cursor past the rest.
             bill_ids = [f"{stub['type'].lower()}/{stub['number']}" for stub in self._list_bills()]
-        else:
-            bill_ids = []
-        # A missed bill waits its turn even when the list has it again.
-        retries = self.pending[: self.max_retries]
-        bill_ids = [b for b in bill_ids if b not in self.pending] + retries
 
+        count = 0
         for bill_id in dict.fromkeys(bill_ids):
-            if bill_id in retries and time.monotonic() >= self.retry_until:
-                continue  # stays on the retry list
             try:
                 full = self._fetch_bill(bill_id)
             except Exception as error:
                 self.failed[bill_id] = _reason(error)
                 continue
-            self.fetched.add(bill_id)
-            print(f"  [{len(self.fetched)}] {full.number}", file=sys.stderr, flush=True)
+            count += 1
+            print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
-            if self.limit is not None and not self.bill_ids and len(self.fetched) >= self.limit:
+            if self.limit is not None and not self.bill_ids and count >= self.limit:
                 break
 
         if self.failed:
@@ -225,12 +210,14 @@ class FederalScraper(BillScraper):
 
     def _fetch_bill(self, bill_id: str) -> Bill:
         bill_type, _, number = bill_id.partition("/")
-        chamber = TYPE_CHAMBER[bill_type]
+        chamber = TYPE_CHAMBER.get(bill_type)
+        if chamber is None or not number.isdecimal():
+            raise ScrapeFailed("not an id like hr/7024")
 
         url = f"{API_ROOT}/bill/{self.congress}/{bill_type}/{number}"
         response = self.http.get(url, params={"api_key": self.api_key, "format": "json"})
         if response.status_code == 404:
-            raise ScrapeFailed(NOT_FOUND)
+            raise ScrapeFailed("HTTP 404")
         detail = response.json()
         if "bill" not in detail:
             raise ScrapeFailed("no bill in the reply")
@@ -275,8 +262,8 @@ class FederalScraper(BillScraper):
         payload = self.http.get_json(
             url, params={"api_key": self.api_key, "format": "json", "limit": 250}
         )
-        if "actions" not in payload:
-            raise ScrapeFailed("no actions in the reply")
+        if not isinstance(payload.get("actions"), list):
+            raise ScrapeFailed("no list of actions in the reply")
         for action in payload["actions"]:
             text = action.get("text", "").strip()
             if not text:
