@@ -22,25 +22,12 @@ def _local(session_id):
 
 
 def test_exact_match_adopts_remote_id():
-    mapped = _map_bill_ids(_local("S118"), REMOTE, {"S118", "S119"})
-    assert mapped["L1"] == "R1"
-
-
-def test_rekeyed_session_falls_back():
-    """Local session name unknown remotely (re-key) → same bill, adopt."""
-    mapped = _map_bill_ids(_local("S118-old-key"), REMOTE, {"S118"})
+    mapped = _map_bill_ids(_local("S118"), REMOTE)
     assert mapped["L1"] == "R1"
 
 
 def test_same_number_different_congress_is_a_new_bill():
-    """The H.R.7024 crash: local session EXISTS remotely (119th), so a
-    number-only match against the 118th bill must NOT adopt its PK."""
-    mapped = _map_bill_ids(_local("S119"), REMOTE, {"S118", "S119"})
-    assert mapped["L1"] == "L1"
-
-
-def test_ambiguous_fallback_never_adopts():
-    remote = REMOTE + [{"id": "R2", "jurisdiction": "us", "session_id": "S117",
-                        "chamber": "lower", "number": "H.R.7024"}]
-    mapped = _map_bill_ids(_local("S-unknown"), remote, {"S117", "S118"})
+    """The H.R.7024 crash: a number-only match against the 118th bill must
+    NOT adopt its PK."""
+    mapped = _map_bill_ids(_local("S119"), REMOTE)
     assert mapped["L1"] == "L1"

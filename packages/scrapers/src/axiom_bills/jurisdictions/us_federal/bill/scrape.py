@@ -115,7 +115,10 @@ class FederalScraper(BillScraper):
         self.since = since
 
     def session(self) -> Session:
-        return Session(name=f"{self.congress}th Congress", is_current=True)
+        return Session(
+            name=f"{self.congress}th Congress",
+            is_current=self.congress == _current_congress(),
+        )
 
     def scrape(self) -> ScrapeResult:
         """Bulk-mode entrypoint (used by tests and one-shot backfills).
@@ -343,10 +346,11 @@ def _parse_update_date(s: str) -> datetime:
 
 
 def _current_congress() -> int:
-    """Congress numbering: 119th Congress runs 2025-01-03 → 2027-01-03."""
-    year = datetime.now().year
-    # Congresses are biennial starting 1789. Each spans two years; the
-    # Nth Congress begins Jan 3 of the odd year 1789 + 2*(N-1).
-    base = 1789
-    # Bias so a year like 2026 (mid-119th) returns 119.
-    return ((year - base) // 2) + 1
+    """The Congress sitting today in Washington.
+
+    Congresses are biennial starting 1789. The Nth begins on January 3 of
+    1789 + 2*(N-1): the 119th runs 2025-01-03 → 2027-01-03.
+    """
+    today = datetime.now(ET)
+    year = today.year - ((today.month, today.day) < (1, 3))
+    return (year - 1789) // 2 + 1
