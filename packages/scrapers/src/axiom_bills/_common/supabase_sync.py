@@ -249,6 +249,21 @@ def _remote_session_ids(
     }
 
 
+def newest_federal_scrape(session_name: str) -> str | None:
+    """When a bill of this Congress was last scraped, or None if none is stored."""
+    with _client() as client:
+        session_id = _remote_session_ids(
+            client, [{"id": "", "jurisdiction": "us", "name": session_name}]).get("")
+        rows = session_id and _select_all(client, "bills", {
+            "select": "last_scraped_at",
+            "jurisdiction": "eq.us",
+            "session_id": f"eq.{session_id}",
+            "order": "last_scraped_at.desc",
+            "limit": "1",
+        })
+    return rows[0]["last_scraped_at"] if rows else None
+
+
 def _map_bill_ids(rows: list[dict], remote_rows: list[dict]) -> dict[str, str]:
     """Pure mapping logic (extracted for testability): local bill id →
     remote bill id where the same bill already exists remotely.

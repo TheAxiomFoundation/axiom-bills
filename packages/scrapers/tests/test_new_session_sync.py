@@ -12,10 +12,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from click.testing import CliRunner
 
-from axiom_bills._common import supabase_sync
+from axiom_bills import cli
+from axiom_bills._common import base, supabase_sync
 from axiom_bills._common.db import connect, write, write_streaming
-from axiom_bills._common.reconcile_llm import section_fingerprint
+from axiom_bills._common.reconcile_llm import verdict_fingerprint
 from axiom_bills._common.variants import FINGERPRINT_SCHEME
 from axiom_bills.jurisdictions.us_federal.bill import scrape as federal
 from axiom_bills.jurisdictions.us_md.bill.scrape import MarylandScraper
@@ -33,6 +35,9 @@ NEW_YORK = ZoneInfo("America/New_York")
 
 class FakeHttp:
     """Congress.gov with an H.R.1 and an S.1, and Maryland with two bills."""
+
+    def close(self) -> None:
+        pass
 
     def get(self, url: str, **kwargs) -> httpx.Response:
         return httpx.Response(200, json=self._reply(url))
@@ -52,7 +57,8 @@ class FakeHttp:
             congress, bill_type, number = url.split("/")[-3:]
             return {"bill": {"congress": int(congress), "type": bill_type.upper(),
                              "number": number, "title": f"Title of {bill_type}/{number}"}}
-        return {"bills": [{"type": "HR", "number": "1"}, {"type": "S", "number": "1"}]}
+        return {"bills": [{"type": "HR", "number": "1", "updateDate": "2027-01-01"},
+                          {"type": "S", "number": "1", "updateDate": "2027-01-01"}]}
 
 
 def _on(monkeypatch, now: datetime) -> None:
@@ -108,6 +114,20 @@ def test_a_new_congress_keeps_its_own_bill_id(stored):
         [bill("new", "S120")], [bill(f"bill-{s}", s) for s in stored])
 
     assert mapped == {"new": "new"}
+
+
+@pytest.mark.parametrize("other", [
+    {"jurisdiction": "us-md"}, {"session_id": "S120"}, {"chamber": "upper"}, {"number": "H.R.2"},
+])
+def test_each_part_of_the_key_tells_two_bills_apart(other):
+    bill = {"jurisdiction": "us", "session_id": "S119", "chamber": "lower", "number": "H.R.1"}
+    stored = [{**bill, "id": "stored"}, {**bill, **other, "id": "stored-other"}]
+    local = [{**bill, "id": "local"}, {**bill, **other, "id": "local-other"}]
+
+    assert supabase_sync._map_bill_ids(local, stored) == {
+        "local": "stored", "local-other": "stored-other"}
+    assert supabase_sync._map_bill_ids(local, stored[:1]) == {
+        "local": "stored", "local-other": "local-other"}
 
 
 # ----------------------------------------------------------------- whole syncs
@@ -199,7 +219,7 @@ def _add_precomputed(db: str, section: dict, *, drafted: bool) -> None:
                 "INSERT INTO bill_reconciliations (id, bill_id, section_citation, payload,"
                 " fingerprint, model) VALUES (lower(hex(randomblob(16))), ?, ?, ?, ?, 'm')",
                 (bill_id, encoded["citation"], json.dumps(PAYLOAD),
-                 section_fingerprint(encoded)))
+                 verdict_fingerprint(conn, bill_id, {}, encoded)))
 
 
 @pytest.mark.parametrize("congress, expected", [(119, 1), (120, 0)])
@@ -228,10 +248,10 @@ def test_hydration_reads_only_the_same_congress(
 
 @pytest.mark.parametrize("now, congress, sitting", [
     (datetime(2026, 12, 24, 12, tzinfo=NEW_YORK), 119, True),
-    (datetime(2027, 1, 2, 23, 59, tzinfo=NEW_YORK), 119, True),
-    (datetime(2027, 1, 2, 23, 59, tzinfo=NEW_YORK), 120, False),
-    (datetime(2027, 1, 3, 0, 0, tzinfo=NEW_YORK), 119, False),
-    (datetime(2027, 1, 3, 0, 0, tzinfo=NEW_YORK), 120, True),
+    (datetime(2027, 1, 3, 11, 59, tzinfo=NEW_YORK), 119, True),
+    (datetime(2027, 1, 3, 11, 59, tzinfo=NEW_YORK), 120, False),
+    (datetime(2027, 1, 3, 12, 0, tzinfo=NEW_YORK), 119, False),
+    (datetime(2027, 1, 3, 12, 0, tzinfo=NEW_YORK), 120, True),
     (datetime(2027, 6, 1, 12, tzinfo=NEW_YORK), 119, False),
     (datetime(2027, 6, 1, 12, tzinfo=NEW_YORK), 120, True),
     (datetime(2028, 1, 1, 12, tzinfo=NEW_YORK), 120, True),
@@ -249,9 +269,93 @@ def test_only_the_sitting_congress_is_current(
 
 
 @pytest.mark.parametrize("now, congress", [
+    (datetime(2027, 1, 1, 0, 0, tzinfo=NEW_YORK), 119),
     (datetime(2027, 1, 2, 23, 59, tzinfo=NEW_YORK), 119),
-    (datetime(2027, 1, 3, 0, 0, tzinfo=NEW_YORK), 120),
+    (datetime(2027, 1, 3, 11, 59, tzinfo=NEW_YORK), 119),
+    (datetime(2027, 1, 3, 12, 0, tzinfo=NEW_YORK), 120),
 ])
-def test_the_default_congress_changes_on_january_3(monkeypatch, now, congress):
+def test_the_default_congress_changes_at_noon_on_january_3(monkeypatch, now, congress):
     _on(monkeypatch, now)
     assert federal.FederalScraper().congress == congress
+
+
+@pytest.mark.parametrize("congress, ordinal", [
+    (101, "101st"), (111, "111th"), (112, "112th"), (113, "113th"), (118, "118th"),
+    (119, "119th"), (120, "120th"), (121, "121st"), (122, "122nd"), (123, "123rd"),
+])
+def test_a_congress_is_named_by_its_ordinal(monkeypatch, congress, ordinal):
+    monkeypatch.setenv("CONGRESS_API_KEY", "test-key")
+    scraper = federal.FederalScraper(congress=congress)
+    scraper.http = FakeHttp()
+    bill = next(scraper.bills_iter())
+
+    assert scraper.session().name == bill.session_name == f"{ordinal} Congress"
+    assert bill.source_url == f"https://www.congress.gov/bill/{ordinal}-congress/house-bill/1"
+
+
+# ----------------------------------------------------------- the refresh cursor
+
+
+@pytest.fixture
+def refresh(tmp_path, monkeypatch, remote_db):
+    """Run `scrape -j us` on January 3 and count the bills it stores. Each of the
+    two bills Congress.gov lists was updated on January 1."""
+    _on(monkeypatch, datetime(2027, 1, 3, 13, tzinfo=NEW_YORK))
+    monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
+
+    def run(db: str, *args: str) -> int:
+        monkeypatch.setattr(cli, "DEFAULT_DB", db)
+        monkeypatch.setattr(cli, "write_streaming", lambda *a, db_path: write_streaming(*a, db_path=db))
+        result = CliRunner().invoke(cli.main, ["scrape", "-j", "us", *args])
+        assert result.exit_code == 0, result.output
+        return int(result.output.split("bills_seen=")[1].split()[0])
+
+    return run
+
+
+def _store(db: str, congress: int, scraped: str) -> None:
+    _scrape_congress(db, congress)
+    with connect(db) as conn:
+        conn.execute(
+            "UPDATE bills SET last_scraped_at = ? WHERE session_id ="
+            " (SELECT id FROM sessions WHERE name = ?)", (scraped, f"{congress}th Congress"))
+        conn.execute("UPDATE scrape_runs SET started_at = ?", (scraped,))
+
+
+@pytest.mark.parametrize("since, stored, fetched", [
+    # The workflow's --since is the newest bill of any Congress.
+    ("2027-01-02T12:00:00+00:00", {119: "2027-01-02 12:00:00"}, 2),
+    ("2027-01-02T12:00:00+00:00", {120: "2026-12-30 12:00:00", 119: "2027-01-02 12:00:00"}, 2),
+    ("2027-01-02T12:00:00+00:00", {119: "2026-12-30 12:00:00", 120: "2027-01-02 12:00:00"}, 0),
+    # An earlier --since than the newest bill still counts.
+    ("2026-12-30T12:00:00+00:00", {120: "2027-01-02 12:00:00"}, 2),
+])
+def test_the_given_cursor_is_kept_to_the_congress(
+    tmp_path, monkeypatch, remote_db, refresh, since, stored, fetched
+):
+    earlier = _db(tmp_path, "earlier")
+    for congress, scraped in stored.items():
+        _store(earlier, congress, scraped)
+    supabase_sync.sync(earlier)
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test-key")
+
+    assert refresh(_db(tmp_path, "fresh"), "--since", since) == fetched
+
+
+def test_without_supabase_the_given_cursor_is_used_as_it_is(tmp_path, monkeypatch, refresh):
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "")
+    assert refresh(_db(tmp_path, "fresh"), "--since", "2027-01-02") == 0
+
+
+@pytest.mark.parametrize("stored, fetched", [
+    ({}, 2),
+    ({119: "2027-01-02 12:00:00"}, 2),
+    ({120: "2026-12-30 12:00:00", 119: "2027-01-02 12:00:00"}, 2),
+    ({119: "2026-12-30 12:00:00", 120: "2027-01-02 12:00:00"}, 0),
+])
+def test_the_local_cursor_is_kept_to_the_congress(tmp_path, refresh, stored, fetched):
+    db = _db(tmp_path, "local")
+    for congress, scraped in stored.items():
+        _store(db, congress, scraped)
+
+    assert refresh(db) == fetched

@@ -1,8 +1,10 @@
 """A SQLite stand-in for the Supabase database, reached through a fake PostgREST.
 
 It has the tables, primary keys, unique keys and foreign keys of db/migrations,
-so a write that Postgres would refuse is refused here too. Nothing here touches
-a network.
+so a write that breaks one of them is refused. It is no more faithful than that:
+every refusal carries the code of a unique key (23505), and it accepts two rows
+with the same conflict key in one request, which Postgres refuses (21000).
+Nothing here touches a network.
 """
 from __future__ import annotations
 
@@ -45,8 +47,11 @@ class RemoteDb:
         if request.method == "POST":
             return self._upsert(table, params["on_conflict"], json.loads(request.content))
         select, order = params.pop("select", "*"), params.pop("order", "1")
+        limit = int(params.pop("limit", -1))
         where, values = ["1"], []
         for column, query in params.items():
+            if query.startswith("eq."):
+                query = f"in.({query[3:]})"
             assert query.startswith("in.(") and query.endswith(")"), query
             wanted = [_stored(column, v) for v in query[4:-1].split(",")]
             where.append(f"{column} IN ({','.join('?' * len(wanted))})")
@@ -56,9 +61,10 @@ class RemoteDb:
             self.conn.execute(f"DELETE {clause}", values)
             return httpx.Response(204)
         first, last = map(int, request.headers["Range"].split("-"))
+        size = last - first + 1 if limit < 0 else limit
         found = [dict(r) for r in self.conn.execute(
             f"SELECT {select} {clause} ORDER BY {order.replace('.', ' ')} LIMIT ? OFFSET ?",
-            [*values, last - first + 1, first],
+            [*values, size, first],
         )]
         for row in found:
             for column in {"diffs", "payload"} & row.keys():
