@@ -50,6 +50,14 @@ def _reasons(text: str) -> list[str]:
     ("Section 5 of the Foo Act (set out as a note under section 32 of title 26,"
      " United States Code)", NOTE_REVIEW),
     ("Paragraph (1) of section 5 of the Foo Act (26 U.S.C. 32 note)", NOTE_REVIEW),
+    ("Section 32 of the Foo Act (codified as a note at section 1 of title 26,"
+     " United States Code)", NOTE_REVIEW),
+    ("Section 32 of the Foo Act (set out as a note under subchapter A of chapter 1"
+     " of title 26, United States Code)", NOTE_REVIEW),
+    ("Section 32 of title 26, United States Code, note,", NOTE_REVIEW),
+    (f"Section 32(a)){IRC}", LABEL_REVIEW),
+    (f"Section 32 a){IRC}", LABEL_REVIEW),
+    (f"Section 32[a]{IRC}", LABEL_REVIEW),
     (f"Section 32(){IRC}", LABEL_REVIEW),
     (f"Section 32( ){IRC}", LABEL_REVIEW),
     (f"Section 32(a{IRC} (26 U.S.C. 32)", LABEL_REVIEW),
@@ -61,6 +69,7 @@ def _reasons(text: str) -> list[str]:
     (f"Section 32(a)(1)(A){IRC}", ""),
     (f"Section 32(c)(3)(D)(iii){IRC} (26 U.S.C. 32(c)(3)(D)(iii))", ""),
     (f"Section 32(a) (relating to notes and bonds){IRC}", ""),
+    (f"Section 32(a) (relating to notes under section 103){IRC}", ""),
     (f"Section 32 (as amended by this Act){IRC}", ""),
     ("Section 5 of the Foo Act (26 U.S.C. 32 et seq.)", ""),
     ("Subsection (a) of section 32 of title 26, United States Code,", ""),
@@ -84,6 +93,17 @@ def test_only_a_title_from_context_after_a_note_is_marked():
     # Prefixed headers are read first, so this title comes from a later note.
     prefixed = "Subsection (a) of section 5 of the Foo Act (26 U.S.C. 32 note)" + EDIT
     assert _reasons(chained + prefixed) == [NOTE_REVIEW, CONTEXT_REVIEW]
+    # The bill's own clause doesn't, so only what follows the note is in doubt.
+    assert _reasons(top + context + prefixed) == [NOTE_REVIEW, ""]
+    # A header with its own title settles "such title" again.
+    assert _reasons(note + direct + chained + chained) == [NOTE_REVIEW, "", "", ""]
+    # Prefixed, but the header before it in the bill takes its title from a note.
+    assert _reasons("Subsection (a) of section 32 of title 26, United States Code," + EDIT
+                    + "Apart from the header.\n" * 15 + note + chained + "Subsection (b) of section 25 of such title" + EDIT) \
+        == ["", CONTEXT_REVIEW, NOTE_REVIEW, CONTEXT_REVIEW]
+    for verb in ("repealed.\n", "further amended by striking ``x''.\n"):
+        unread = f"Section 101 of the Foo Act (42 U.S.C. 1395 note) is {verb}"
+        assert _reasons(direct + unread + chained) == ["", CONTEXT_REVIEW]
 
 
 NOTED = "Section 5 of the Foo Act (26 U.S.C. 32(a) note)" + EDIT

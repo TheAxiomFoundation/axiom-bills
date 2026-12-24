@@ -597,22 +597,33 @@ LABEL_REVIEW = "the section number is followed by a malformed label"
 
 _USC = r"U\.?\s*S\.?\s*C\.?"
 _SECTION_NUMBER = r"\d+[a-zA-Z]{0,3}(?:[-–]\d+[a-zA-Z]{0,3})?"
-_NOTE_CITATION_RE = re.compile(
+_NOTE_CITATION = (
     # "32 note", "32(a) note", "32(Note)"
     r"\d[a-zA-Z]{0,3}(?:\s*\([^()]*\))*?\s*\(?\s*(?:notes?|nt)\b"
-    rf"|{_USC}\s*(?:§+\s*)?notes?\b"
+    rf"|(?:{_USC}|United\s+States\s+Code)[\s,§(]*notes?\b"
     r"|\bnotes?\s+(?:set\s+(?:out|forth)\s+)?(?:as\s+a\s+note\s+)?"
-    r"(?:under|to|following|preceding|prec\.?)\s+(?:section|sec\.|§|chapter|\d)",
-    re.IGNORECASE,
+    r"(?:under|to|at|of|in|following|preceding|prec\.?)\s+"
+    r"(?:section|sec\.|§|(?:sub)?(?:chapter|title|part)|\d)"
 )
+_NOTE_CITATION_RE = re.compile(_NOTE_CITATION, re.IGNORECASE)
+# Also the ones _gather_headers doesn't take, such as "is repealed".
+_NOTE_AMENDED_RE = re.compile(
+    rf"(?:{_NOTE_CITATION})[^.;]{{0,80}}?\bis\s+(?:further\s+|hereby\s+)?(?:amended|repealed)",
+    re.IGNORECASE)
+_DESCRIPTION_RE = re.compile(r"\(relating\s+to\s[^()]*\)", re.IGNORECASE)
 _CITED_SECTION_RE = re.compile(
     rf"(?:\bsection\s+|{_USC}\s*(?:Sec\.?\s*|§+\s*)?){_SECTION_NUMBER}", re.IGNORECASE)
 _LABEL_RE = re.compile(r"\d+[a-z]{0,2}|([a-z])\1{0,3}|[ivxlc]+", re.IGNORECASE)
 
 
 def _has_malformed_label(header: str) -> bool:
-    """Is a section number followed by "()", an unclosed "(a", or two labels
-    in one pair of parentheses, "(a b)"?"""
+    """Is a section number followed by "()", "[a]", an unclosed "(a", two labels
+    in one pair of parentheses, "(a b)", or a stray ")"?"""
+    depth = 0
+    for char in header:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            return True
     for cited in _CITED_SECTION_RE.finditer(header):
         rest = header[cited.end():]
         while (opening := re.match(r"\s*\(", rest)):
@@ -627,33 +638,47 @@ def _has_malformed_label(header: str) -> bool:
             if words == [""] or (len(words) > 1 and all(map(_LABEL_RE.fullmatch, labels))):
                 return True
             rest = rest[end:]
+        if re.match(r"\s*\[", rest):
+            return True
     return False
 
 
-def _mark_for_review(headers: list, blocks: list[AmendmentBlock]) -> None:
+def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]) -> None:
     """Mark every op of a block whose header leaves its target in doubt.
 
     Marks only: each op keeps its target, verb, payload and place (#120).
-    `headers` holds the _gather_headers pair behind each block. They come
-    prefixed headers first, not in the bill's order, and a chained title
-    ("of such title") follows the first of the two, so "after a note" means
-    after it in either.
+    `headers` holds the _gather_headers pair behind each block.
     """
-    notes = [(m.start(), i) for i, (m, _) in enumerate(headers)
-             if _NOTE_CITATION_RE.search(m.group("header"))]
-    first_start = min((start for start, _ in notes), default=len(headers))
-    first_index = min((i for _, i in notes), default=len(headers))
-    for i, ((m, sect), block) in enumerate(zip(headers, blocks, strict=True)):
-        header = m.group("header")
-        if (m.start(), i) in notes:
-            reason = NOTE_REVIEW
-        elif (notes and (m.start() > first_start or i > first_index)
-                and " USC " in block.target and _resolve_target(header, sect) is None):
-            reason = CONTEXT_REVIEW
-        elif _has_malformed_label(header):
-            reason = LABEL_REVIEW
-        else:
-            continue
+    starts = [m.start() for m, _ in headers]
+    texts = [m.group("header") for m, _ in headers]
+    notes = {i for i, text in enumerate(texts)
+             if _NOTE_CITATION_RE.search(_DESCRIPTION_RE.sub("", text))}
+    amended = [m.start() for m in _NOTE_AMENDED_RE.finditer(bill_text)]
+    first_note = min([*amended, *(starts[i] for i in notes)], default=len(bill_text))
+
+    # Titles taken from context. "Of such title" is in doubt when the header it
+    # follows is, both in the bill's order and in the order the parser reads
+    # them, prefixed headers first. A header with its own title settles it.
+    # Any other context, such as the bill's own clause, is in doubt after a note.
+    doubtful = set(notes)
+    for order in (sorted(range(len(headers)), key=starts.__getitem__), range(len(headers))):
+        in_text, before, last = not isinstance(order, range), 0, None
+        for i in order:
+            if " USC " not in blocks[i].target and i not in notes:
+                continue
+            if _resolve_target(texts[i], headers[i][1]) is None:
+                if not _CHAIN_REF_RE.search(texts[i]):
+                    in_doubt = starts[i] > first_note
+                else:
+                    in_doubt = last in doubtful or (
+                        in_text and any(before <= at < starts[i] for at in amended))
+                if in_doubt:
+                    doubtful.add(i)
+            before, last = starts[i], i
+
+    for i, block in enumerate(blocks):
+        reason = (NOTE_REVIEW if i in notes else CONTEXT_REVIEW if i in doubtful
+                  else LABEL_REVIEW if _has_malformed_label(texts[i]) else "")
         for op in block.operations:
             op.scope_review = reason
 
@@ -1352,7 +1377,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             raw=bill_text[m.start():end],
             parse_warnings=warnings,
         ))
-    _mark_for_review(headers, blocks)
+    _mark_for_review(bill_text, headers, blocks)
     return blocks
 
 
