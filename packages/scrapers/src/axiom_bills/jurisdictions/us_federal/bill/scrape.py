@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import datetime
 from typing import Iterator
 from zoneinfo import ZoneInfo
@@ -125,6 +126,7 @@ class FederalScraper(BillScraper):
         self.since = since
         # Bill ids that earlier runs missed, then what this run did.
         self.pending: list[str] = []
+        self.retry_until = float("inf")  # on time.monotonic()'s clock
         self.fetched: set[str] = set()
         self.failed: dict[str, str] = {}  # id → reason
 
@@ -160,6 +162,8 @@ class FederalScraper(BillScraper):
             bill_ids += self.pending
 
         for bill_id in dict.fromkeys(bill_ids):
+            if bill_id in self.pending and time.monotonic() >= self.retry_until:
+                continue  # stays on the retry list
             try:
                 full = self._fetch_bill(bill_id)
             except Exception as error:

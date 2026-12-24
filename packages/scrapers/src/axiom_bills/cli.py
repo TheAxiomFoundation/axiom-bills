@@ -9,6 +9,7 @@ axiom-bills list
 from __future__ import annotations
 
 import re
+import time
 from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -241,8 +242,10 @@ from .jurisdictions.us_wy.bill.citations import extract as extract_us_wy
 # Exit codes for a scrape that leaves bills worth syncing and a saved place behind.
 EXIT_BILLS_FAILED = 3
 EXIT_OUT_OF_TIME = 4
-# Most missed federal bills to retry in one run, to stay inside the job's hour.
+# Most missed federal bills to retry in one run, and how far into the run a retry
+# may start. A run killed at the job's hour saves nothing, so slow failures count.
 MAX_FEDERAL_RETRIES = 200
+FEDERAL_RETRY_MINUTES = 20
 
 REGISTRY: dict[str, type[BillScraper]] = {
     "us":    FederalScraper,
@@ -609,6 +612,7 @@ def _scrape_federal(scraper: FederalScraper) -> None:
     # An equal share each, so that no Congress can keep another's bills waiting.
     share = MAX_FEDERAL_RETRIES // len(retries)
     fetched, missed = {}, {}
+    scraper.retry_until = time.monotonic() + FEDERAL_RETRY_MINUTES * 60
     try:
         for name, pending in retries.items():
             if fetched:  # an earlier Congress: fetch these bills and skip its list

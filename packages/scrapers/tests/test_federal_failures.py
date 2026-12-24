@@ -173,6 +173,17 @@ def test_retries_are_capped_and_bills_that_fail_again_go_last(congress, runner, 
     assert (runner.synced, runner.pending) == (["S.3"], ["hr/2", "hr/1"])
 
 
+def test_retries_stop_when_their_time_is_up(congress, runner, monkeypatch) -> None:
+    congress.broken = {"hr/1": HTTP_503}
+    runner.run()
+    congress.broken, congress.listed = {}, ["hr/2"]
+    monkeypatch.setattr(cli, "FEDERAL_RETRY_MINUTES", 0)
+    assert runner.run() == (0, 3)
+    assert (runner.synced, runner.pending) == (["H.R.2"], ["hr/1"])
+    monkeypatch.setattr(cli, "FEDERAL_RETRY_MINUTES", 20)
+    assert runner.run() == (0, 0)
+
+
 def test_a_new_congress_still_retries_the_last_ones_bills(congress, runner, monkeypatch) -> None:
     monkeypatch.setattr(cli, "MAX_FEDERAL_RETRIES", 2)
     congress.broken = {"hr/1": NOT_FOUND, "hr/2": NOT_FOUND}
