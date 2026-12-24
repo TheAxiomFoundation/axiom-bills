@@ -71,6 +71,8 @@ class RemoteDb:
         for row in found:
             for column in {"diffs", "payload"} & row.keys():
                 row[column] = row[column] and json.loads(row[column])
+            if "last_scraped_at" in row:
+                row["last_scraped_at"] += "+00:00"  # as timestamptz
         return httpx.Response(200, json=found)
 
     def _upsert(self, table: str, key: str, rows: list[dict]) -> httpx.Response:

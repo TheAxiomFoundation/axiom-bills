@@ -249,19 +249,19 @@ def _remote_session_ids(
     }
 
 
-def newest_federal_scrape(session_name: str) -> str | None:
-    """When a bill of this Congress was last scraped, or None if none is stored."""
+def newest_federal_scrapes(session_name: str) -> tuple[str | None, str | None]:
+    """When a stored federal bill was last scraped: of any Congress, and of this one."""
+    def newest(**where: str) -> str | None:
+        rows = _select_all(client, "bills", {
+            "select": "last_scraped_at", "jurisdiction": "eq.us", **where,
+            "order": "last_scraped_at.desc", "limit": "1",
+        })
+        return rows[0]["last_scraped_at"] if rows else None
+
     with _client() as client:
         session_id = _remote_session_ids(
             client, [{"id": "", "jurisdiction": "us", "name": session_name}]).get("")
-        rows = session_id and _select_all(client, "bills", {
-            "select": "last_scraped_at",
-            "jurisdiction": "eq.us",
-            "session_id": f"eq.{session_id}",
-            "order": "last_scraped_at.desc",
-            "limit": "1",
-        })
-    return rows[0]["last_scraped_at"] if rows else None
+        return newest(), newest(session_id=f"eq.{session_id}") if session_id else None
 
 
 def _map_bill_ids(rows: list[dict], remote_rows: list[dict]) -> dict[str, str]:

@@ -329,23 +329,36 @@ def _store(db: str, congress: int, scraped: str) -> None:
     ("2027-01-02T12:00:00+00:00", {119: "2027-01-02 12:00:00"}, 2),
     ("2027-01-02T12:00:00+00:00", {120: "2026-12-30 12:00:00", 119: "2027-01-02 12:00:00"}, 2),
     ("2027-01-02T12:00:00+00:00", {119: "2026-12-30 12:00:00", 120: "2027-01-02 12:00:00"}, 0),
-    # An earlier --since than the newest bill still counts.
+    # Any other --since was chosen by hand, whether later or earlier.
+    ("2027-01-02T12:00:00+00:00", {119: "2026-12-30 12:00:00"}, 0),
+    ("2027-01-02T12:00:00+00:00", {120: "2026-12-30 12:00:00"}, 0),
     ("2026-12-30T12:00:00+00:00", {120: "2027-01-02 12:00:00"}, 2),
+    ("2027-01-02T11:00:00+00:00", {119: "2027-01-02 12:00:00"}, 0),
+    ("2027-01-02T12:00:00+00:00", {}, 0),
 ])
-def test_the_given_cursor_is_kept_to_the_congress(
+def test_only_the_workflows_own_cursor_is_kept_to_the_congress(
     tmp_path, monkeypatch, remote_db, refresh, since, stored, fetched
 ):
     earlier = _db(tmp_path, "earlier")
     for congress, scraped in stored.items():
         _store(earlier, congress, scraped)
     supabase_sync.sync(earlier)
+    monkeypatch.setattr(supabase_sync, "SUPABASE_URL", "https://remote.example.invalid")
     monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test-key")
 
     assert refresh(_db(tmp_path, "fresh"), "--since", since) == fetched
 
 
-def test_without_supabase_the_given_cursor_is_used_as_it_is(tmp_path, monkeypatch, refresh):
-    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "")
+@pytest.mark.parametrize("url, key", [("", ""), ("", "test-key"), ("https://x.invalid", "")])
+def test_without_supabase_the_given_cursor_is_used_as_it_is(
+    tmp_path, monkeypatch, refresh, url, key
+):
+    def no_client():
+        raise AssertionError("asked Supabase")
+
+    monkeypatch.setattr(supabase_sync, "_client", no_client)
+    monkeypatch.setattr(supabase_sync, "SUPABASE_URL", url)
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", key)
     assert refresh(_db(tmp_path, "fresh"), "--since", "2027-01-02") == 0
 
 

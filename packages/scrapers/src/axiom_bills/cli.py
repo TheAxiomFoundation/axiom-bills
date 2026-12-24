@@ -653,11 +653,12 @@ def _parse_since_cursor(value: str) -> datetime:
 
 
 def _keep_cursor_to_its_congress(scraper: FederalScraper, *, from_option: bool) -> None:
-    """Never start later than the newest stored bill of the Congress being scraped.
+    """Start an automatic refresh no later than its own Congress's newest stored bill.
 
-    The refresh workflow passes the newest federal bill of any Congress as
-    --since. For a Congress with no stored bills, that would skip every bill
-    older than another Congress's last refresh.
+    The refresh workflow passes the time of the newest federal bill of any
+    Congress as --since. For a Congress with no stored bills, that would skip
+    every bill older than another Congress's last refresh. Any other --since was
+    chosen by hand, so it stays.
     """
     from ._common import supabase_sync
     name = scraper.session().name
@@ -667,8 +668,10 @@ def _keep_cursor_to_its_congress(scraper: FederalScraper, *, from_option: bool) 
                 "SELECT max(b.last_scraped_at) || '+00:00' FROM bills b"
                 " JOIN sessions s ON s.id = b.session_id"
                 " WHERE s.jurisdiction = 'us' AND s.name = ?", (name,)).fetchone()
-    elif supabase_sync.SUPABASE_KEY:
-        newest = supabase_sync.newest_federal_scrape(name)
+    elif supabase_sync.SUPABASE_URL and supabase_sync.SUPABASE_KEY:
+        newest_of_any, newest = supabase_sync.newest_federal_scrapes(name)
+        if not newest_of_any or scraper.since != _parse_since_cursor(newest_of_any):
+            return
     else:
         return
     since = min(scraper.since, _parse_since_cursor(newest)) if newest else None
