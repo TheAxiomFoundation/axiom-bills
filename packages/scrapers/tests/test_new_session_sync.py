@@ -7,7 +7,7 @@ primary keys and the bills key (jurisdiction, session_id, chamber, number).
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -49,7 +49,8 @@ def _on(monkeypatch, now: datetime) -> None:
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+            # Without a zone, answer as the refresh runners do: in UTC.
+            return now.astimezone(tz) if tz else now.astimezone(UTC).replace(tzinfo=None)
 
     monkeypatch.setenv("CONGRESS_API_KEY", "test-key")
     monkeypatch.setattr(federal, "datetime", Clock)
