@@ -79,6 +79,8 @@ class Remote:
                 conn.execute("UPDATE bills SET last_scraped_at = ?", (scraped_at,))
                 conn.execute("INSERT INTO bill_versions (id, bill_id, label, source_url, format) "
                              "SELECT 'v' || id, id, 'introduced', source_url, 'html' FROM bills")
+                conn.execute("INSERT INTO bill_citations (id, bill_id, raw, citation, source) "
+                             "SELECT 'c' || id, id, '26 USC 1', '26 USC 1', 'title' FROM bills")
             supabase_sync.sync(db)
 
     def actions(self) -> list[dict]:
@@ -198,6 +200,8 @@ def test_a_new_status_or_url_changes_only_that(remote, scheme, change) -> None:
     remote.refresh(bill(passed(undated=undated)))
     if not undated:
         remote.rename(scheme)
+    [row] = remote.tables["bill_actions"].values()
+    row["ingested_at"] = "2026-01-01T00:00:00+00:00"
     [stored] = remote.actions()
     later = NOON + timedelta(days=9) if undated else NOON
     remote.refresh(bill(passed(undated=undated, when=later, **change)))
@@ -214,6 +218,13 @@ def test_copies_stored_under_older_names_gain_no_undated_copy(remote, scheme) ->
     assert remote.actions() == before
     remote.refresh(bill(passed(UPPER, undated=True)))
     assert len(remote.actions()) == 4
+
+
+def test_an_undated_row_never_stands_for_a_dated_action_at_the_same_time(remote) -> None:
+    remote.refresh(bill(passed(undated=True)))
+    both = {"source_url": "https://example.test/new"}
+    remote.refresh(bill(passed(undated=True, **both), passed(**both)))
+    assert len({row["fingerprint"] for row in remote.actions()}) == 2
 
 
 def test_a_dated_action_joins_the_undated_one_and_speaks_for_a_new_one(remote) -> None:
@@ -303,7 +314,7 @@ def test_an_older_local_file_syncs_under_current_names(tmp_path, remote, scheme)
 JUNE, JULY, NEVER = "2026-06-01 09:00:00", "2026-07-01 09:00:00", "1970-01-01T00:00:00+00:00"
 
 
-@pytest.mark.parametrize("table", ["bill_actions", "bill_versions"])
+@pytest.mark.parametrize("table", ["bill_actions", "bill_versions", "bill_citations"])
 def test_a_sync_that_stops_before_its_last_step_moves_no_scrape_time(remote, table) -> None:
     # The next federal refresh starts from the newest scrape time.
     remote.refresh(bill(), scraped_at=JUNE)
@@ -367,6 +378,11 @@ def test_maryland_reads_a_time_with_no_zone_as_utc_on_any_machine(zone, monkeypa
     assert first.occurred_at == datetime(2026, 1, 14, tzinfo=UTC)
 
 
+def test_a_year_1_date_in_maryland_does_not_stop_the_scrape() -> None:
+    row = {**MARYLAND, "HearingDateTimePrimaryHouseOfOrigin": "0001-01-01T00:00:00"}
+    assert "First reading" in {a.action_text for a in parse_maryland(row, "2026", 2026).actions}
+
+
 def sponsor(raw) -> dict:
     return {"BillNumber": "H1", "PrimarySponsor": {"Name": "A. Member", "ResponseDate": raw}}
 
@@ -387,7 +403,7 @@ def test_massachusetts_takes_the_detail_date_then_the_summary_date(detail, summa
     assert filed(detail, summary) == (datetime(2025, 1, 16, 10, 11, 12), False)
 
 
-@pytest.mark.parametrize("detail", [NAMED, sponsor(None), sponsor(""), {"BillNumber": "H1"}])
+@pytest.mark.parametrize("detail", [NAMED, sponsor(None), sponsor(" "), {"BillNumber": "H1"}])
 def test_a_massachusetts_filing_with_no_date_is_undated(detail) -> None:
     assert filed(detail, NAMED) == (datetime(2025, 1, 1), True)
 
@@ -423,12 +439,14 @@ def test_delaware_takes_the_first_readable_date_on_every_feed(feed, dates, day) 
 
 
 def test_a_delaware_item_with_no_date_is_undated() -> None:
-    [scraped] = delaware("IntroducedLegislation", {"Title": "HB 1", "IntroducedDate": "", "Date": None})
+    [scraped] = delaware("IntroducedLegislation", {"Title": "HB 1", "IntroducedDate": " ", "Date": None})
     assert [a.undated for a in scraped.actions] == [True]
 
 
-@pytest.mark.parametrize("title", ["HB 9", "HA 1 to HB 9"], ids=["a bill", "an amendment, never kept"])
-def test_one_unreadable_delaware_date_stops_every_bill_and_names_the_item(title) -> None:
+@pytest.mark.parametrize(("item", "name"), [
+    ({"Title": "HB 9"}, "HB 9"), ({"Title": "HA 1 to HB 9"}, "HA 1 to HB 9"), ({"Title": "", "Link": "/9"}, "/9"),
+], ids=["a bill", "an amendment, never kept", "no title"])
+def test_one_unreadable_delaware_date_stops_every_bill_and_names_the_item(item, name) -> None:
     good = {"Title": "HB 1", "IntroducedDate": "2026-01-05"}
-    with pytest.raises(ValueError, match=f"Delaware gives {title}: ActionDate '6 March'"):
-        delaware("HousePassedLegislation", good, {"Title": title, "ActionDate": "6 March"}, limit=1)
+    with pytest.raises(ValueError, match=f"Delaware gives {name}: ActionDate '6 March'"):
+        delaware("HousePassedLegislation", good, {**item, "ActionDate": "6 March"}, limit=1)

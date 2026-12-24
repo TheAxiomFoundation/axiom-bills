@@ -155,7 +155,7 @@ def _parse_datetime(raw) -> datetime | None:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(ET)
-    except ValueError:
+    except (ValueError, OverflowError):  # year 1, an empty date in some feeds, overflows
         try:
             return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
         except ValueError:

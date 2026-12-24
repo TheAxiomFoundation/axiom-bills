@@ -366,6 +366,9 @@ def _action_rows(
     A stored row matches only an action of its own chamber. When a scrape gives
     another chamber, nothing here tells a correction from a second action, so
     the stored row stays as it is and the new one goes in beside it.
+
+    An undated action is left out, and updates nothing, when a dated row of its
+    chamber has its text: that row may be an old copy or a real event.
     """
     actions: dict[tuple[str, str], dict] = {}
     dated_texts = set()
@@ -396,11 +399,11 @@ def _action_rows(
         if not row["fingerprint"].startswith(UNDATED_ACTION):
             dated_texts.add((row["bill_id"], row["chamber"], row["action_text"]))
         if not row["fingerprint"].startswith((DATED_ACTION, UNDATED_ACTION, EVENT)):
-            # Only a bare hash needs its name worked out from the stored time.
-            # The others name their moment, whatever time zone Postgres read a
-            # zone-less one in.
+            # Only a bare hash is matched by the stored time. An a1 or a2 name
+            # holds the right moment even if Postgres read a time with no zone in
+            # another one, and the time of a u1 row is only a stand-in.
             fp = action_fingerprint(row["occurred_at"], row["action_text"], row["chamber"])
-            by_content.setdefault((row["bill_id"], fp), row)
+            by_content[row["bill_id"], fp] = row
 
     rows = []
     for key, action in actions.items():

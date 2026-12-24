@@ -131,15 +131,16 @@ def _item_date(item: dict) -> datetime | None:
     """
     unread = []
     for key in ("IntroducedDate", "ActionDate", "Date"):
-        raw = item.get(key)
+        raw = str(item.get(key) or "").strip()
         if not raw:
             continue
         try:
-            return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
+            return datetime.fromisoformat(raw).replace(tzinfo=ET)
         except ValueError:
             unread.append(f"{key} {raw!r}")
     if unread:
-        raise ValueError(f"can't read a date Delaware gives {item.get('Title')}: {', '.join(unread)}")
+        name = item.get("Title") or item.get("Link")
+        raise ValueError(f"can't read a date Delaware gives {name}: {', '.join(unread)}")
     return None
 
 

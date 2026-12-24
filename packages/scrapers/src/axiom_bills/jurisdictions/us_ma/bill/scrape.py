@@ -198,7 +198,7 @@ def _filed_at(detail: dict, summary: dict, number: str) -> datetime | None:
     unread = []
     for row in (detail, summary):
         primary = _get(row, "PrimarySponsor")
-        raw = _get(primary, "ResponseDate") if isinstance(primary, dict) else None
+        raw = _clean_text(_get(primary, "ResponseDate")) if isinstance(primary, dict) else None
         if (response_date := _parse_datetime(raw)) is not None:
             return response_date
         if raw:

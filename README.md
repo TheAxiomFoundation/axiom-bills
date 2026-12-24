@@ -174,6 +174,9 @@ status, for example), and writes only new or changed actions.
   second action.
 - An undated action keeps the first date stored. If a status comes back later in
   the same words, it adds no second row.
+- An undated action adds and updates nothing when a dated row of its chamber has
+  the same text. Earlier refreshes stored such statuses as dated rows, so a
+  corrected status or URL doesn't reach those.
 - Copies that earlier refreshes stored stay until the table is rebuilt.
 
 Each bill's `last_scraped_at` is written last, because the next federal refresh
