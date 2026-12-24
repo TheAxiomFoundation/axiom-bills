@@ -62,7 +62,8 @@ TYPE_DISPLAY: dict[str, str] = {
 }
 
 ET = ZoneInfo("America/New_York")
-# How many missed bills a run retries, and until when, to stay inside the job's hour.
+# How many missed bills an ordinary run retries, and until when, to stay inside the
+# job's hour. A full refresh has five hours and tries them all.
 MAX_RETRIES = 200
 RETRY_MINUTES = 20
 BILL_ID = re.compile(rf"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]{{0,4}}")
@@ -168,15 +169,15 @@ class FederalScraper(BillScraper):
 
         relisted: list[str] = []
         if self.pending:
-            # A missed bill waits its turn even when the list has it again.
+            # Missed bills come last. Those the list has again have changed, so they go first.
             relisted = list(dict.fromkeys(b for b in bill_ids if b in self.pending))
-            bill_ids = [b for b in bill_ids if b not in self.pending] + self.pending
+            bill_ids = [b for b in bill_ids if b not in self.pending] + relisted + self.pending
 
         count, retries, seen, missed = 0, 0, set(), []
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
-            if bill_id in self.pending:
+            if self.since is not None and bill_id in self.pending:
                 if retries >= MAX_RETRIES or time.monotonic() - started >= RETRY_MINUTES * 60:
                     break
                 retries += 1

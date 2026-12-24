@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from itertools import count
 from pathlib import Path
@@ -28,6 +29,8 @@ QUERIES = {
     "failed_at": "select failed_at as word from bills.federal_misses order by 1",
     "now": "select clock_timestamp() as word",
     "date": "select feed_cursor as word from bills.refresh_state",
+    "date_saved": "select updated_at as word from bills.refresh_state",
+    "newest": "select max(last_scraped_at) as word from bills.bills",
     "bills": "select left(s.name, 3) || ' ' || b.number as word from bills.bills b "
              "join bills.sessions s on s.id = b.session_id order by 1",
 }
@@ -45,12 +48,13 @@ class Remote:
             return httpx.Response(400, json={"message": "down"})
         order, columns = params.pop("order", "1").replace(".", " "), params.pop("select", None)
         key, where, body = params.pop("on_conflict", None), "true", request.content.decode()
+        limit = params.pop("limit", "all")
         for column, (test, value) in ((c, v.split(".", 1)) for c, v in params.items()):
             where += f" and {column} {TESTS[test].format(value.strip('()'))}"
         if request.method == "GET":
             source = f"{table}()" if "/rpc/" in request.url.path else table
             return httpx.Response(200, json=self.rows(
-                f"select {columns} from bills.{source} where {where} order by {order}"))
+                f"select {columns} from bills.{source} where {where} order by {order} limit {limit}"))
         query = f"delete from bills.{table} where {where}"
         if request.method == "POST":
             names = ", ".join(json.loads(body)[0])
@@ -95,7 +99,8 @@ def machine(remote, tmp_path, monkeypatch):
 
 @pytest.fixture
 def refresh(machine):
-    """The workflow's scrape and sync. Its --since is past every update."""
+    """The workflow's scrape and sync. Its --since is past every update. "--since", ""
+    makes it a full refresh."""
     def refresh(*args: str) -> tuple[int, int]:
         run = machine()
         return run("--since", "2099-01-01", *args), run("sync")
@@ -155,9 +160,9 @@ def test_the_date_needs_the_whole_list(
     congress, remote, refresh, machine, args, codes, advances, misses) -> None:
     congress.broken = {"hr/2": NOT_FOUND}
     refresh()
-    date, run, congress.broken = remote.date, machine(), {"s/3": NOT_FOUND}
+    date, saved, run, congress.broken = remote.date, remote.date_saved, machine(), {"s/3": NOT_FOUND}
     assert (run(*args), run("sync")) == codes
-    assert (remote.date > date, remote.misses) == (advances, misses)
+    assert (remote.date > date, remote.date_saved > saved, remote.misses) == (advances, advances, misses)
 
 
 @pytest.mark.parametrize("args", [("--bill", "s/3", "--bill", "hr/2"), ("--limit", "3"), ()])
@@ -214,25 +219,48 @@ def test_other_sessions_misses_are_reported_and_left_alone(congress, remote, mac
 
 
 def test_retries_come_last_and_stop_at_both_limits(congress, remote, refresh, monkeypatch) -> None:
-    congress.listed = ["hr/1", "hr/2", "hr/3"]
+    congress.listed = ["hr/1", "hr/2", "hr/3", "hr/4"]
     congress.broken = dict.fromkeys(congress.listed, NOT_FOUND)
     refresh()
     monkeypatch.setattr(federal, "MAX_RETRIES", 2)
-    congress.listed, before = ["hr/3", "s/4"], remote.now
 
-    def tried() -> list[str]:
+    def tried(*listed: str) -> list[str]:
         congress.requested.clear()
+        congress.listed = list(listed)
         refresh()
         return [path for path in congress.requested if path.count("/") == 2]
-    assert tried() == ["119/s/4", "119/hr/1", "119/hr/2"]
-    # hr/3 is listed again, so its miss counts from now. Those that failed again go last.
-    assert remote.misses == ["119/hr/3", "119/hr/1", "119/hr/2"] and remote.failed_at > before
-    del congress.broken["hr/3"]
-    assert tried() == ["119/s/4", "119/hr/3", "119/hr/1"]
-    assert remote.misses == ["119/hr/2", "119/hr/1"]
+    # hr/3 is listed again, so it goes before those that haven't changed.
+    assert tried("hr/3", "s/5") == ["119/s/5", "119/hr/3", "119/hr/1"]
+    assert remote.misses == ["119/hr/2", "119/hr/4", "119/hr/3", "119/hr/1"]
+    # Listed again but not tried, hr/2 has a new miss. Those that failed again go last.
+    assert tried("hr/1", "hr/3", "hr/2") == ["119/hr/1", "119/hr/3"]
+    assert remote.misses == ["119/hr/4", "119/hr/2", "119/hr/1", "119/hr/3"]
+    congress.broken = {}
     # Ten minutes pass at each look at the clock.
     monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=count(0, 600).__next__))
-    assert tried() == ["119/hr/3", "119/s/4", "119/hr/2"]
+    assert tried("hr/3", "s/5") == ["119/s/5", "119/hr/3"]
+    assert remote.misses == ["119/hr/4", "119/hr/2", "119/hr/1"]
+
+
+def test_an_update_after_an_outage_is_read_in_the_next_run(congress, remote, refresh, monkeypatch) -> None:
+    congress.listed = [f"hr/{number}" for number in range(1, 10)]
+    congress.broken = dict.fromkeys(congress.listed, httpx.Response(403))
+    assert refresh("--since", "") == (0, 3)
+    monkeypatch.setattr(federal, "MAX_RETRIES", 2)
+    congress.listed, congress.broken = ["hr/7"], {}
+    assert refresh() == (0, 3)
+    assert remote.bills == ["119 H.R.1", "119 H.R.7"]
+
+
+@pytest.mark.parametrize(("limit", "minutes"), [(1, 0), (200, 30)])
+def test_a_full_refresh_tries_every_bill(congress, remote, refresh, monkeypatch, limit, minutes) -> None:
+    congress.broken = dict.fromkeys(congress.listed, NOT_FOUND)
+    refresh()
+    monkeypatch.setattr(federal, "MAX_RETRIES", limit)
+    monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=count(0, minutes * 60).__next__))
+    congress.broken = {}
+    assert refresh("--since", "") == (0, 0)
+    assert (remote.bills, remote.misses) == (["119 H.R.1", "119 H.R.2", "119 S.3"], [])
 
 
 def test_a_first_sync_that_fails_does_not_lose_updates(congress, remote, machine) -> None:
@@ -242,6 +270,79 @@ def test_a_first_sync_that_fails_does_not_lose_updates(congress, remote, machine
     run = machine()  # the workflow now asks for less, as if hr/1 had been synced
     assert (run("--since", "2026-12-25"), run("sync")) == (0, 0)
     assert remote.bills == ["119 H.R.1"]
+
+
+def half_a_sync(client, table, rows, upsert=supabase_sync._upsert, **options):
+    done = upsert(client, table, rows[:1] if table == "bills" else rows, **options)
+    if table == "bills":
+        raise RuntimeError("down")
+    return done
+
+
+BEFORE, EARLIER = "2026-12-01T07:00:00-05:00", "2026-10-01T00:00:00-04:00"
+
+
+@pytest.mark.parametrize(("args", "synced", "starts"), [
+    (("--limit", "1"), True, {BEFORE}),
+    (("--limit", "1", "--since", "2026-10-01"), True, {BEFORE}),
+    (("--bill", "hr/4"), True, {BEFORE}),
+    (("--congress", "118", "--bill", "hr/4"), True, {BEFORE}),
+    (("--congress", "118", "--since", "2026-10-01"), False, {BEFORE, EARLIER}),
+    (("--since", ""), False, {BEFORE}),
+    (("--since", "2099-01-01"), False, {BEFORE}),
+    (("--since", "2099-01-01"), True, {BEFORE}),
+    (("--since", "2026-10-01"), False, {EARLIER}),
+])
+def test_the_first_run_of_any_kind_stores_where_the_next_one_starts(
+    congress, remote, refresh, machine, monkeypatch, args, synced, starts) -> None:
+    refresh()
+    # As when the migration has just been applied, and two more bills have changed.
+    remote.database.run("delete from bills.refresh_state; "
+                        "update bills.bills set last_scraped_at = '2026-12-01T12:00:00Z'")
+    congress.listed = ["hr/4", "hr/5"]
+    congress.updated = dict.fromkeys(congress.listed, "2026-12-10T00:00:00Z")
+    run = machine()
+    assert (run(*args), set(remote.date)) == (0, starts)
+    with monkeypatch.context() as patch:
+        if not synced:
+            patch.setattr(supabase_sync, "_upsert", half_a_sync)
+        assert run("sync") == (0 if synced else 1)
+    assert remote.newest[0] > "2026-12-10"
+    assert refresh("--since", remote.newest[0]) == (0, 0)
+    assert {"119 H.R.4", "119 H.R.5"} <= set(remote.bills)
+
+
+def test_a_failed_sync_does_not_move_a_stored_date(congress, remote, refresh, machine) -> None:
+    refresh()
+    date, run = remote.date, machine()
+    congress.listed, congress.updated = ["hr/9"], {"hr/9": "2098-01-01T00:00:00Z"}
+    remote.fail = [("POST", "bills")]
+    assert run("--since", "2098-06-01") == 0
+    assert f"Refresh since {cli._parse_since_cursor(date[0]).isoformat()} instead" in run.output
+    assert (run("sync"), remote.date) == (1, date)
+    assert refresh() == (0, 0)
+    assert "119 H.R.9" in remote.bills
+
+
+@pytest.mark.parametrize(("since", "read"), [("2099-01-01", False), ("2020-01-01", True), ("", True)])
+def test_an_earlier_since_and_a_full_refresh_go_past_the_stored_date(
+    congress, remote, refresh, since, read) -> None:
+    refresh()
+    congress.listed, congress.updated = ["hr/9"], {"hr/9": "2020-06-01T00:00:00Z"}
+    assert refresh("--since", since) == (0, 0)
+    assert ("119 H.R.9" in remote.bills) == read
+
+
+def test_the_undo_steps_leave_nothing_behind(congress, remote, refresh) -> None:
+    refresh()
+    migration = (MIGRATIONS / cli.FEDERAL_MISSES_MIGRATION).read_text()
+    remote.database.run("\n".join(re.findall(r"^--      (.+;)$", migration, re.MULTILINE)))
+    assert remote.date == []
+    assert remote.database.run(
+        "select to_regclass('bills.federal_misses'), to_regproc('bills.stamp_federal_miss'), "
+        "to_regproc('bills.federal_clock')") == "||"
+    remote.database.run(migration)
+    assert refresh() == (0, 0)
 
 
 def test_a_waiting_bill_listed_twice_is_saved_once(congress, remote, refresh, monkeypatch) -> None:
