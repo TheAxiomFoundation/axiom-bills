@@ -39,7 +39,9 @@ SUPERSEDED_MARKER = "Superseded"
 # fingerprint's definition changes: a stored fingerprint from an older
 # scheme then says nothing about whether the bill changed, so the row is
 # re-proposed without being marked superseded (no false stale signal to
-# the encode queue, no "bill amendments changed" note).
+# the encode queue, no "bill amendments changed" note). A bump also makes
+# every stored verdict on a file with a variant miss once and be redone:
+# reconcile_llm.verdict_fingerprint includes this fingerprint.
 FINGERPRINT_SCHEME = "v2"
 
 

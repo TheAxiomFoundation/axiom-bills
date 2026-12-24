@@ -15,7 +15,10 @@ from pathlib import Path
 import pytest
 
 from axiom_bills._common import supabase_sync
-from axiom_bills._common.reconcile_llm import verdict_fingerprint
+from axiom_bills._common.reconcile_llm import (
+    reconcile_for_bill,
+    verdict_fingerprint,
+)
 
 
 MIGRATIONS = Path(__file__).resolve().parents[3] / "db" / "migrations"
@@ -23,7 +26,8 @@ SCHEMA_MIGRATIONS = [
     "001_init.sql",
     "004_encodings_and_citations.sql",
     "006_encoded_rules.sql",
-    "007_rule_variants.sql",             # 056 alters it
+    "007_rule_variants.sql",             # 008 and 056 alter it
+    "008_rule_variant_provenance.sql",
     "056_variant_source_tracking.sql",   # adds bills.diffs
     "057_bill_touch_flags.sql",          # adds bills.touches_rulespec
     "060_bill_reconciliations.sql",
@@ -86,11 +90,11 @@ def _make_db(tmp_path, migrations=SCHEMA_MIGRATIONS) -> str:
     return str(path)
 
 
-def _fingerprint(db_path: str) -> str:
+def _fingerprint(db_path: str, **diffs) -> str:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        return verdict_fingerprint(conn, "b1", {}, _encoded_section())
+        return verdict_fingerprint(conn, "b1", diffs, _encoded_section())
     finally:
         conn.close()
 
@@ -205,6 +209,43 @@ def test_verdict_on_an_older_encoding_is_not_hydrated(tmp_path, monkeypatch):
 
     counts = supabase_sync.hydrate_reconciliations(db_path)
     assert counts == {"candidates": 1, "hydrated": 0, "stale_remote": 1}
+
+
+def test_verdict_on_a_draft_with_the_stated_date_is_hydrated(tmp_path, monkeypatch):
+    # The date in an automatic draft counts only when the bill states it, so
+    # hydration has to pass the bill's stated date on, as reconcile does.
+    # Otherwise these verdicts are never copied down and every run pays again.
+    stated = {"statutory_effective_from": "2027-01-01"}
+    db_path = _make_db(tmp_path)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        INSERT INTO axiom_encodings (id, jurisdiction, repo, kind, citation, file_path)
+        VALUES ('e1', 'us', 'rulespec-us', 'statute', '26 USC 32(a)', 'statutes/26/32.yaml');
+        INSERT INTO rule_variants (id, bill_id, encoding_id, file_path, tier,
+                                   patched_rule_names, patched_yaml, effective_from,
+                                   source_ops_fingerprint, proposed_by)
+        VALUES ('v1', 'b1', 'e1', 'statutes/26/32.yaml', 'substitution', '["credit"]',
+                '- effective_from: 2027-01-01', '2027-01-01', 'v2:a', 'auto');
+    """)
+    conn.execute("UPDATE bills SET diffs = ?",
+                 (json.dumps({**stated, "sections": [_encoded_section()]}),))
+    conn.commit()
+    fingerprint = _fingerprint(db_path, **stated)
+    assert fingerprint != _fingerprint(db_path)  # the stated date is in the key
+    _patch_remote(monkeypatch, [{
+        "bill_id": "remote-b1", "section_citation": "26 USC 32(a)",
+        "payload": PAYLOAD, "fingerprint": fingerprint,
+        "model": "claude-x", "computed_at": "2026-07-20T01:02:03+00:00",
+    }])
+
+    counts = supabase_sync.hydrate_reconciliations(db_path)
+    assert counts == {"candidates": 1, "hydrated": 1, "stale_remote": 0}
+
+    def _boom():
+        raise AssertionError("reconcile paid again for a hydrated verdict")
+    assert reconcile_for_bill(conn, "b1", get_client=_boom)["skipped"] == 1
+    conn.close()
 
 
 def test_hydrates_failure_sentinel_rows(tmp_path, monkeypatch):
