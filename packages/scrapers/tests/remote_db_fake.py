@@ -44,6 +44,8 @@ class RemoteDb:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         table = request.url.path.rsplit("/", 1)[-1]
         params = dict(request.url.params)
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
+            return httpx.Response(404, json={"code": "PGRST205", "message": table})
         if request.method == "POST":
             return self._upsert(table, params["on_conflict"], json.loads(request.content))
         select, order = params.pop("select", "*"), params.pop("order", "1")
