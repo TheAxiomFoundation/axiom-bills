@@ -1189,8 +1189,11 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
     row is stamped superseded so the encode queue sees it. A remote
     fingerprint from an older scheme is compared under its own
     definition (variants.inputs_changed): if only the definition moved,
-    the row is left for redrafting with no stamp.
+    the row is left for redrafting with no stamp. A row held for review
+    gets neither the proposal nor the stamp.
     """
+    from .variants import REVIEW_NOTE_PREFIX
+
     counts = {"candidates": 0, "hydrated": 0, "stale_remote": 0,
               "older_scheme": 0}
     local = _local(db_path)
@@ -1206,7 +1209,8 @@ def hydrate_llm_proposals(db_path: str) -> dict[str, int]:
              WHERE v.patched_yaml IS NULL
                AND v.tier IN ('list', 'structural')
                AND v.source_ops_fingerprint IS NOT NULL
-        """)]
+               AND coalesce(v.note, '') NOT LIKE ? || '%'
+        """, (REVIEW_NOTE_PREFIX,))]
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "no such column" in str(exc):
             local.close()

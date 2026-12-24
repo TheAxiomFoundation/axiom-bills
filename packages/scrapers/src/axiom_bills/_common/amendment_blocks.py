@@ -69,6 +69,9 @@ class Op:
     # 'block' = the op targets the block itself. Consumers surface
     # 'sliced' so a heuristic scope is never mistaken for a verified one.
     scope_source: str = ""
+    # Why a person has to check what this op amends. Set by the parser;
+    # an op that carries it is never applied (see _mark_for_review).
+    scope_review: str = ""
 
 
 @dataclass
@@ -582,6 +585,77 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
 # When the entire bill section is "by adding at the end of <Act> the
 # following new section:" — rarer; we handle it but with lower priority.
 # (Out of scope for Phase 1; surfaced as unparsed.)
+
+
+# ────────────────────────────────────────────────────────────────────
+#  Headers whose target needs a person's check
+# ────────────────────────────────────────────────────────────────────
+
+NOTE_REVIEW = "the amendment cites a note, not the section's own text"
+CONTEXT_REVIEW = "the title comes from context that follows an amendment to a note"
+LABEL_REVIEW = "the section number is followed by a malformed label"
+
+_USC = r"U\.?\s*S\.?\s*C\.?"
+_SECTION_NUMBER = r"\d+[a-zA-Z]{0,3}(?:[-–]\d+[a-zA-Z]{0,3})?"
+_NOTE_CITATION_RE = re.compile(
+    # "32 note", "32(a) note", "32(Note)"
+    r"\d[a-zA-Z]{0,3}(?:\s*\([^()]*\))*?\s*\(?\s*(?:notes?|nt)\b"
+    rf"|{_USC}\s*(?:§+\s*)?notes?\b"
+    r"|\bnotes?\s+(?:set\s+(?:out|forth)\s+)?(?:as\s+a\s+note\s+)?"
+    r"(?:under|to|following|preceding|prec\.?)\s+(?:section|sec\.|§|chapter|\d)",
+    re.IGNORECASE,
+)
+_CITED_SECTION_RE = re.compile(
+    rf"(?:\bsection\s+|{_USC}\s*(?:Sec\.?\s*|§+\s*)?){_SECTION_NUMBER}", re.IGNORECASE)
+_LABEL_RE = re.compile(r"\d+[a-z]{0,2}|([a-z])\1{0,3}|[ivxlc]+", re.IGNORECASE)
+
+
+def _has_malformed_label(header: str) -> bool:
+    """Is a section number followed by "()", an unclosed "(a", or two labels
+    in one pair of parentheses, "(a b)"?"""
+    for cited in _CITED_SECTION_RE.finditer(header):
+        rest = header[cited.end():]
+        while (opening := re.match(r"\s*\(", rest)):
+            depth, end = 1, opening.end()
+            while depth and end < len(rest):
+                depth += {"(": 1, ")": -1}.get(rest[end], 0)
+                end += 1
+            if depth:
+                return True
+            words = re.split(r"[\s,;]+", rest[opening.end():end - 1].strip())
+            labels = [w for w in words if w.lower() not in ("and", "or", "through", "to")]
+            if words == [""] or (len(words) > 1 and all(map(_LABEL_RE.fullmatch, labels))):
+                return True
+            rest = rest[end:]
+    return False
+
+
+def _mark_for_review(headers: list, blocks: list[AmendmentBlock]) -> None:
+    """Mark every op of a block whose header leaves its target in doubt.
+
+    Marks only: each op keeps its target, verb, payload and place (#120).
+    `headers` holds the _gather_headers pair behind each block. They come
+    prefixed headers first, not in the bill's order, and a chained title
+    ("of such title") follows the first of the two, so "after a note" means
+    after it in either.
+    """
+    notes = [(m.start(), i) for i, (m, _) in enumerate(headers)
+             if _NOTE_CITATION_RE.search(m.group("header"))]
+    first_start = min((start for start, _ in notes), default=len(headers))
+    first_index = min((i for _, i in notes), default=len(headers))
+    for i, ((m, sect), block) in enumerate(zip(headers, blocks, strict=True)):
+        header = m.group("header")
+        if (m.start(), i) in notes:
+            reason = NOTE_REVIEW
+        elif (notes and (m.start() > first_start or i > first_index)
+                and " USC " in block.target and _resolve_target(header, sect) is None):
+            reason = CONTEXT_REVIEW
+        elif _has_malformed_label(header):
+            reason = LABEL_REVIEW
+        else:
+            continue
+        for op in block.operations:
+            op.scope_review = reason
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -1204,7 +1278,8 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         return []
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
-    for m, sect in _gather_headers(bill_text):
+    headers = list(_gather_headers(bill_text))
+    for m, sect in headers:
         header = m.group("header")
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
@@ -1277,6 +1352,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             raw=bill_text[m.start():end],
             parse_warnings=warnings,
         ))
+    _mark_for_review(headers, blocks)
     return blocks
 
 
@@ -1388,6 +1464,9 @@ def apply_op(op: Op, body: str, block_target: str, *,
     applied against the whole ancestor: that is how an edit aimed at
     subsection (b) lands in subsection (a).
     """
+    if op.scope_review:
+        return body, False, op.scope_review
+
     sub_offsets: tuple[int, int] | None = None
     work_text = body
     scope_unresolved = False

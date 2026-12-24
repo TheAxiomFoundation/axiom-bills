@@ -67,6 +67,9 @@ def _op_dict(op) -> dict:
         "at_end": bool(getattr(op, "at_end", False)),
         "scope_source": getattr(op, "scope_source", ""),
         "raw":    getattr(op, "raw", ""),
+        # Only on a marked op, so every other payload keeps its shape.
+        **({"scope_review": reason, "note": reason}
+           if (reason := getattr(op, "scope_review", "")) else {}),
     }
 
 
