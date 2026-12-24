@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 
 import httpx
 import pytest
@@ -11,6 +12,7 @@ from axiom_bills import cli
 from axiom_bills._common import base, supabase_sync
 from axiom_bills._common import db as db_module
 from axiom_bills._common.base import ScrapeFailed
+from axiom_bills._common.models import RefreshState
 from axiom_bills.jurisdictions.us_federal.bill import scrape as federal
 
 from .new_york_fakes import make_db
@@ -20,6 +22,9 @@ URL = f"https://api.congress.gov/v3?api_key={KEY}"
 ERROR_BODY = httpx.Response(200, json={"error": KEY})
 NOT_FOUND = httpx.Response(404, json={"error": "Unknown resource"})
 HTTP_503 = httpx.HTTPStatusError(URL, request=httpx.Request("GET", URL), response=httpx.Response(503))
+
+
+GOOD_BILL = {"bill": {"congress": 119, "type": "HR", "number": "1"}}
 
 
 def _bill(**body) -> httpx.Response:
@@ -91,7 +96,8 @@ def collect(**options) -> tuple[list[str], str]:
         ]),
         *(("hr/1/actions", httpx.Response(200, json=body), "no list of actions in the reply")
           for body in [{"error": KEY}, {"actions": None}, {"actions": {}}, {"actions": ""}]),
-        ("hr/1/actions", httpx.ConnectError(URL), "ConnectError"),
+        ("hr/1", httpx.Response(403, json=GOOD_BILL), "HTTP 403"),
+        ("hr/1", httpx.Response(200, text="<html>"), "a reply that isn't JSON"),
     ],
 )
 def test_a_scrape_yields_the_rest_then_names_what_it_missed(congress, path, reply, reason) -> None:
@@ -109,12 +115,48 @@ def test_a_list_reply_without_bills_fails_before_any_bill(congress, offset, body
     assert collect() == ([], "The bill list reply has no list of bills")
 
 
-def test_named_ids_are_tidied_and_odd_ones_are_reported(congress) -> None:
-    assert collect(bill_ids=["HR/1", " hr/1"]) == (["H.R.1"], "")
-    why = "not an id like hr/7024"
-    assert collect(bill_ids=["hr1", "xx/1", "hr/1x", "s/3"]) == (
-        ["S.3"], f"Couldn't fetch 3 bills: hr1 ({why}), xx/1 ({why}), hr/1x ({why})"
-    )
+@pytest.mark.parametrize(
+    ("reply", "reason"), [
+        (httpx.Response(404, json={"actions": []}), "HTTP 404"),
+        (HTTP_503, "HTTP 503"),
+        (httpx.ConnectError(URL), "ConnectError"),
+    ],
+)
+def test_a_failed_actions_request_ends_the_scrape(congress, reply, reason) -> None:
+    congress.broken = {"hr/1": NOT_FOUND, "hr/2/actions": reply}
+
+    assert collect() == ([], f"Couldn't fetch the actions of hr/2: {reason}")
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "message"), [
+        ({"bills": []}, 403, "Couldn't read the bill list: HTTP 403"),
+        ({"bills": [{"type": "HR", "number": "1"}, {"type": "HR"}]}, 200,
+         "The bill list has no bill type or number at page 1, position 2"),
+        *(({"bills": [entry]}, 200,
+           "The bill list has no bill type or number at page 1, position 1")
+          for entry in [{"number": "1"}, "hr/1"]),
+        ([], 200, "The bill list reply has no list of bills"),
+    ],
+)
+def test_a_bad_list_ends_the_scrape_before_any_bill(congress, body, status, message) -> None:
+    congress.broken = {"list@0": httpx.Response(status, json=body)}
+
+    assert collect(since=datetime(2026, 11, 1)) == ([], message)
+
+
+def test_a_limited_run_reads_no_further_than_its_limit(congress) -> None:
+    body = {"bills": [{"type": "HR", "number": "1"}, {"type": "HR"}]}
+    congress.broken = {"list@0": httpx.Response(200, json=body)}
+
+    assert collect(limit=1) == (["H.R.1"], "")
+
+
+def test_named_ids_are_tidied_and_odd_ones_are_quoted(congress) -> None:
+    assert collect(bill_ids=["HR/99999", " hr/99999"]) == (["H.R.99999"], "")
+    odd = ["hr1", "xx/1", "hr/1x", "hr/0", "hr/01", "hr/100000", "hr/\uff11", ""]
+    names = ", ".join(f"{bill_id!r} (not an id like hr/7024)" for bill_id in odd)
+    assert collect(bill_ids=[*odd, "s/3"]) == (["S.3"], f"Couldn't fetch 8 bills: {names}")
 
 
 def test_the_limit_applies_to_the_list_and_not_to_named_bills(congress) -> None:
@@ -153,16 +195,55 @@ def test_the_workflow_saves_the_rest_and_then_fails_with_the_missed_bills(congre
     result = run("sync-supabase")
     assert result.exit_code == 3
     assert "H.R.1" in result.output and "S.3" in result.output
-    assert "missed 1 federal bills: hr/2 (HTTP 404)" in result.output
+    assert "missed 1 federal bills: 119/hr/2 (HTTP 404)" in result.output
     # A later sync, of a state say, doesn't report it again.
     assert run("sync-supabase").exit_code == 0
 
 
-def test_a_clean_scrape_forgets_what_an_earlier_one_missed(congress, run) -> None:
+def test_the_note_of_missed_bills_cannot_be_pushed(congress, run) -> None:
     congress.broken = {"hr/2": NOT_FOUND}
     run(*SCRAPE)
-    congress.broken = {}
+    assert run("push-refresh-state", "-j", "us").exit_code == 2
+
+
+def test_an_older_database_syncs_and_says_what_a_miss_needs(congress, run) -> None:
+    with sqlite3.connect(cli.DEFAULT_DB) as conn:
+        conn.execute("DROP TABLE refresh_state")
     assert (run(*SCRAPE).exit_code, run("sync-supabase").exit_code) == (0, 0)
+    congress.broken = {"hr/2": NOT_FOUND}
+    result = run(*SCRAPE)
+    assert result.exit_code == 1 and "make migrate" in result.output
+
+
+def test_misses_add_up_until_a_sync_has_reported_them(congress, run, monkeypatch) -> None:
+    congress.broken = {"hr/2": NOT_FOUND}
+    run(*SCRAPE)
+    run(*SCRAPE)
+    congress.broken = {"s/3": NOT_FOUND}
+    run(*SCRAPE, "--congress", "118")
+    congress.broken = {}
+    run(*SCRAPE)
+    other = RefreshState(feed_cursor="", pending=["kept"])
+    db_module.write_refresh_state("us", "119th Congress", other, cli.DEFAULT_DB)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(supabase_sync, "sync", lambda db: 1 / 0)
+        assert run("sync-supabase").exit_code == 1
+    result = run("sync-supabase")
+    assert result.exit_code == 3
+    assert "missed 2 federal bills: 119/hr/2 (HTTP 404), 118/s/3 (HTTP 404)" in result.output
+    assert db_module.refresh_states("us", cli.DEFAULT_DB) == {"119th Congress": other}
+
+
+def test_a_state_scrape_has_no_retries(run, monkeypatch) -> None:
+    monkeypatch.setitem(cli.REGISTRY, "us-wy", type("State", (base.BillScraper,), {"scrape": dict}))
+    monkeypatch.setattr(cli, "write", lambda _: dict.fromkeys(["bills_seen", "bills_new", "actions_new"]))
+    assert run("scrape", "-j", "us-wy").exit_code == 0
+
+
+def test_a_scrape_that_ends_early_leaves_nothing_to_sync(congress, run) -> None:
+    congress.broken = {"hr/1": NOT_FOUND, "hr/2/actions": HTTP_503}
+    assert run(*SCRAPE).exit_code == 1
 
 
 def test_a_scrape_with_nobody_to_report_for_it_exits_1(congress, run, monkeypatch) -> None:

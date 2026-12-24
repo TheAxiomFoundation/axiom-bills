@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import httpx
+
 from axiom_bills.jurisdictions.us_federal.bill.scrape import FederalScraper
 
 
@@ -7,9 +9,9 @@ class FakeHttp:
     def __init__(self) -> None:
         self.params = None
 
-    def get_json(self, url: str, *, params: dict) -> dict:
+    def get(self, url: str, *, params: dict) -> httpx.Response:
         self.params = params
-        return {"bills": [], "pagination": {}}
+        return httpx.Response(200, json={"bills": [], "pagination": {}})
 
 
 def test_federal_listing_requests_update_date_desc(monkeypatch) -> None:

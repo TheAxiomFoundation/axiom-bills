@@ -7,7 +7,7 @@ set local statement_timeout = '60s';
 
 create table if not exists bills.federal_misses (
   session_name  text not null,
-  bill_id       text not null,          -- as Congress.gov has it: 'hr/7024'
+  bill_id       text not null,
   failed_at     timestamptz not null,
   primary key (session_name, bill_id)
 );

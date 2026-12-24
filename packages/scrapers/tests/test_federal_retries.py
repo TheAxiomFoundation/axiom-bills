@@ -1,10 +1,11 @@
-"""Retrying missed federal bills, with the real sync: local SQLite, and a real
-Postgres behind a stand-in for PostgREST. Skips without a server."""
+"""Retrying missed federal bills, with the real sync, SQLite and Postgres (or skipped)."""
 from __future__ import annotations
 
 import json
+from itertools import count
 from pathlib import Path
 from tempfile import mkdtemp
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -16,7 +17,7 @@ from axiom_bills._common import supabase_sync
 from axiom_bills.jurisdictions.us_federal.bill import scrape as federal
 
 from .new_york_fakes import make_db
-from .test_federal_failures import NOT_FOUND, congress  # noqa: F401
+from .test_federal_failures import HTTP_503, NOT_FOUND, congress  # noqa: F401
 from .test_supabase_row_level_security import MIGRATIONS, replayable, server  # noqa: F401
 
 TESTS = {"eq": "= '{}'", "lt": "< '{}'", "in": "= any('{{{}}}')"}
@@ -31,8 +32,7 @@ QUERIES = {
 
 
 class Remote:
-    """Runs PostgREST's requests on Postgres. It fails the next of the requests in `fail`."""
-
+    """Runs PostgREST's requests on Postgres, and fails the next of those in `fail`."""
     def __init__(self, database) -> None:
         self.database, self.fail = database, []
 
@@ -83,7 +83,9 @@ def machine(remote, tmp_path, monkeypatch):
             monkeypatch.setattr(cli, "DEFAULT_DB", db)
             monkeypatch.setattr(db_module, "DEFAULT_DB", db)
             args = ("sync-supabase",) if args == ("sync",) else ("scrape", "-j", "us", *args)
-            return CliRunner().invoke(cli.main, args).exit_code
+            result = CliRunner().invoke(cli.main, args)
+            run.output = result.output
+            return result.exit_code
         return run
     return make
 
@@ -172,24 +174,32 @@ def test_nothing_is_lost_when_supabase_fails_halfway(congress, remote, machine) 
     assert remote.misses == []
 
 
-def test_other_sessions_misses_are_reported_and_left_alone(congress, remote, machine, refresh) -> None:
+def test_scrapes_add_up_until_a_sync(congress, remote, machine) -> None:
+    congress.broken, run = {"hr/2": NOT_FOUND}, machine()
+    run()
+    began, congress.broken = federal._now(), {"s/3": NOT_FOUND}
+    assert (run(), run("--bill", "hr/1"), run("sync")) == (0, 0, 3)
+    assert run("sync") == 0  # reported once
+    assert remote.misses == ["119/s/3"] and remote.date > [began]
+
+
+def test_a_retry_whose_actions_fail_does_not_end_the_scrape(congress, remote, refresh) -> None:
+    congress.listed, congress.broken = ["hr/1", "xx/1"], {"hr/1": NOT_FOUND}
+    refresh()
+    congress.listed, congress.broken = ["hr/2"], {"hr/1/actions": HTTP_503}
+    assert refresh() == (0, 3)
+    assert (remote.bills, remote.misses) == (["119 H.R.2"], ["119/hr/1", "119/xx/1"])
+
+
+def test_other_sessions_misses_are_reported_and_left_alone(congress, remote, machine) -> None:
     remote.database.run("insert into bills.federal_misses values ('0119th Congress', 'hr/8', now()), "
                         "('118th Congress', 'hr/1', now()), ('119th Congress', 'hr/1', now())")
-    assert machine()("sync") == 0  # nothing federal to settle
-    assert refresh() == (0, 3)
+    run = machine()
+    assert run("sync") == 0  # nothing federal to settle
+    assert (run(), run("sync")) == (0, 3)
+    assert "hr/8 (0119th Congress)" in run.output
     assert "119/hr/8" not in congress.requested
     assert remote.misses == ["118/hr/1", "0119/hr/8"]
-
-
-def test_a_new_congress_leaves_the_last_ones_bills_alone(congress, remote, refresh) -> None:
-    congress.broken = {"hr/2": NOT_FOUND}
-    refresh()
-    congress.current, congress.broken = 120, {}
-    # The first sync stops: _map_bill_ids gives a new session's bills the old ones' ids.
-    assert (refresh(), refresh()) == ((0, 1), (0, 3))
-    assert remote.bills == ["119 H.R.1", "119 S.3", "120 H.R.1", "120 H.R.2", "120 S.3"]
-    assert remote.misses == ["119/hr/2"]
-    assert refresh("--congress", "119") == (0, 0)
 
 
 def test_retries_come_last_and_stop_at_both_limits(congress, remote, refresh, monkeypatch) -> None:
@@ -206,6 +216,9 @@ def test_retries_come_last_and_stop_at_both_limits(congress, remote, refresh, mo
     assert tried() == ["119/s/4", "119/hr/1", "119/hr/2"]
     # hr/3 is listed again, so its miss counts from now. Those that failed again go last.
     assert remote.misses == ["119/hr/3", "119/hr/1", "119/hr/2"] and remote.failed_at > [before]
+    del congress.broken["hr/3"]
     assert tried() == ["119/s/4", "119/hr/3", "119/hr/1"]
-    monkeypatch.setattr(federal, "RETRY_MINUTES", 0)
-    assert tried() == ["119/s/4"]
+    assert remote.misses == ["119/hr/2", "119/hr/1"]
+    # Ten minutes pass at each look at the clock.
+    monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=count(0, 600).__next__))
+    assert tried() == ["119/hr/3", "119/s/4", "119/hr/2"]
