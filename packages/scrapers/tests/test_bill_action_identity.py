@@ -247,7 +247,40 @@ def test_two_local_bills_that_are_one_stored_bill_send_an_action_once(tmp_path, 
     with connect(db) as conn, supabase_sync._client() as client:
         ids = {row["id"]: "one" for row in conn.execute("SELECT id FROM bills")}
         assert len(ids) == 2
-        assert [row["bill_id"] for row in supabase_sync._action_rows(client, conn, ids)] == ["one"]
+        rows, _ = supabase_sync._action_rows(client, conn, ids)
+        assert [row["bill_id"] for row in rows] == ["one"]
+
+
+def test_an_undated_action_updates_nothing_beside_a_dated_row_even_with_its_own_row_stored(remote) -> None:
+    remote.refresh(bill(passed(undated=True)))
+    remote.refresh(bill(passed(when=NOON + timedelta(days=1))))
+    before = remote.actions()
+    remote.refresh(bill(passed(undated=True, source_url="https://example.test/new")))
+    assert remote.actions() == before
+
+
+def signed(day: int, **fields) -> BillAction:
+    return passed(when=NOON + timedelta(days=day), text="Signed", normalized_status=NormalizedStatus.SIGNED, **fields)
+
+
+@pytest.mark.parametrize("scheme", ["undated", *SCHEMES])
+def test_a_bills_status_has_the_date_of_the_action_that_is_stored_for_it(remote, scheme) -> None:
+    # Earlier syncs stored a dated copy at each scrape; the first one counts.
+    first = [signed(0, undated=True)] if scheme == "undated" else [signed(1), signed(0)]
+    remote.refresh(bill(*first))
+    if scheme != "undated":
+        remote.rename(scheme)
+    for day in (5, 9):
+        remote.refresh(bill(passed(), signed(day, undated=True)))
+        [row] = remote.tables["bills"].values()
+        assert (row["current_status"], row["current_status_at"]) == ("signed", NOON.isoformat())
+
+
+def test_a_dated_status_keeps_its_own_date(remote) -> None:
+    remote.refresh(bill(signed(0, undated=True)))
+    remote.refresh(bill(signed(3)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == (NOON + timedelta(days=3)).isoformat()
 
 
 HISTORY = st.lists(st.builds(
@@ -296,6 +329,20 @@ def test_a_scrape_into_an_older_local_file_keeps_its_rows(tmp_path, scheme) -> N
         ("lower", old), ("upper", action_fingerprint(NOON, "Passed", UPPER))]
 
 
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_an_undated_action_adds_no_copy_beside_a_dated_row_of_a_local_file(tmp_path, scheme) -> None:
+    db = make_db(tmp_path)
+    write_streaming("us-md", Session(name="2026"), iter([bill(passed())]), db_path=db)
+    old = {"a2": action_fingerprint(NOON, "Passed", LOWER), "a1": event_fingerprint(NOON, "Passed"), "bare": "f" * 64}
+    with connect(db) as conn:
+        conn.execute("UPDATE bill_actions SET fingerprint = ?", (old[scheme],))
+    again = [passed(undated=True), passed(when=NOON + timedelta(days=9), undated=True)]
+    counts = write_streaming("us-md", Session(name="2026"), iter([bill(*again)]), db_path=db)
+    assert counts["actions_new"] == 0
+    counts = write_streaming("us-md", Session(name="2026"), iter([bill(passed(UPPER, undated=True))]), db_path=db)
+    assert counts["actions_new"] == 1
+
+
 @pytest.mark.parametrize("scheme", ["a1", "bare"])
 def test_an_older_local_file_syncs_under_current_names(tmp_path, remote, scheme) -> None:
     db = make_db(tmp_path)
@@ -328,6 +375,24 @@ def test_a_sync_that_stops_before_its_last_step_moves_no_scrape_time(remote, tab
     remote.refresh(*later, scraped_at=JULY)
     assert remote.scraped_at() == {"HB1": JULY, "HB2": JULY}
     assert remote.writes[-1] == "bills"
+
+
+def test_a_stored_bill_with_the_local_files_own_id_keeps_its_scrape_time(tmp_path, remote) -> None:
+    # A local file that is synced twice gives the stored bill the id it already has.
+    db = make_db(tmp_path)
+    write_streaming("us-md", Session(name="2026"), iter([bill(passed())]), db_path=db)
+    with connect(db) as conn:
+        conn.execute("UPDATE bills SET last_scraped_at = ?", (JUNE,))
+    supabase_sync.sync(db)
+    assert remote.scraped_at() == {"HB1": JUNE}
+    with connect(db) as conn:
+        conn.execute("UPDATE bills SET last_scraped_at = ?", (JULY,))
+        conn.execute("UPDATE bill_actions SET source_url = 'https://example.test/new'")
+    remote.writes.clear()
+    remote.refuse = lambda name, nth: name == "bill_actions"
+    with pytest.raises(RuntimeError, match="refused"):
+        supabase_sync.sync(db)
+    assert remote.scraped_at() == {"HB1": JUNE}
 
 
 def test_a_failure_between_batches_of_scrape_times_leaves_a_stored_bill_behind(remote, monkeypatch) -> None:
@@ -378,9 +443,11 @@ def test_maryland_reads_a_time_with_no_zone_as_utc_on_any_machine(zone, monkeypa
     assert first.occurred_at == datetime(2026, 1, 14, tzinfo=UTC)
 
 
-def test_a_year_1_date_in_maryland_does_not_stop_the_scrape() -> None:
-    row = {**MARYLAND, "HearingDateTimePrimaryHouseOfOrigin": "0001-01-01T00:00:00"}
-    assert "First reading" in {a.action_text for a in parse_maryland(row, "2026", 2026).actions}
+@pytest.mark.parametrize("empty", ["0001-01-01T00:00:00", "0001-01-01T00:00:00Z", "0001-01-01T12:00:00-05:00"])
+def test_a_year_1_date_in_maryland_is_no_date(empty) -> None:
+    row = {**MARYLAND, "HearingDateTimePrimaryHouseOfOrigin": empty}
+    assert parse_maryland(row, "2026", 2026).actions[0].action_text == "First reading"
+    assert "Hearing" not in {a.action_text for a in parse_maryland(row, "2026", 2026).actions}
 
 
 def sponsor(raw) -> dict:
@@ -417,7 +484,7 @@ def test_a_massachusetts_date_that_cannot_be_read_stops_and_names_the_bill(detai
 def delaware(feed: str, *items: dict, limit: int | None = None) -> list[Bill]:
     class Http:
         def get_json(self, url: str) -> dict:
-            return {"Items": [{"Link": item["Title"], **item} for item in items] if url.endswith(f"/{feed}") else []}
+            return {"Items": [{"Link": item.get("Title"), **item} for item in items] if url.endswith(f"/{feed}") else []}
 
         def close(self) -> None:
             pass
@@ -441,6 +508,21 @@ def test_delaware_takes_the_first_readable_date_on_every_feed(feed, dates, day) 
 def test_a_delaware_item_with_no_date_is_undated() -> None:
     [scraped] = delaware("IntroducedLegislation", {"Title": "HB 1", "IntroducedDate": " ", "Date": None})
     assert [a.undated for a in scraped.actions] == [True]
+
+
+@pytest.mark.parametrize(("raw", "moment"), [
+    ("2026-03-01T12:00Z", NOON), ("2026-03-01T12:00:00+02:00", NOON - timedelta(hours=2)),
+    ("2026-03-01T12:00", NOON + timedelta(hours=5))])
+def test_delaware_keeps_a_zone_that_the_date_names(raw, moment) -> None:
+    [scraped] = delaware("IntroducedLegislation", {"Title": "HB 1", "IntroducedDate": raw})
+    assert [a.occurred_at for a in scraped.actions] == [moment]
+
+
+@pytest.mark.parametrize("raw", [0, False, "bad"])
+@pytest.mark.parametrize("link", ["", None, "/9"])
+def test_a_delaware_date_that_is_no_date_stops_the_refresh_with_or_without_a_link(raw, link) -> None:
+    with pytest.raises(ValueError, match=f"Delaware gives HB 9: ActionDate '{raw}'"):
+        delaware("IntroducedLegislation", {"Title": "HB 9", "Link": link, "ActionDate": raw})
 
 
 @pytest.mark.parametrize(("item", "name"), [

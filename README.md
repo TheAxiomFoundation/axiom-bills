@@ -172,8 +172,9 @@ status, for example), and writes only new or changed actions.
 - A stored action never changes its chamber, date or text. When a source corrects
   one of these, both versions stay, because nothing tells a correction from a
   second action.
-- An undated action keeps the first date stored. If a status comes back later in
-  the same words, it adds no second row.
+- An undated action keeps the first date stored, and a bill whose status comes
+  from it shows that date too. If a status comes back later in the same words,
+  it adds no second row.
 - An undated action adds and updates nothing when a dated row of its chamber has
   the same text. Earlier refreshes stored such statuses as dated rows, so a
   corrected status or URL doesn't reach those.
@@ -190,7 +191,8 @@ and `Date` wins, on every feed. For a Massachusetts bill with no history, the
 filing takes the date in the bill's detail, then the one in the summary. If a
 source gives dates for one of these and none can be read, the whole refresh of
 that state stops, stores nothing and names the bill, even if Delaware's item is
-one the scraper would drop.
+one the scraper would drop, such as one with no link. A Maryland date in year 1
+is an empty date and gives no action.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.

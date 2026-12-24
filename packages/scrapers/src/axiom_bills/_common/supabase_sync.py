@@ -312,6 +312,10 @@ def _map_bill_ids(rows: list[dict], remote_rows: list[dict],
 
 def _remote_bill_ids(client: httpx.Client, rows: list[dict],
                      known_remote_sessions: set[str] | None = None) -> dict[str, str]:
+    return _map_bill_ids(rows, _remote_bills(client, rows), known_remote_sessions or set())
+
+
+def _remote_bills(client: httpx.Client, rows: list[dict]) -> list[dict]:
     # Look up existing remote bills by JURISDICTION, not session_id.
     # bills.session_id has no index, so a `session_id=in.(...)` lookup is a
     # full-table sequential scan that timed out (57014) once the table grew.
@@ -319,14 +323,13 @@ def _remote_bill_ids(client: httpx.Client, rows: list[dict],
     # ever covers a single jurisdiction, so this one query is both fast and
     # sufficient — we derive the precise key match and the ambiguity-safe
     # fallback from the same rows instead of issuing a second query.
-    remote_rows = _remote_rows_by_in(
+    return _remote_rows_by_in(
         client,
         "bills",
         select="id,jurisdiction,session_id,chamber,number",
         column="jurisdiction",
         values=(r["jurisdiction"] for r in rows),
     )
-    return _map_bill_ids(rows, remote_rows, known_remote_sessions or set())
 
 
 def _remote_child_ids(
@@ -359,19 +362,28 @@ def _remote_child_ids(
 
 def _action_rows(
     client: httpx.Client, local: sqlite3.Connection, bill_id_map: dict[str, str],
-) -> list[dict]:
-    """The rows to write: actions not stored yet, and stored ones whose status or
-    source URL changed.
+) -> tuple[list[dict], dict[tuple[str, str], str]]:
+    """The rows to write, and the stored date of each undated action.
+
+    The rows are actions not stored yet, and stored ones whose status or source
+    URL changed. The dates go by remote bill id and fingerprint.
 
     A stored row matches only an action of its own chamber. When a scrape gives
     another chamber, nothing here tells a correction from a second action, so
     the stored row stays as it is and the new one goes in beside it.
 
     An undated action is left out, and updates nothing, when a dated row of its
-    chamber has its text: that row may be an old copy or a real event.
+    chamber has its text: that row may be an old copy or a real event. Its date
+    is that of its own stored row, or else of the earliest such dated row.
     """
     actions: dict[tuple[str, str], dict] = {}
-    dated_texts = set()
+    dated_texts: dict[tuple[str, str | None, str], datetime] = {}
+
+    def add_dated(row: dict) -> None:
+        text = (row["bill_id"], row["chamber"], row["action_text"])
+        when = action_instant(row["occurred_at"])
+        dated_texts[text] = min(when, dated_texts.get(text, when))
+
     for row in local.execute("""
         SELECT id, bill_id, occurred_at, chamber, action_text,
                normalized_status, source_url, fingerprint, ingested_at
@@ -383,7 +395,7 @@ def _action_rows(
             # A database from before this scheme still holds older fingerprints.
             row["fingerprint"] = action_fingerprint(
                 row["occurred_at"], row["action_text"], row["chamber"])
-            dated_texts.add((row["bill_id"], row["chamber"], row["action_text"]))
+            add_dated(row)
         # Send each conflict key at most once: two local bills can map to one.
         actions.setdefault((row["bill_id"], row["fingerprint"]), row)
 
@@ -397,7 +409,7 @@ def _action_rows(
     ):
         by_fingerprint[row["bill_id"], row["fingerprint"]] = row
         if not row["fingerprint"].startswith(UNDATED_ACTION):
-            dated_texts.add((row["bill_id"], row["chamber"], row["action_text"]))
+            add_dated(row)
         if not row["fingerprint"].startswith((DATED_ACTION, UNDATED_ACTION, EVENT)):
             # Only a bare hash is matched by the stored time. An a1 or a2 name
             # holds the right moment even if Postgres read a time with no zone in
@@ -405,13 +417,18 @@ def _action_rows(
             fp = action_fingerprint(row["occurred_at"], row["action_text"], row["chamber"])
             by_content[row["bill_id"], fp] = row
 
-    rows = []
+    rows, undated_since = [], {}
     for key, action in actions.items():
         bill_id, fp = key
         stored = by_fingerprint.get(key)
-        if stored is None and fp.startswith(UNDATED_ACTION):
+        if fp.startswith(UNDATED_ACTION):
             # Earlier syncs stored these under the time of each scrape.
-            if (bill_id, action["chamber"], action["action_text"]) in dated_texts:
+            dated = dated_texts.get((bill_id, action["chamber"], action["action_text"]))
+            if stored is not None:
+                undated_since[key] = stored["occurred_at"]
+            elif dated is not None:
+                undated_since[key] = dated.isoformat()
+            if dated is not None:
                 continue
         elif stored is None:
             stored = by_fingerprint.get(
@@ -425,7 +442,22 @@ def _action_rows(
             for field in ("id", "occurred_at", "fingerprint", "ingested_at"):
                 action[field] = stored[field]
         rows.append(action)
-    return rows
+    return rows, undated_since
+
+
+def _status_actions(local: sqlite3.Connection) -> dict[str, str]:
+    """The fingerprint of the action that gave each local bill its status."""
+    found: dict[str, str] = {}
+    for bill_id, fingerprint in local.execute("""
+        SELECT b.id, a.fingerprint
+          FROM bills b
+          JOIN bill_actions a ON a.bill_id = b.id
+                             AND a.normalized_status = b.current_status
+                             AND a.occurred_at = b.current_status_at
+         ORDER BY a.rowid
+    """):
+        found.setdefault(bill_id, fingerprint)
+    return found
 
 
 def _stored_diffs_by_bill(
@@ -574,16 +606,25 @@ def sync(db_path: str) -> dict[str, int]:
                     "needs_new_encoding": _bool(r["needs_new_encoding"]),
                 } if include_backlog else {}),
             })
-        bill_id_map = _remote_bill_ids(client, bills_rows, known_remote_sessions)
+        remote_bills = _remote_bills(client, bills_rows)
+        bill_id_map = _map_bill_ids(bills_rows, remote_bills, known_remote_sessions)
+        action_rows, undated_since = _action_rows(client, local, bill_id_map)
+        status_actions = _status_actions(local)
         # last_scraped_at goes in last (step 12), because the next federal
         # refresh starts from the newest one. Until then a stored bill keeps its
         # own, and a new one, whose column can't be empty, gets 1970.
+        stored_ids = {bill["id"] for bill in remote_bills}
         stored_bills, new_bills, scraped_at = [], [], []
         for row in bills_rows:
-            local_id, row["id"] = row["id"], bill_id_map[row["id"]]
+            status_action = status_actions.get(row["id"])
+            row["id"] = bill_id_map[row["id"]]
+            # An undated action gives the status the date of its stored row, so
+            # that the bill and its history show the same one.
+            row["current_status_at"] = undated_since.get(
+                (row["id"], status_action), row["current_status_at"])
             scraped_at.append({column: row[column] for column in (
                 "id", *BILL_KEY, "source_url", "last_scraped_at")})
-            if row["id"] == local_id:
+            if row["id"] not in stored_ids:
                 new_bills.append(row)
                 row["last_scraped_at"] = "1970-01-01T00:00:00+00:00"
             else:
@@ -606,7 +647,7 @@ def sync(db_path: str) -> dict[str, int]:
 
         # 4. Bill actions
         counts["bill_actions"] = _upsert(
-            client, "bill_actions", _action_rows(client, local, bill_id_map),
+            client, "bill_actions", action_rows,
             on_conflict="bill_id,fingerprint",
         )
 

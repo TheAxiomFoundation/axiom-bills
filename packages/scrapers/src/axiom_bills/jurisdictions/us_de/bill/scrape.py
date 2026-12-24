@@ -50,12 +50,13 @@ class DelawareScraper(BillScraper):
         for feed_name, status, action_text in FEEDS:
             payload = self.http.get_json(f"{JSON_ROOT}/{feed_name}")
             for item in payload.get("Items", []) or []:
+                when = _item_date(item)  # first, so that no unreadable date is skipped
                 link = item.get("Link")
                 if not link:
                     continue
                 row = bills_by_link.setdefault(link, dict(item, Actions=[]))
                 row.update({k: v for k, v in item.items() if v not in (None, "")})
-                row["Actions"].append((status, action_text, _item_date(item)))
+                row["Actions"].append((status, action_text, when))
 
         session = _session_for_rows(bills_by_link.values())
         bills = [parse_feed_item(row, session.name) for row in bills_by_link.values()]
@@ -131,13 +132,15 @@ def _item_date(item: dict) -> datetime | None:
     """
     unread = []
     for key in ("IntroducedDate", "ActionDate", "Date"):
-        raw = str(item.get(key) or "").strip()
+        raw = "" if item.get(key) is None else str(item[key]).strip()
         if not raw:
             continue
         try:
-            return datetime.fromisoformat(raw).replace(tzinfo=ET)
+            when = datetime.fromisoformat(raw)
         except ValueError:
             unread.append(f"{key} {raw!r}")
+            continue
+        return when.astimezone(ET) if when.tzinfo else when.replace(tzinfo=ET)
     if unread:
         name = item.get("Title") or item.get("Link")
         raise ValueError(f"can't read a date Delaware gives {name}: {', '.join(unread)}")

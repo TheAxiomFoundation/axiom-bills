@@ -339,18 +339,22 @@ def _insert_actions(
     if not actions:
         return 0
     # An existing SQLite database can still hold rows with older fingerprints.
-    older = {
-        action_fingerprint(*row)
-        for row in conn.execute(
-            "SELECT occurred_at, action_text, chamber FROM bill_actions WHERE bill_id = ? "
-            "AND substr(fingerprint, 1, 3) NOT IN (?, ?)", (bill_id, DATED_ACTION, UNDATED_ACTION)
-        )
-    }
+    older, dated_texts = set(), set()
+    for occurred_at, text, chamber, stored_fp in conn.execute(
+        "SELECT occurred_at, action_text, chamber, fingerprint FROM bill_actions WHERE bill_id = ?",
+        (bill_id,),
+    ):
+        if not stored_fp.startswith(UNDATED_ACTION):
+            dated_texts.add((chamber, text))
+            if not stored_fp.startswith(DATED_ACTION):
+                older.add(action_fingerprint(occurred_at, text, chamber))
     inserted = 0
     for action in actions:
         fp = action_fingerprint(
             None if action.undated else action.occurred_at, action.action_text, action.chamber)
-        if fp in older:
+        # As in a sync, a stored dated row stands for an undated action with its text.
+        chamber = action.chamber.value if action.chamber else None
+        if fp in older or (action.undated and (chamber, action.action_text) in dated_texts):
             continue
         cur = conn.execute(
             """
@@ -363,7 +367,7 @@ def _insert_actions(
                 _new_id(),
                 bill_id,
                 action.occurred_at.isoformat(),
-                action.chamber.value if action.chamber else None,
+                chamber,
                 action.action_text,
                 action.normalized_status.value if action.normalized_status else None,
                 action.source_url,

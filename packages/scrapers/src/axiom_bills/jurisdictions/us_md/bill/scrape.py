@@ -150,13 +150,12 @@ def _parse_datetime(raw) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if parsed.year == 1:  # how some feeds write an empty date
+            return None
         # The feed's times have no zone. The refreshes run on machines in UTC and
         # stored them as UTC, so another reading would store every action again.
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(ET)
-    except (ValueError, OverflowError):  # year 1, an empty date in some feeds, overflows
-        try:
-            return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
-        except ValueError:
-            return None
+    except ValueError:
+        return None
