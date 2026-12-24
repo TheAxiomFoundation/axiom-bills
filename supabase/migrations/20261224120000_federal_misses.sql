@@ -12,14 +12,17 @@ create table if not exists bills.federal_misses (
   primary key (session_name, bill_id)
 );
 
--- PostgREST's upsert always takes the new value, so keep the later time here.
-create or replace function bills.keep_latest_failure() returns trigger
+-- Both times come from this database, because the scrapers' clocks can differ:
+-- a save stamps its rows, and a run asks federal_clock before it reads anything.
+create or replace function bills.stamp_federal_miss() returns trigger
 language plpgsql set search_path = '' as $$ begin
-  new.failed_at := greatest(new.failed_at, old.failed_at);
+  new.failed_at := clock_timestamp();
   return new;
 end $$;
-create or replace trigger keep_latest_failure before update on bills.federal_misses
-  for each row execute function bills.keep_latest_failure();
+create or replace trigger stamp_federal_miss before insert or update on bills.federal_misses
+  for each row execute function bills.stamp_federal_miss();
+create or replace function bills.federal_clock() returns table (began_at timestamptz)
+language sql stable set search_path = '' as 'select now()';
 
 do $$ begin
   if not exists (select from pg_policies where schemaname = 'bills'

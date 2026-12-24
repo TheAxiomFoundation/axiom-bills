@@ -16,8 +16,8 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
-from typing import Iterator
+from datetime import datetime
+from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -90,16 +90,8 @@ def _parse_action_datetime(action: dict) -> datetime:
     return datetime.fromisoformat(iso).replace(tzinfo=ET)
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-
-class ActionsRequestFailed(ScrapeFailed):
-    """Ends the scrape: going on would move the cursor past the bill."""
-
-
 def _reason(error: Exception) -> str:
-    """Why a bill failed. Leaves out other errors' text, which can hold the API key."""
+    """Why a request or a bill failed. Leaves out other errors' text, which can hold the API key."""
     if isinstance(error, httpx.HTTPStatusError):
         return f"HTTP {error.response.status_code}"
     return str(error) if isinstance(error, ScrapeFailed) else type(error).__name__
@@ -136,10 +128,10 @@ class FederalScraper(BillScraper):
         # updateDate is older than this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
-        self.failed: dict[str, str] = {}  # the bills the last run missed, and why
         self.pending: list[str] = []  # bills earlier runs missed, longest wait first
-        self.attempts: dict[str, str | None] = {}  # when each bill it tried failed, if it did
-        self.began = ""  # when the last run began, before it read the list
+        # Remembers the bills this run misses. Without it, the first one ends the run.
+        self.save_misses: Callable[[list[str]], None] | None = None
+        self.fetched: list[str] = []
 
     def session(self) -> Session:
         return Session(name=f"{self.congress}th Congress", is_current=True)
@@ -162,11 +154,10 @@ class FederalScraper(BillScraper):
         Internal pagination breaks early on the since-cursor so refresh
         runs don't traverse the entire Congress every time.
 
-        Raises ScrapeFailed at the end, naming any bills it couldn't fetch, or
-        at once if a request for a bill's actions fails, unless it's a retry.
+        Raises ScrapeFailed at the first bill it can't read, unless save_misses is
+        set: going on would move the cursor past that bill.
         """
-        self.failed = {}
-        started, self.began = time.monotonic(), _now()
+        started = time.monotonic()
         if self.bill_ids:
             bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
         else:
@@ -175,13 +166,13 @@ class FederalScraper(BillScraper):
                 # Read it all first: saving only the newest would move the cursor past the rest.
                 bill_ids = list(bill_ids)
 
-        relisted, listed_at = [], _now()
+        relisted: list[str] = []
         if self.pending:
             # A missed bill waits its turn even when the list has it again.
             relisted = [bill_id for bill_id in bill_ids if bill_id in self.pending]
             bill_ids = [b for b in bill_ids if b not in self.pending] + self.pending
 
-        count, retries, seen, failed = 0, 0, set(), {}
+        count, retries, seen, missed = 0, 0, set(), []
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
@@ -190,33 +181,28 @@ class FederalScraper(BillScraper):
                     break
                 retries += 1
             seen.add(bill_id)
-            if not BILL_ID.fullmatch(bill_id):
-                self.attempts[bill_id] = _now()
-                failed[repr(bill_id)] = "not an id like hr/7024"
-                continue
+            problem = None if BILL_ID.fullmatch(bill_id) else f"{bill_id!r}: not an id like hr/7024"
             try:
-                full = self._fetch_bill(bill_id)
+                full = None if problem else self._fetch_bill(bill_id)
             except Exception as error:
-                if isinstance(error, ActionsRequestFailed) and bill_id not in self.pending:
-                    raise
-                failed[bill_id], self.attempts[bill_id] = _reason(error), _now()
+                problem = f"{bill_id}: {_reason(error)}"
+            if problem:
+                if self.save_misses is None:
+                    raise ScrapeFailed(f"Couldn't read {problem}")
+                print(f"  missed {problem}", file=sys.stderr, flush=True)
+                missed.append(bill_id)
                 continue
-            self.attempts[bill_id] = None
+            self.fetched.append(bill_id)
             count += 1
             print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
             if self.limit is not None and not self.bill_ids and count >= self.limit:
-                break
+                return
 
-        for bill_id in relisted:
-            if bill_id not in seen:
-                # Its new update is missed too, by any run that began before now.
-                failed[bill_id], self.attempts[bill_id] = "left for a later run", listed_at
-
-        self.failed = failed
-        if failed:
-            names = ", ".join(f"{bill_id} ({why})" for bill_id, why in failed.items())
-            raise ScrapeFailed(f"Couldn't fetch {len(failed)} bills: {names}")
+        if self.save_misses:
+            # A bill listed again but not tried has a new update to miss. In this order,
+            # those that failed again are retried last.
+            self.save_misses([*(b for b in relisted if b not in seen), *missed])
 
     def _get(self, url: str, **params) -> dict:
         """One JSON reply. A failure's message has its status and never the API key."""
@@ -225,7 +211,7 @@ class FederalScraper(BillScraper):
             response = self.http.get(url, params=params)
         except httpx.HTTPError as error:
             raise ScrapeFailed(_reason(error)) from None
-        if response.status_code >= 400:
+        if not response.is_success:
             raise ScrapeFailed(f"HTTP {response.status_code}")
         try:
             payload = response.json()
@@ -321,9 +307,7 @@ class FederalScraper(BillScraper):
         try:
             payload = self._get(url, limit=250)
         except ScrapeFailed as error:
-            raise ActionsRequestFailed(
-                f"Couldn't fetch the actions of {bill_type}/{number}: {error}"
-            ) from None
+            raise ScrapeFailed(f"its actions: {error}") from None
         if not isinstance(payload.get("actions"), list):
             raise ScrapeFailed("no list of actions in the reply")
         for action in payload["actions"]:
