@@ -760,6 +760,8 @@ insert into bills.encode_queue (bill_id, citation, reason)
 LATER_SEED_ROWS = """
 insert into bills.refresh_state (jurisdiction, session_name, feed_cursor, pending)
   values ('zz', 'Test session', '2026-11-06T00:00:00', '{S1}');
+insert into bills.federal_misses (session_name, bill_id, failed_at)
+  values ('Test session', 'hr/1', '2026-12-24T00:00:00Z');
 """
 
 

@@ -39,6 +39,7 @@ class FakeCongress:
         self.listed = ["hr/1", "hr/2", "s/3"]
         self.broken: dict[str, httpx.Response | Exception] = {}
         self.requested: list[str] = []
+        self.updated: dict[str, str] = {}
 
     def get(self, url: str, *, params: dict) -> httpx.Response:
         congress, _, path = url.partition("/bill/")[2].partition("/")
@@ -52,7 +53,9 @@ class FakeCongress:
         body = {"bill": bill, "actions": [], "textVersions": []}
         if path.startswith("list@"):
             ids = [bill_id.split("/") for bill_id in self.listed[params["offset"] :][:250]]
-            body = {"bills": [{"type": kind.upper(), "number": number} for kind, number in ids]}
+            body = {"bills": [{"type": kind.upper(), "number": number,
+                               "updateDate": self.updated.get(f"{kind}/{number}")}
+                              for kind, number in ids]}
             body["pagination"] = {"next": "more"}
         return reply or httpx.Response(200, json=body)
 
@@ -150,6 +153,22 @@ def test_a_bill_that_cannot_be_read_ends_the_scrape(
     # Nothing was uploaded, so the next run reads the same range.
     congress.broken = {}
     assert workflow()[2] == sorted(["H.R.1", "S.3", *stored])
+
+
+def test_a_scrape_without_a_table_for_misses(congress, workflow, monkeypatch) -> None:
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "service")
+    no_table = httpx.MockTransport(lambda _: httpx.Response(404, json={"code": "PGRST205"}))
+    monkeypatch.setattr(supabase_sync, "_client", lambda: httpx.Client(
+        base_url="https://supabase.test", transport=no_table))
+    assert workflow()[2] == ["H.R.1", "H.R.2", "S.3"]
+    congress.broken = {"hr/2": NOT_FOUND}
+    result, _, uploaded = workflow()
+    assert (result.exit_code, uploaded) == (1, None)
+    assert cli.FEDERAL_MISSES_MIGRATION in result.output
+
+    monkeypatch.setitem(cli.REGISTRY, "us-wy", type("State", (base.BillScraper,), {"scrape": dict}))
+    monkeypatch.setattr(cli, "write", lambda _: dict.fromkeys(["bills_seen", "bills_new", "actions_new"]))
+    assert CliRunner().invoke(cli.main, ["scrape", "-j", "us-wy"]).exit_code == 0
 
 
 @pytest.mark.parametrize("offset", [0, 250])

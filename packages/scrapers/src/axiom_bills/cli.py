@@ -9,7 +9,9 @@ axiom-bills list
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -240,6 +242,7 @@ from .jurisdictions.us_wy.bill.citations import extract as extract_us_wy
 # Exit codes for a scrape that leaves bills worth syncing and a saved place behind.
 EXIT_BILLS_FAILED = 3
 EXIT_OUT_OF_TIME = 4
+FEDERAL_MISSES_MIGRATION = "20261224120000_federal_misses.sql"
 
 REGISTRY: dict[str, type[BillScraper]] = {
     "us":    FederalScraper,
@@ -510,6 +513,10 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     a checkpoint in both cases. Exit 4 means the budget alone stopped the
     scrape after fetching a bill. Exit 3 means a bill or a later plan failed,
     or the budget ran out after planning but before fetching any bill.
+
+    A federal scrape without --bill or --limit saves the bills it can't read in
+    Supabase, goes on and exits 0; sync-supabase then exits 3. It also retries the
+    saved ones, and reads on from the last such run if --since is later.
     """
     cls = REGISTRY[jurisdiction]
     if time_budget_minutes is not None and not cls.supports_refresh_state:
@@ -528,7 +535,7 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         # Routine refresh: cap the pagination using the last successful
         # scrape as a since-cursor. A targeted --bill run skips this so
         # backfills aren't accidentally clipped.
-        since = last_successful_scrape(jurisdiction)
+        since = last_successful_scrape(jurisdiction, DEFAULT_DB)
         if since is not None:
             kwargs["since"] = since
             click.echo(f"Refresh since {since.isoformat()} (set --bill to bypass).")
@@ -554,6 +561,9 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         click.echo(f"Dry run: {len(bills)} bills (not writing).")
         return
 
+    began = None
+    if jurisdiction == "us":
+        began = _take_up_federal_misses(scraper)
     try:
         # Federal and New York scrapers stream bills one at a time and we
         # commit per bill so a network blip can't lose 6500-bill of work.
@@ -571,7 +581,112 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     finally:
         scraper.close()
 
+    if began:
+        # Without a bill: this run read the whole list and saved what it missed.
+        fetched = [*scraper.fetched, *([""] if scraper.save_misses else [])]
+        _federal_fetches((scraper.session().name, bill_id, began) for bill_id in fetched)
     _echo_scrape_counts(counts)
+
+
+def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
+    """Give the scraper the bills to retry, the date to read on from and a place for
+    its own misses. Returns the time in Supabase, or None if it can't hold misses."""
+    from ._common import supabase_sync as remote
+    from .jurisdictions.us_federal.bill.scrape import _current_congress
+    if not remote.SUPABASE_KEY:
+        return None
+    name = scraper.session().name
+    whole_list = scraper.limit is None and not scraper.bill_ids
+    for last_try in (False, True):
+        try:
+            with remote._client() as client:
+                misses = remote._select_all(client, "federal_misses", {
+                    "select": "bill_id", "session_name": f"eq.{name}",
+                    "order": "failed_at.asc,bill_id.asc"})
+                dates = {row["session_name"]: row["feed_cursor"] for row in remote._select_all(
+                    client, "refresh_state", {
+                        "select": "session_name,feed_cursor", "jurisdiction": "eq.us"})}
+                clock = remote._select_all(client, "rpc/federal_clock", {"select": "began_at"})
+                if undated := {name, f"{_current_congress()}th Congress"} - dates.keys():
+                    # Until a date is stored, a refresh starts at the newest last_scraped_at.
+                    # Every sync moves that for all Congresses, whatever its run left unread.
+                    # So a run of any kind stores it first, for its own and the current one.
+                    newest = [_parse_since_cursor(row["last_scraped_at"])
+                              for row in remote._select_all(client, "bills", {
+                                  "select": "last_scraped_at", "jurisdiction": "eq.us",
+                                  "order": "last_scraped_at.desc", "limit": "1"})]
+                    own = [scraper.since] if whole_list and scraper.since else []
+                    for session in undated:
+                        if starts := newest + (own if session == name else []):
+                            dates[session] = min(starts).replace(
+                                tzinfo=ZoneInfo("America/New_York")).isoformat()
+                    _store_federal_dates(client, {s: dates[s] for s in undated & dates.keys()})
+            break
+        except Exception as error:
+            if remote._names_a_missing_table(str(error)):
+                click.echo("Can't keep unreadable bills for a retry: apply supabase/migrations/"
+                           f"{FEDERAL_MISSES_MIGRATION}, and refresh_state's before it.", err=True)
+                return None
+            if last_try:
+                click.echo(f"Couldn't read the bills to retry: {error}", err=True)
+                raise SystemExit(1) from None
+
+    def save(bill_ids: list[str]) -> None:
+        rows = [{"session_name": name, "bill_id": bill_id} for bill_id in bill_ids]
+        with remote._client() as client:
+            remote._upsert(client, "federal_misses", rows, on_conflict="session_name,bill_id")
+
+    if whole_list:
+        scraper.pending, scraper.save_misses = [row["bill_id"] for row in misses], save
+        if scraper.since:
+            stored = _parse_since_cursor(dates[name])
+            if stored < scraper.since:
+                scraper.since = stored
+                click.echo(f"Refresh since {stored.isoformat()} instead, the stored date.")
+    return clock[0]["began_at"]
+
+
+def _store_federal_dates(client, dates: dict[str, str]) -> None:
+    """Store the date to read each session on from."""
+    from ._common import supabase_sync as remote
+    remote._upsert(client, "refresh_state", [
+        # Postgres reads "now" as its own time.
+        {"jurisdiction": "us", "session_name": name, "feed_cursor": date, "updated_at": "now"}
+        for name, date in dates.items()
+    ], on_conflict="jurisdiction,session_name")
+
+
+def _federal_fetches(rows: Iterable[tuple] = ()) -> list[sqlite3.Row]:
+    """Add to the federal bills fetched since the last sync, and return them all."""
+    with connect(DEFAULT_DB) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS federal_fetches (session_name, bill_id, "
+                     "began_at, PRIMARY KEY (session_name, bill_id))")
+        conn.executemany("INSERT OR REPLACE INTO federal_fetches VALUES (?, ?, ?)", rows)
+        return conn.execute("SELECT * FROM federal_fetches").fetchall()
+
+
+def _settle_federal_misses() -> list[str]:
+    """Once the fetched bills are synced, take them off the list of misses and store
+    the date to read on from. Returns the bills still on the list."""
+    from ._common import supabase_sync as remote
+    began = {(row["session_name"], row["bill_id"]): row["began_at"] for row in _federal_fetches()}
+    if not began:
+        return []
+    query = {"select": "session_name,bill_id", "order": "session_name.asc,failed_at.asc,bill_id.asc"}
+    with remote._client() as client:
+        for row in remote._select_all(client, "federal_misses", query):
+            if (key := (row["session_name"], row["bill_id"])) in began:
+                remote._send_with_retry(lambda key=key: client.delete("/federal_misses", params={
+                    "session_name": f"eq.{key[0]}", "bill_id": f"eq.{key[1]}",
+                    # Compared as it deletes: another run may have failed since.
+                    "failed_at": f"lt.{began[key]}",
+                }), what="delete federal_misses").raise_for_status()
+        waiting = remote._select_all(client, "federal_misses", query)
+        _store_federal_dates(client, {
+            name: date for (name, bill_id), date in began.items() if not bill_id})
+    with connect(DEFAULT_DB) as conn:
+        conn.execute("DELETE FROM federal_fetches")
+    return [f"{row['bill_id']} ({row['session_name']})" for row in waiting]
 
 
 def _scrape_new_york(scraper: NewYorkScraper) -> None:
@@ -1041,12 +1156,19 @@ def sync_supabase() -> None:
     Requires SUPABASE_URL and SUPABASE_SERVICE_KEY env vars. The service-
     role key is the *only* credential allowed to write into the bills
     schema; the frontend uses the anon key for reads.
+
+    Exits 3 after syncing a federal scrape if federal bills wait for a retry.
     """
     from ._common.supabase_sync import sync
     from ._common.db import DEFAULT_DB
     counts = sync(DEFAULT_DB)
     for table, n in counts.items():
         click.echo(f"  {table:<22} {n}")
+    waiting = _settle_federal_misses()
+    if waiting:
+        click.echo(f"Synced, but {len(waiting)} federal bills couldn't be read and wait "
+                   f"for a retry: {', '.join(waiting)}", err=True)
+        raise SystemExit(EXIT_BILLS_FAILED)
 
 
 @main.command(name="fetch-corpus")
