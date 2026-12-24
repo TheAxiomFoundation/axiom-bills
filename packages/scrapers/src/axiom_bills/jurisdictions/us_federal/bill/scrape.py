@@ -126,12 +126,15 @@ class FederalScraper(BillScraper):
         self.since = since
         # Bill ids that earlier runs missed, then what this run did.
         self.pending: list[str] = []
+        self.max_retries = 0
+        self.reads_list = True  # off for an earlier Congress, which only has retries
         self.retry_until = float("inf")  # on time.monotonic()'s clock
         self.fetched: set[str] = set()
         self.failed: dict[str, str] = {}  # id → reason
 
     def session(self) -> Session:
-        return Session(name=f"{self.congress}th Congress", is_current=True)
+        return Session(name=f"{self.congress}th Congress",
+                       is_current=self.congress == _current_congress())
 
     def scrape(self) -> ScrapeResult:
         """Bulk-mode entrypoint (used by tests and one-shot backfills).
@@ -155,14 +158,18 @@ class FederalScraper(BillScraper):
         """
         self.fetched, self.failed = set(), {}
         if self.bill_ids:
-            bill_ids = self.bill_ids
-        else:
+            bill_ids = [bill_id.lower() for bill_id in self.bill_ids]
+        elif self.reads_list:
             # Read it all first: saving only the newest would move the cursor past the rest.
             bill_ids = [f"{stub['type'].lower()}/{stub['number']}" for stub in self._list_bills()]
-            bill_ids += self.pending
+        else:
+            bill_ids = []
+        # A missed bill waits its turn even when the list has it again.
+        retries = self.pending[: self.max_retries]
+        bill_ids = [b for b in bill_ids if b not in self.pending] + retries
 
         for bill_id in dict.fromkeys(bill_ids):
-            if bill_id in self.pending and time.monotonic() >= self.retry_until:
+            if bill_id in retries and time.monotonic() >= self.retry_until:
                 continue  # stays on the retry list
             try:
                 full = self._fetch_bill(bill_id)
@@ -199,9 +206,9 @@ class FederalScraper(BillScraper):
                 "sort": "updateDate desc",
             }
             payload = self.http.get_json(url, params=params)
-            if "bills" not in payload:
-                raise ScrapeFailed("The bill list reply has no bills key")
-            stubs = payload["bills"]
+            stubs = payload.get("bills")
+            if not isinstance(stubs, list):
+                raise ScrapeFailed("The bill list reply has no list of bills")
             if not stubs:
                 return
             for stub in stubs:
@@ -228,6 +235,9 @@ class FederalScraper(BillScraper):
         if "bill" not in detail:
             raise ScrapeFailed("no bill in the reply")
         body = detail["bill"]
+        got = tuple(str(body.get(key)).lower() for key in ("congress", "type", "number"))
+        if got != (str(self.congress), bill_type, number):
+            raise ScrapeFailed("the reply is for another bill, or names none")
 
         actions = list(self._fetch_actions(bill_type, number))
         versions = list(self._fetch_text_versions(bill_type, number))

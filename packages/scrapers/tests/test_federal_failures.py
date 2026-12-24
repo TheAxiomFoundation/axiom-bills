@@ -25,6 +25,10 @@ NOT_FOUND = httpx.Response(404, json={"error": "Unknown resource"})
 HTTP_503 = httpx.HTTPStatusError(URL, request=httpx.Request("GET", URL), response=httpx.Response(503))
 
 
+def _bill(**body) -> httpx.Response:
+    return httpx.Response(200, json={"bill": body})
+
+
 class FakeCongress:
     """Stands in for the HTTP client. `broken` maps a path to a reply or an error."""
 
@@ -41,7 +45,9 @@ class FakeCongress:
         reply = self.broken.get(path)
         if isinstance(reply, Exception):
             raise reply
-        body = {"bill": {"title": path}, "actions": [], "textVersions": []}
+        kind, _, number = path.partition("/")
+        bill = {"congress": int(congress), "type": kind.upper(), "number": number, "title": path}
+        body = {"bill": bill, "actions": [], "textVersions": []}
         if path.startswith("list@"):
             ids = [bill_id.split("/") for bill_id in self.listed[params["offset"] :][:250]]
             body = {"bills": [{"type": kind.upper(), "number": number} for kind, number in ids]}
@@ -78,6 +84,11 @@ def collect(**options) -> tuple[list[str], str]:
         ("hr/1", NOT_FOUND, "HTTP 404"),
         ("hr/1", ERROR_BODY, "no bill in the reply"),
         ("hr/1", HTTP_503, "HTTP 503"),
+        *(("hr/1", _bill(**bill), "the reply is for another bill, or names none") for bill in [
+            {}, {"congress": 118, "type": "HR", "number": "1"},
+            {"congress": 119, "type": "S", "number": "1"},
+            {"congress": 119, "type": "HR", "number": "9"},
+        ]),
         ("hr/1/actions", ERROR_BODY, "no actions in the reply"),
         ("hr/1/actions", httpx.ConnectError(URL), "ConnectError"),
     ],
@@ -89,11 +100,16 @@ def test_a_scrape_yields_the_rest_then_names_what_it_missed(congress, path, repl
 
 
 @pytest.mark.parametrize("offset", [0, 250])
-def test_a_list_reply_without_bills_fails_before_any_bill(congress, offset) -> None:
+@pytest.mark.parametrize("body", [{"error": KEY}, {"bills": None}, {"bills": {}}, {"bills": ""}])
+def test_a_list_reply_without_bills_fails_before_any_bill(congress, offset, body) -> None:
     congress.listed = [f"hr/{n}" for n in range(251)]
-    congress.broken = {f"list@{offset}": ERROR_BODY}
+    congress.broken = {f"list@{offset}": httpx.Response(200, json=body)}
 
-    assert collect() == ([], "The bill list reply has no bills key")
+    assert collect() == ([], "The bill list reply has no list of bills")
+
+
+def test_named_ids_can_be_upper_case(congress) -> None:
+    assert collect(bill_ids=["HR/1", "hr/1"]) == (["H.R.1"], "")
 
 
 def test_the_limit_applies_to_the_list_and_not_to_named_bills(congress) -> None:
@@ -108,6 +124,7 @@ class Runner:
         self.tmp_path, self.monkeypatch = tmp_path, monkeypatch
         self.table = FakeRefreshStateTable()
         self.synced: list[str] = []
+        self.sessions: dict[str, int] = {}
         _serve(monkeypatch, self.table)
         monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "service")
         monkeypatch.setattr(supabase_sync, "sync", self._sync)
@@ -115,6 +132,7 @@ class Runner:
     def _sync(self, db: str) -> dict[str, int]:
         with sqlite3.connect(db) as conn:
             self.synced = [n for (n,) in conn.execute("SELECT number FROM bills ORDER BY number")]
+            self.sessions = dict(conn.execute("SELECT name, is_current FROM sessions"))
         return {"bills": len(self.synced)}
 
     def scrape(self, *args: str) -> Result:
@@ -173,6 +191,69 @@ def test_retries_are_capped_and_bills_that_fail_again_go_last(congress, runner, 
     assert (runner.synced, runner.pending) == (["S.3"], ["hr/2", "hr/1"])
 
 
+@pytest.mark.parametrize(
+    ("cap", "minutes", "expected"), [(1, 20, ["s/4", "hr/1"]), (9, 0, ["s/4"])]
+)
+def test_the_limits_hold_for_missed_bills_the_list_has_again(
+    congress, runner, monkeypatch, cap, minutes, expected
+) -> None:
+    congress.broken = {bill_id: HTTP_503 for bill_id in congress.listed}
+    runner.run()
+    congress.broken, congress.requested = {}, []
+    congress.listed = ["hr/2", "hr/1", "s/4", "s/3"]
+    monkeypatch.setattr(cli, "MAX_FEDERAL_RETRIES", cap)
+    monkeypatch.setattr(cli, "FEDERAL_RETRY_MINUTES", minutes)
+    assert runner.run() == (0, 3)
+    details = [path for path in congress.requested if path.count("/") == 2]
+    assert details == [f"119/{bill_id}" for bill_id in expected]
+    assert runner.pending == [b for b in ["hr/1", "hr/2", "s/3"] if b not in expected]
+
+
+def test_a_later_sync_from_an_older_database_keeps_another_runs_miss(
+    congress, runner, monkeypatch
+) -> None:
+    congress.broken = {"hr/1": NOT_FOUND}
+    runner.run()
+    congress.broken, congress.listed = {}, []
+    runner.scrape()
+    older = cli.DEFAULT_DB
+    congress.broken, congress.listed = {"s/9": NOT_FOUND}, ["s/9"]
+    runner.run("--limit", "9")
+    assert runner.pending == ["hr/1", "s/9"]
+
+    monkeypatch.setattr(cli, "DEFAULT_DB", older)
+    assert (runner.sync(), runner.pending) == (3, ["s/9"])
+    # The next sync, of a state say, has no federal scrape to settle.
+    requests = len(runner.table.requests)
+    assert (runner.sync(), len(runner.table.requests)) == (0, requests)
+
+
+def test_the_note_of_fetched_bills_stays_out_of_supabase(congress, runner) -> None:
+    runner.scrape()
+    congress.broken = {"hr/1": NOT_FOUND}
+    again = ["scrape", "-j", "us", "--since", "2026-11-01"]
+    assert CliRunner().invoke(cli.main, again).exit_code == 0
+    assert runner.sync() == 3
+    assert list(runner.table.rows) == [("us", "119th Congress")]
+
+
+def test_a_list_that_cannot_be_read_does_not_pass_for_an_empty_one(congress, runner) -> None:
+    congress.broken = {"hr/1": NOT_FOUND}
+    runner.run()
+    congress.broken, congress.listed = {}, []
+    runner.table.error = httpx.Response(400, text="down")
+    assert runner.run() == (0, 1)
+
+
+def test_a_saved_row_that_names_no_congress_is_reported_and_kept(congress, runner) -> None:
+    row = {"jurisdiction": "us", "session_name": "119 Congress", "feed_cursor": "", "pending": ["s/8"]}
+    runner.table.rows[("us", "119 Congress")] = row
+    result = runner.scrape()
+    assert result.exit_code == 0 and "'119 Congress'" in result.output
+    assert runner.sync() == 3
+    assert runner.table.rows[("us", "119 Congress")]["pending"] == ["s/8"]
+
+
 def test_retries_stop_when_their_time_is_up(congress, runner, monkeypatch) -> None:
     congress.broken = {"hr/1": HTTP_503}
     runner.run()
@@ -186,16 +267,21 @@ def test_retries_stop_when_their_time_is_up(congress, runner, monkeypatch) -> No
 
 def test_a_new_congress_still_retries_the_last_ones_bills(congress, runner, monkeypatch) -> None:
     monkeypatch.setattr(cli, "MAX_FEDERAL_RETRIES", 2)
-    congress.broken = {"hr/1": NOT_FOUND, "hr/2": NOT_FOUND}
+    congress.listed = ["hr/1", "hr/2", "hr/3"]
+    congress.broken = {bill_id: NOT_FOUND for bill_id in congress.listed}
     runner.run()
+
+    empty = {"jurisdiction": "us", "session_name": "118th Congress", "feed_cursor": "", "pending": []}
+    runner.table.rows[("us", "118th Congress")] = empty
 
     congress.current, congress.listed = 120, ["hr/2"]
     congress.broken, congress.requested = {}, []
     assert runner.run() == (0, 3)
-    # Each Congress gets half the cap, and the last one's list isn't read again.
+    # The last one's list isn't read again, and only Congresses with misses share the cap.
     fetched = [path for path in congress.requested if path.count("/") < 3]
-    assert fetched == ["120/", "120/", "120/hr/2", "119/hr/1"]
-    assert runner.pending == ["hr/2"]
+    assert fetched == ["120/", "120/", "120/hr/2", "119/hr/1", "119/hr/2"]
+    assert runner.pending == ["hr/3"]
+    assert runner.sessions == {"120th Congress": 1, "119th Congress": 0}
     for args in [("--congress", "118"), ("--bill", "s/3")]:
         assert runner.run(*args) == (0, 3)
     assert runner.run() == (0, 0)
@@ -214,6 +300,11 @@ def test_a_named_bill_that_does_not_exist_fails_and_is_not_retried(congress, run
     congress.broken = {"hr/9": NOT_FOUND, "hr/2": HTTP_503}
     result = runner.scrape("--bill", "hr/9", "--bill", " HR/2", "--bill", "s/3")
     assert result.exit_code == 1 and "hr/9 (HTTP 404)" in result.output
+    assert runner.pending == ["hr/2"]
+
+    # One that is on the list already stays there.
+    congress.broken = {"hr/2": NOT_FOUND}
+    assert runner.scrape("--bill", "hr/2").exit_code == 1
     assert runner.pending == ["hr/2"]
 
 
