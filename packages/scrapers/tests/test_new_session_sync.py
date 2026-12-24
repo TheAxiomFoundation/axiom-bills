@@ -10,6 +10,7 @@ import json
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 
 from axiom_bills._common import supabase_sync
@@ -33,7 +34,14 @@ NEW_YORK = ZoneInfo("America/New_York")
 class FakeHttp:
     """Congress.gov with an H.R.1 and an S.1, and Maryland with two bills."""
 
-    def get_json(self, url: str, *, params: dict | None = None):
+    def get(self, url: str, **kwargs) -> httpx.Response:
+        return httpx.Response(200, json=self._reply(url))
+
+    def get_json(self, url: str, **kwargs):
+        return self.get(url, **kwargs).json()
+
+    @staticmethod
+    def _reply(url: str):
         if "maryland" in url:
             return [ROW, {**ROW, "BillNumber": "SB0001"}]
         if url.endswith("/actions"):
@@ -41,7 +49,9 @@ class FakeHttp:
         if url.endswith("/text"):
             return {"textVersions": []}
         if url.endswith("/1"):
-            return {"bill": {"title": f"Title at {url}"}}
+            congress, bill_type, number = url.split("/")[-3:]
+            return {"bill": {"congress": int(congress), "type": bill_type.upper(),
+                             "number": number, "title": f"Title of {bill_type}/{number}"}}
         return {"bills": [{"type": "HR", "number": "1"}, {"type": "S", "number": "1"}]}
 
 
