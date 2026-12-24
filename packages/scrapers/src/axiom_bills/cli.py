@@ -577,32 +577,6 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     _echo_scrape_counts(counts)
 
 
-def _keep_cursor_to_its_congress(scraper: FederalScraper, *, from_option: bool) -> None:
-    """Never start later than the newest stored bill of the Congress being scraped.
-
-    The refresh workflow passes the newest federal bill of any Congress as
-    --since. For a Congress with no stored bills, that would skip every bill
-    older than another Congress's last refresh.
-    """
-    from ._common import supabase_sync
-    name = scraper.session().name
-    if not from_option:
-        with connect(DEFAULT_DB) as conn:
-            [newest] = conn.execute(
-                "SELECT max(b.last_scraped_at) || '+00:00' FROM bills b"
-                " JOIN sessions s ON s.id = b.session_id"
-                " WHERE s.jurisdiction = 'us' AND s.name = ?", (name,)).fetchone()
-    elif supabase_sync.SUPABASE_KEY:
-        newest = supabase_sync.newest_federal_scrape(name)
-    else:
-        return
-    since = min(scraper.since, _parse_since_cursor(newest)) if newest else None
-    if since != scraper.since:
-        click.echo(f"Stored bills of the {name}: "
-                   + (f"refresh since {since.isoformat()}." if since else "none, so read them all."))
-        scraper.since = since
-
-
 def _scrape_new_york(scraper: NewYorkScraper) -> None:
     current_year = scraper.session_year
     counts: Counter[str] = Counter()
@@ -676,6 +650,32 @@ def _parse_since_cursor(value: str) -> datetime:
     if dt.tzinfo is not None:
         dt = dt.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
     return dt
+
+
+def _keep_cursor_to_its_congress(scraper: FederalScraper, *, from_option: bool) -> None:
+    """Never start later than the newest stored bill of the Congress being scraped.
+
+    The refresh workflow passes the newest federal bill of any Congress as
+    --since. For a Congress with no stored bills, that would skip every bill
+    older than another Congress's last refresh.
+    """
+    from ._common import supabase_sync
+    name = scraper.session().name
+    if not from_option:
+        with connect(DEFAULT_DB) as conn:
+            [newest] = conn.execute(
+                "SELECT max(b.last_scraped_at) || '+00:00' FROM bills b"
+                " JOIN sessions s ON s.id = b.session_id"
+                " WHERE s.jurisdiction = 'us' AND s.name = ?", (name,)).fetchone()
+    elif supabase_sync.SUPABASE_KEY:
+        newest = supabase_sync.newest_federal_scrape(name)
+    else:
+        return
+    since = min(scraper.since, _parse_since_cursor(newest)) if newest else None
+    if since != scraper.since:
+        click.echo(f"Stored bills of the {name}: "
+                   + (f"refresh since {since.isoformat()}." if since else "none, so read them all."))
+        scraper.since = since
 
 
 @main.command()
