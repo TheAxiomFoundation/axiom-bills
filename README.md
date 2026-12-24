@@ -178,6 +178,10 @@ chamber that no row there has, and a row there has one the scrape doesn't name,
 sync corrects that row's chamber and adds no row. An undated action updates only
 a `u1:` row, and any stored row with its text counts as present.
 
+When a source corrects an action's date, both dates stay as two rows. The scrapers
+store no source id for an action, so sync can't tell a corrected date from a
+second event in the same words, and a second event must never be lost.
+
 Sync refuses a local SQLite file that still holds older fingerprints, `a1:` ones
 included: delete it and scrape again (`make reset-db` deletes and remigrates
 `db/axiom_bills.sqlite`).
