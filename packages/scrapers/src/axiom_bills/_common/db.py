@@ -24,12 +24,20 @@ from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 from .models import (
     Bill,
     BillAction,
+    Chamber,
     NormalizedStatus,
     RefreshState,
     ScrapeResult,
     Session,
     STATUS_ORDER,
 )
+
+
+# Fingerprint prefixes. Rows with EVENT, or with a bare hash from before it, are
+# no longer written, but a stored one still stands for its action.
+DATED_ACTION = "a2:"
+UNDATED_ACTION = "u1:"
+EVENT = "a1:"
 
 
 def _default_db_path() -> str:
@@ -63,16 +71,38 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
-def action_fingerprint(occurred_at: datetime, action_text: str) -> str:
-    """Identify a dated action within a bill, independent of the runner's UUID.
+def action_instant(occurred_at: datetime | str) -> datetime:
+    """An action's moment in UTC. A time with no zone counts as UTC."""
+    if isinstance(occurred_at, str):
+        occurred_at = datetime.fromisoformat(occurred_at)
+    if occurred_at.tzinfo is None:
+        return occurred_at.replace(tzinfo=UTC)
+    return occurred_at.astimezone(UTC)
 
-    Postgres returns timestamptz in UTC. Treat naive SQLite times as UTC too,
-    so the same moment and text have one fingerprint in both databases.
+
+def _moment(occurred_at: datetime | str) -> str:
+    return action_instant(occurred_at).replace(tzinfo=None).isoformat(timespec="microseconds")
+
+
+def action_fingerprint(
+    occurred_at: datetime | str | None, action_text: str, chamber: Chamber | str | None
+) -> str:
+    """Name an action within a bill, the same in every run and database.
+
+    A dated action goes by its moment, chamber and text: both chambers can pass
+    a bill at one moment in the same words. Pass None as the moment of an
+    undated one, which goes by its chamber and text, since the time that stands
+    in for its date changes between scrapes.
     """
-    if occurred_at.tzinfo is not None:
-        occurred_at = occurred_at.astimezone(UTC).replace(tzinfo=None)
-    moment = occurred_at.isoformat(timespec="microseconds")
-    return "a1:" + hashlib.sha256(f"{moment}\n{action_text}".encode()).hexdigest()
+    scheme = UNDATED_ACTION if occurred_at is None else DATED_ACTION
+    moment = "" if occurred_at is None else _moment(occurred_at)
+    branch = Chamber(chamber).value if chamber else ""
+    return scheme + hashlib.sha256(f"{moment}\n{branch}\n{action_text}".encode()).hexdigest()
+
+
+def event_fingerprint(occurred_at: datetime | str, action_text: str) -> str:
+    """The name #109 gave an action, dated or not. It leaves out the chamber."""
+    return EVENT + hashlib.sha256(f"{_moment(occurred_at)}\n{action_text}".encode()).hexdigest()
 
 
 def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bill],
@@ -308,18 +338,23 @@ def _insert_actions(
 ) -> int:
     if not actions:
         return 0
-    # An existing SQLite database can still hold the old UUID-based keys.
-    legacy = {
-        action_fingerprint(datetime.fromisoformat(when), text)
-        for when, text in conn.execute(
-            "SELECT occurred_at, action_text FROM bill_actions "
-            "WHERE bill_id = ? AND fingerprint NOT LIKE 'a1:%'", (bill_id,)
-        )
-    }
+    # An existing SQLite database can still hold rows with older fingerprints.
+    older, dated_texts = set(), set()
+    for occurred_at, text, chamber, stored_fp in conn.execute(
+        "SELECT occurred_at, action_text, chamber, fingerprint FROM bill_actions WHERE bill_id = ?",
+        (bill_id,),
+    ):
+        if not stored_fp.startswith(UNDATED_ACTION):
+            dated_texts.add((chamber, text))
+            if not stored_fp.startswith(DATED_ACTION):
+                older.add(action_fingerprint(occurred_at, text, chamber))
     inserted = 0
     for action in actions:
-        fp = action_fingerprint(action.occurred_at, action.action_text)
-        if fp in legacy:
+        fp = action_fingerprint(
+            None if action.undated else action.occurred_at, action.action_text, action.chamber)
+        # As in a sync, a stored dated row stands for an undated action with its text.
+        chamber = action.chamber.value if action.chamber else None
+        if fp in older or (action.undated and (chamber, action.action_text) in dated_texts):
             continue
         cur = conn.execute(
             """
@@ -332,7 +367,7 @@ def _insert_actions(
                 _new_id(),
                 bill_id,
                 action.occurred_at.isoformat(),
-                action.chamber.value if action.chamber else None,
+                chamber,
                 action.action_text,
                 action.normalized_status.value if action.normalized_status else None,
                 action.source_url,
