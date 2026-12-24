@@ -721,7 +721,8 @@ def fetch_texts(jurisdiction: str, limit: int | None) -> None:
         f"Bills seen: {counts['bills_seen']}  "
         f"versions: {counts['versions_seen']}  "
         f"fetched: {counts['fetched']}  "
-        f"skipped: {counts['skipped']}"
+        f"skipped: {counts['skipped']}  "
+        f"unreadable format: {counts['unreadable_format']}"
     )
 
 

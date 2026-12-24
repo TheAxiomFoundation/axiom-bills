@@ -54,6 +54,8 @@ from .kind import classify as classify_kind
 from .status import PATTERNS
 
 API_ROOT = "https://legislation.nysenate.gov/api/3"
+# Bill PDFs sit outside the API, so their stored addresses need no key.
+PDF_ROOT = "https://legislation.nysenate.gov/pdf/bills"
 ET = ZoneInfo("America/New_York")
 CHAMBERS = {"SENATE": Chamber.UPPER, "ASSEMBLY": Chamber.LOWER}
 
@@ -501,11 +503,8 @@ class NewYorkScraper(BillScraper):
         amendments = result.get("amendments", {}).get("items", {}) or {}
         for amendment_id, body in amendments.items():
             label = f"version-{amendment_id or 'original'}"
-            url = (
-                f"https://legislation.nysenate.gov/api/3/bills/"
-                f"{self.session_year}/{print_no}/amendment/{amendment_id or ''}"
-            )
-            versions.append(BillVersion(label=label, source_url=url, format="json"))
+            url = f"{PDF_ROOT}/{self.session_year}/{print_no}{amendment_id or ''}"
+            versions.append(BillVersion(label=label, source_url=url, format="pdf"))
         return versions
 
 

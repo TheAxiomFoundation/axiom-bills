@@ -229,3 +229,15 @@ def test_origin_does_not_reinterpret_other_labels(origin):
         assert stage_rank(label, jurisdiction="us-ny", origin_chamber=origin) == stage_rank(
             label, jurisdiction="us-ny"
         )
+
+
+def test_new_york_amendments_rank_by_letter_after_the_original():
+    labels = ["version-original", "version-A", "version-B", "version-C", "version-Z"]
+    ranks = [stage_rank(label, jurisdiction="us-ny") for label in labels]
+    assert ranks == sorted(set(ranks))
+
+
+@pytest.mark.parametrize("jurisdiction", ["us", "us-ca", "us-dc", None])
+def test_new_york_labels_rank_zero_elsewhere(jurisdiction):
+    for label in ("version-original", "version-A", "version-B"):
+        assert stage_rank(label, jurisdiction=jurisdiction) == 0

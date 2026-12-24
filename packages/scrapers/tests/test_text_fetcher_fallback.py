@@ -131,7 +131,9 @@ def test_fetch_falls_back_then_prefers_usable_public_law(
 
     counts = text_fetcher.fetch_for_jurisdiction("us", db_path=federal_bill_db)
 
-    assert counts == {"bills_seen": 1, "versions_seen": 2, "fetched": 1, "skipped": 0}
+    assert counts == {
+        "bills_seen": 1, "versions_seen": 2, "fetched": 1, "skipped": 0, "unreadable_format": 0,
+    }
     assert http.get.call_args_list == [call(PDF_URL), call(HTML_URL)]
     _assert_stored_bill(
         federal_bill_db, texts={HTML_LABEL: HTML_TEXT}, effective_date="2027-02-01"
@@ -142,7 +144,9 @@ def test_fetch_falls_back_then_prefers_usable_public_law(
 
     counts = text_fetcher.fetch_for_jurisdiction("us", db_path=federal_bill_db)
 
-    assert counts == {"bills_seen": 1, "versions_seen": 2, "fetched": 1, "skipped": 0}
+    assert counts == {
+        "bills_seen": 1, "versions_seen": 2, "fetched": 1, "skipped": 0, "unreadable_format": 0,
+    }
     http.get.assert_called_once_with(PDF_URL)
     _assert_stored_bill(
         federal_bill_db,
@@ -156,7 +160,9 @@ def test_fetch_skips_once_when_all_candidates_fail(federal_bill_db, text_fetcher
 
     counts = text_fetcher.fetch_for_jurisdiction("us", db_path=federal_bill_db)
 
-    assert counts == {"bills_seen": 1, "versions_seen": 2, "fetched": 0, "skipped": 1}
+    assert counts == {
+        "bills_seen": 1, "versions_seen": 2, "fetched": 0, "skipped": 1, "unreadable_format": 0,
+    }
     assert http.get.call_args_list == [call(PDF_URL), call(HTML_URL)]
     _assert_stored_bill(federal_bill_db, texts={}, effective_date=None)
 

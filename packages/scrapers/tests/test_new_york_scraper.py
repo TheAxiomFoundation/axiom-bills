@@ -213,6 +213,22 @@ def test_each_bill_comes_from_its_own_request_without_its_full_text(monkeypatch)
     assert result.session.name == "2025-2026 Regular Session"
 
 
+def test_each_amendment_stores_its_public_pdf_address_without_the_key(monkeypatch) -> None:
+    monkeypatch.setenv("NYSENATE_API_KEY", KEY)
+    result = full_bill("S1234")
+    result["amendments"]["items"]["B"] = {}
+
+    versions = scraper_for()._versions(result, "S1234")
+
+    pdf_root = "https://legislation.nysenate.gov/pdf/bills/2025"
+    assert [(v.label, v.source_url, v.format) for v in versions] == [
+        ("version-original", f"{pdf_root}/S1234", "pdf"),
+        ("version-A", f"{pdf_root}/S1234A", "pdf"),
+        ("version-B", f"{pdf_root}/S1234B", "pdf"),
+    ]
+    assert not any(KEY in v.source_url or "key=" in v.source_url for v in versions)
+
+
 def test_progress_reports_scrape_throughput_including_planning(monkeypatch, capsys) -> None:
     api = FakeOpenLeg(print_nos=["S1"], latency=0.5)
     install(monkeypatch, api)
