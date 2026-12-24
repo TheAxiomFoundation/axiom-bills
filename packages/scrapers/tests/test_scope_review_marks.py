@@ -55,6 +55,17 @@ def _reasons(text: str) -> list[str]:
     ("Section 32 of the Foo Act (set out as a note under subchapter A of chapter 1"
      " of title 26, United States Code)", NOTE_REVIEW),
     ("Section 32 of title 26, United States Code, note,", NOTE_REVIEW),
+    *((f"Section 5 of the Foo Act (set out as a note {where} title 26, United States Code)",
+       NOTE_REVIEW) for where in ("after section 32 of", "on section 32 of",
+       "beneath section 32 of", "preceding the table of sections for chapter 1 of",
+       "under the heading of", "under Appendix A of")),
+    *((f"Section 32(a) of title 26, United States Code{note}", NOTE_REVIEW) for note in (
+        " (statutory note),", " (as a note),", ", in the note,", "--note")),
+    ("Section 5 of the Foo Act (26 U.S.C. 32, note)", NOTE_REVIEW),
+    ("Section 5 of the Foo Act (26 U.S.C. 32 et seq. note)", NOTE_REVIEW),
+    (f"Section 32, note,{IRC}", NOTE_REVIEW),
+    # Main reads its target from inside this description, so the note counts.
+    ("Section 32 (as amended by section 3 of the Foo Act (26 U.S.C. 24 note))", NOTE_REVIEW),
     (f"Section 32(a)){IRC}", LABEL_REVIEW),
     (f"Section 32 a){IRC}", LABEL_REVIEW),
     (f"Section 32[a]{IRC}", LABEL_REVIEW),
@@ -70,6 +81,12 @@ def _reasons(text: str) -> list[str]:
     (f"Section 32(c)(3)(D)(iii){IRC} (26 U.S.C. 32(c)(3)(D)(iii))", ""),
     (f"Section 32(a) (relating to notes and bonds){IRC}", ""),
     (f"Section 32(a) (relating to notes under section 103){IRC}", ""),
+    (f"Section 32(a) (relating to promissory notes under section 432(m)(1)(D)){IRC}", ""),
+    (f"Section 32(a){IRC} (as amended by section 3 of the Foo Act (Public Law 117-2;"
+     " 26 U.S.C. 24 note))", ""),
+    ("Section 27(a)(2) of the Foo Act (7 U.S.C. 2036(a)(2)))", ""),
+    (f"(Section 32(a){IRC})", ""),
+    ("Section 5 of the Treasury Note Act (26 U.S.C. 32)", ""),
     (f"Section 32 (as amended by this Act){IRC}", ""),
     ("Section 5 of the Foo Act (26 U.S.C. 32 et seq.)", ""),
     ("Subsection (a) of section 32 of title 26, United States Code,", ""),
@@ -101,9 +118,37 @@ def test_only_a_title_from_context_after_a_note_is_marked():
     assert _reasons("Subsection (a) of section 32 of title 26, United States Code," + EDIT
                     + "Apart from the header.\n" * 15 + note + chained + "Subsection (b) of section 25 of such title" + EDIT) \
         == ["", CONTEXT_REVIEW, NOTE_REVIEW, CONTEXT_REVIEW]
-    for verb in ("repealed.\n", "further amended by striking ``x''.\n"):
-        unread = f"Section 101 of the Foo Act (42 U.S.C. 1395 note) is {verb}"
+    for unread in ("(42 U.S.C. 1395 note) is repealed.\n",
+                   "(42 U.S.C. 1395 note; Public Law 108-173) is repealed.\n",
+                   "(42 U.S.C. 1395 note) is further amended by striking ``x''.\n"):
+        unread = "Section 101 of the Foo Act " + unread
         assert _reasons(direct + unread + chained) == ["", CONTEXT_REVIEW]
+    described = "Section 32(b) (relating to notes under section 103) of title 26, " \
+        "United States Code," + EDIT
+    assert _reasons(top + described + context + chained) == ["", "", ""]
+
+
+@pytest.mark.parametrize(("level", "heading"), [
+    ("title", "TITLE VIII--OTHER"), ("subtitle", "Subtitle B--Other"),
+    ("subtitle", "TITLE VIII--OTHER"), ("section", "SEC. 9. OTHER."), ("Act", None),
+])
+def test_the_bills_own_clause_settles_the_headers_under_it(level, heading):
+    note = "Section 5 of the Foo Act (7 U.S.C. 8351 note; Public Law 115-334)" + EDIT
+    clause = (
+        f"TITLE VII--FINANCE\nSEC. 7. REFERENCES.\nExcept as otherwise expressly provided,"
+        f" whenever in this {level}, an amendment or repeal is expressed in terms of an"
+        " amendment to, or repeal of, a section or other provision, the reference shall be\n"
+        "considered to be made to a section or other provision of the Internal Revenue Code"
+        " of 1986.\n")
+    tax = "Section 24(h)" + EDIT
+    assert _reasons(note + tax + clause + tax + note + tax) == \
+        [NOTE_REVIEW, CONTEXT_REVIEW, "", NOTE_REVIEW, ""]
+    # The clause speaks for the Code, not for a header that names something else.
+    assert _reasons(note + clause + "Section 11026 of Public Law 115-97" + EDIT) == \
+        [NOTE_REVIEW, CONTEXT_REVIEW]
+    if heading:
+        assert _reasons(note + clause + tax + heading + "\n" + tax) == \
+            [NOTE_REVIEW, "", CONTEXT_REVIEW]
 
 
 NOTED = "Section 5 of the Foo Act (26 U.S.C. 32(a) note)" + EDIT
