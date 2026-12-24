@@ -86,12 +86,8 @@ def _parse_action_datetime(action: dict) -> datetime:
     return datetime.fromisoformat(iso).replace(tzinfo=ET)
 
 
-class ActionsRequestFailed(ScrapeFailed):
-    """Ends the scrape: going on would move the cursor past the bill."""
-
-
 def _reason(error: Exception) -> str:
-    """Why a bill failed. Leaves out other errors' text, which can hold the API key."""
+    """Why a request or a bill failed. Leaves out other errors' text, which can hold the API key."""
     if isinstance(error, httpx.HTTPStatusError):
         return f"HTTP {error.response.status_code}"
     return str(error) if isinstance(error, ScrapeFailed) else type(error).__name__
@@ -128,7 +124,6 @@ class FederalScraper(BillScraper):
         # updateDate is older than this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
-        self.failed: dict[str, str] = {}  # the bills the last run missed, and why
 
     def session(self) -> Session:
         return Session(name=f"{self.congress}th Congress", is_current=True)
@@ -151,10 +146,9 @@ class FederalScraper(BillScraper):
         Internal pagination breaks early on the since-cursor so refresh
         runs don't traverse the entire Congress every time.
 
-        Raises ScrapeFailed at the end, naming any bills it couldn't fetch, or
-        at once if a request for a bill's actions fails.
+        Raises ScrapeFailed at the first bill it can't read: going on would move
+        the cursor past that bill.
         """
-        self.failed = {}
         if self.bill_ids:
             bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
         else:
@@ -163,31 +157,22 @@ class FederalScraper(BillScraper):
                 # Read it all first: saving only the newest would move the cursor past the rest.
                 bill_ids = list(bill_ids)
 
-        count, seen, failed = 0, set(), {}
+        count, seen = 0, set()
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
             seen.add(bill_id)
             if not BILL_ID.fullmatch(bill_id):
-                failed[repr(bill_id)] = "not an id like hr/7024"
-                continue
+                raise ScrapeFailed(f"Couldn't read {bill_id!r}: not an id like hr/7024")
             try:
                 full = self._fetch_bill(bill_id)
-            except ActionsRequestFailed:
-                raise
             except Exception as error:
-                failed[bill_id] = _reason(error)
-                continue
+                raise ScrapeFailed(f"Couldn't read {bill_id}: {_reason(error)}") from None
             count += 1
             print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
             if self.limit is not None and not self.bill_ids and count >= self.limit:
-                break
-
-        self.failed = failed
-        if failed:
-            names = ", ".join(f"{bill_id} ({why})" for bill_id, why in failed.items())
-            raise ScrapeFailed(f"Couldn't fetch {len(failed)} bills: {names}")
+                return
 
     def _get(self, url: str, **params) -> dict:
         """One JSON reply. A failure's message has its status and never the API key."""
@@ -196,7 +181,7 @@ class FederalScraper(BillScraper):
             response = self.http.get(url, params=params)
         except httpx.HTTPError as error:
             raise ScrapeFailed(_reason(error)) from None
-        if response.status_code >= 400:
+        if not response.is_success:
             raise ScrapeFailed(f"HTTP {response.status_code}")
         try:
             payload = response.json()
@@ -292,9 +277,7 @@ class FederalScraper(BillScraper):
         try:
             payload = self._get(url, limit=250)
         except ScrapeFailed as error:
-            raise ActionsRequestFailed(
-                f"Couldn't fetch the actions of {bill_type}/{number}: {error}"
-            ) from None
+            raise ScrapeFailed(f"its actions: {error}") from None
         if not isinstance(payload.get("actions"), list):
             raise ScrapeFailed("no list of actions in the reply")
         for action in payload["actions"]:

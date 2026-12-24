@@ -9,7 +9,6 @@ axiom-bills list
 from __future__ import annotations
 
 import re
-import sqlite3
 from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -28,7 +27,6 @@ from ._common.db import (
     write_refresh_state,
     write_streaming,
 )
-from ._common.models import RefreshState
 from ._common.status import match_first
 from .jurisdictions.us_al.bill.scrape import AlabamaScraper
 from .jurisdictions.us_al.bill.status import PATTERNS as AL_PATTERNS
@@ -242,13 +240,6 @@ from .jurisdictions.us_wy.bill.citations import extract as extract_us_wy
 # Exit codes for a scrape that leaves bills worth syncing and a saved place behind.
 EXIT_BILLS_FAILED = 3
 EXIT_OUT_OF_TIME = 4
-# Session name of a local-only refresh_state row: the federal bills missed since
-# the last sync.
-FEDERAL_MISSES = "missed since the last sync"
-NO_REFRESH_STATE = (
-    "The local database has no refresh_state table, which holds the missed federal "
-    "bills. Run `make migrate`."
-)
 
 REGISTRY: dict[str, type[BillScraper]] = {
     "us":    FederalScraper,
@@ -519,9 +510,6 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     a checkpoint in both cases. Exit 4 means the budget alone stopped the
     scrape after fetching a bill. Exit 3 means a bill or a later plan failed,
     or the budget ran out after planning but before fetching any bill.
-
-    With Supabase set up, a federal scrape that misses bills exits 0, and
-    sync-supabase exits 3.
     """
     cls = REGISTRY[jurisdiction]
     if time_budget_minutes is not None and not cls.supports_refresh_state:
@@ -566,7 +554,6 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         click.echo(f"Dry run: {len(bills)} bills (not writing).")
         return
 
-    from ._common.supabase_sync import SUPABASE_KEY
     try:
         # Federal and New York scrapers stream bills one at a time and we
         # commit per bill so a network blip can't lose 6500-bill of work.
@@ -580,30 +567,11 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
             counts = write(result)
     except ScrapeFailed as failure:
         click.echo(f"Scrape failed: {failure}", err=True)
-        if jurisdiction == "us" and SUPABASE_KEY and scraper.failed:
-            # The refresh workflow stops at the first failed command, which would
-            # lose the bills this run did fetch. sync-supabase reports these.
-            _note_federal_misses(
-                [f"{scraper.congress}/{b} ({why})" for b, why in scraper.failed.items()]
-            )
-            return
         raise SystemExit(1) from None
     finally:
         scraper.close()
 
     _echo_scrape_counts(counts)
-
-
-def _note_federal_misses(misses: list[str]) -> None:
-    """Add to the bills the next sync-supabase reports."""
-    try:
-        note = read_refresh_state("us", FEDERAL_MISSES, DEFAULT_DB) or RefreshState(feed_cursor="")
-    except sqlite3.OperationalError as error:
-        if "no such table" not in str(error):
-            raise
-        raise click.ClickException(NO_REFRESH_STATE) from None
-    note.pending = list(dict.fromkeys([*note.pending, *misses]))
-    write_refresh_state("us", FEDERAL_MISSES, note, DEFAULT_DB)
 
 
 def _scrape_new_york(scraper: NewYorkScraper) -> None:
@@ -895,8 +863,6 @@ def push_refresh_state(jurisdiction: str) -> None:
     SUPABASE_SERVICE_KEY.
     """
     from ._common.supabase_sync import push_refresh_state as push
-    if jurisdiction == "us":
-        raise click.UsageError("The federal scrape has no refresh state to save.")
     counts = push(DEFAULT_DB, jurisdiction)
     click.echo(f"  sessions {counts['sessions']}")
 
@@ -1070,29 +1036,12 @@ def sync_supabase() -> None:
     Requires SUPABASE_URL and SUPABASE_SERVICE_KEY env vars. The service-
     role key is the *only* credential allowed to write into the bills
     schema; the frontend uses the anon key for reads.
-
-    Exits 3 after the sync if federal scrapes missed bills since the last one.
     """
     from ._common.supabase_sync import sync
+    from ._common.db import DEFAULT_DB
     counts = sync(DEFAULT_DB)
     for table, n in counts.items():
         click.echo(f"  {table:<22} {n}")
-    try:
-        note = read_refresh_state("us", FEDERAL_MISSES, DEFAULT_DB)
-    except sqlite3.OperationalError as error:
-        if "no such table" not in str(error):
-            raise
-        click.echo(NO_REFRESH_STATE, err=True)
-        return
-    if note:
-        misses = ", ".join(note.pending)
-        click.echo(f"Synced, but missed {len(note.pending)} federal bills: {misses}", err=True)
-        with connect(DEFAULT_DB) as conn:
-            conn.execute(
-                "DELETE FROM refresh_state WHERE jurisdiction = 'us' AND session_name = ?",
-                (FEDERAL_MISSES,),
-            )
-        raise SystemExit(EXIT_BILLS_FAILED)
 
 
 @main.command(name="fetch-corpus")
