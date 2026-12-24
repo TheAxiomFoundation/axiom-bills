@@ -69,6 +69,9 @@ class Op:
     # 'block' = the op targets the block itself. Consumers surface
     # 'sliced' so a heuristic scope is never mistaken for a verified one.
     scope_source: str = ""
+    # Why a person has to check what this op amends. Set by the parser;
+    # an op that carries it is never applied (see _mark_for_review).
+    scope_review: str = ""
 
 
 @dataclass
@@ -582,6 +585,313 @@ _PREFIXED_BLOCK_HEADER_RE = re.compile(
 # When the entire bill section is "by adding at the end of <Act> the
 # following new section:" — rarer; we handle it but with lower priority.
 # (Out of scope for Phase 1; surfaced as unparsed.)
+
+
+# ────────────────────────────────────────────────────────────────────
+#  Headers whose target needs a person's check
+# ────────────────────────────────────────────────────────────────────
+
+NOTE_REVIEW = "the amendment cites a note, not the section's own text"
+CONTEXT_REVIEW = "the title comes from context that follows an amendment to a note"
+LABEL_REVIEW = "the section number is followed by a malformed label"
+
+_USC = r"U\.?\s*S\.?\s*C\.?"
+_SECTION_NUMBER = r"\d+[a-zA-Z]{0,3}(?:[-–]\d+[a-zA-Z]{0,3})?"
+_CITED_SECTION_RE = re.compile(
+    rf"(?:\bsection\s+|{_USC}\s*(?:Sec\.?\s*|§+\s*)?){_SECTION_NUMBER}", re.IGNORECASE)
+_LABEL_RE = re.compile(r"\d+[a-z]{0,2}|([a-z])\1{0,3}|[ivxlc]+", re.IGNORECASE)
+
+# The word "note" anywhere in a header: "32 note", "32(Note)", "(statutory note)",
+# "set out as a note after section 32". Not the marker of a side note, "<<NOTE:".
+_NOTE_RE = re.compile(
+    r"(?<!<<)(?<![a-z])notes?\b|(?<!\w)nt\b|\d[a-z]{0,3}notes?\b", re.IGNORECASE)
+# Securities, and an Act named after them ("Treasury Note Act").
+_OTHER_NOTE_RE = re.compile(
+    r"\b(?i:promissory|treasury|demand|bank|mortgage|reserve|secured|unsecured|subordinated"
+    r"|convertible)\s+(?i:notes?)\b|\bNotes?\s+(?:[A-Z][A-Za-z]*\s+){0,4}Act\b")
+_DESCRIPTION_RE = re.compile(
+    r"\(\s*(?:relating\s+to|as\s+(?:so\s+)?(?:amended|added|redesignated))\s", re.IGNORECASE)
+_AS_NOTE_RE = re.compile(r"\bas\s+a\s+(?:\w+\s+)?note\b", re.IGNORECASE)
+# Side notes and page marks, which the printed law sets into the text anywhere.
+_MARGIN = r"<<NOTE:.*?>>|\[\[Page[^\]]*\]\]"
+_MARGIN_RE = re.compile(_MARGIN, re.DOTALL)
+_PARENTHESES_RE = re.compile(r"\([^()]*\)")
+
+_AMENDED_RE = re.compile(
+    r"\b(?:is|are)\s+(?:(?:further|hereby|each)\s+)*(?:amended|repealed)\b", re.IGNORECASE)
+_SENTENCE_BREAK_RE = re.compile(
+    r"[.;](?:--|—|(?=\s))(?!\s+(?:Pub|\d+\s+(?:Stat|U\.?\s*S)))|\n\s*\n")
+_ENUMERATOR_RE = re.compile(rf"\s*(?:(?:\(\w{{1,5}}\)|{_MARGIN})\s*)+", re.DOTALL)
+_CITATION_RE = re.compile(
+    rf"(?:\b(?:section|chapter|title|part|Law)|{_USC})\s*§*\s*\d|\d[a-z]{{0,3}}\s*\(?notes?\b",
+    re.IGNORECASE)
+
+
+def _mask(text: str, pattern: re.Pattern) -> str:
+    """`text` with each match blanked out, every offset and line break kept."""
+    return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _without_parentheses(text: str) -> str:
+    """`text` with every closed pair blanked out, inner pairs too."""
+    while (masked := _mask(text, _PARENTHESES_RE)) != text:
+        text = masked
+    return text
+
+
+def _sentence_before(text: str, end: int) -> str:
+    """The part of the sentence that comes before `end`, without its "(a)" and
+    side notes. A period or semicolon inside parentheses ends no sentence, nor
+    do the blank lines around a page mark."""
+    window = text[max(0, end - 300):end]
+    masked = _without_parentheses(re.sub(
+        rf"\s*(?:{_MARGIN})\s*", lambda m: " " + "x" * (len(m.group()) - 1), window,
+        flags=re.DOTALL))
+    start = max((m.end() for m in _SENTENCE_BREAK_RE.finditer(masked)), default=0)
+    lead = _ENUMERATOR_RE.match(window, start)
+    return window[lead.end() if lead else start:]
+
+
+def _target_citation(header: str) -> re.Match | None:
+    """The citation _resolve_target reads the target from, in its order."""
+    return ([*_USC_PAREN_RE.finditer(header)] or [None])[-1] \
+        or _TITLE_USC_DIRECT_RE.search(header) or _ACT_RE.search(header)
+
+
+def _without_descriptions(text: str, read: re.Match | None = None) -> str:
+    """`text` with descriptions blanked out: "(relating to notes under section
+    103(b))", "(as amended by section 3 of the Foo Act (26 U.S.C. 24 note))".
+
+    One that holds `read`, the citation the target comes from, stays, and so
+    does one that says "set out as a note". What follows a semicolon in one stays
+    too: "(as amended by section 3; 26 U.S.C. 32 note)".
+    """
+    for opening in reversed([*_DESCRIPTION_RE.finditer(text)]):
+        start = opening.start()
+        end = re.search(r"[;)]", _without_parentheses(text[start + 1:]))
+        if end is not None:
+            stop = start + 1 + end.end()
+            if not (read and start < read.start() < stop
+                    or _AS_NOTE_RE.search(text, start, stop)):
+                text = text[:start] + " " * (stop - start) + text[stop:]
+    return text
+
+
+def _cites_note(text: str, read: re.Match | None = None) -> bool:
+    """Does `text` speak of a note, outside its descriptions?"""
+    return _NOTE_RE.search(
+        _mask(_without_descriptions(text, read), _OTHER_NOTE_RE)) is not None
+
+
+def _has_malformed_label(header: str, lead: str = "") -> bool:
+    """Is a section number followed by "()", "[a]", an unclosed "(a", two labels
+    in one pair of parentheses, "(a b)", or a stray ")"?
+
+    `lead` is the sentence before the header. A stray ")" is harmless right after
+    the complete U.S.C. citation the target comes from, and where the whole
+    header stands in parentheses that open the sentence."""
+    read = _target_citation(header)
+    depth = 0
+    for at, char in enumerate(header):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            after_citation = (
+                read is not None and read.re is _USC_PAREN_RE and read.end() <= at
+                and not header[read.end():at].strip()
+                and "(" not in _without_parentheses(lead))
+            around_header = lead.strip() == "(" and not header[at + 1:].strip()
+            if not (after_citation or around_header):
+                return True
+            depth = 0
+    for cited in _CITED_SECTION_RE.finditer(header):
+        rest = header[cited.end():]
+        while (opening := re.match(r"\s*\(", rest)):
+            depth, end = 1, opening.end()
+            while depth and end < len(rest):
+                depth += {"(": 1, ")": -1}.get(rest[end], 0)
+                end += 1
+            if depth:
+                return True
+            words = re.split(r"[\s,;]+", rest[opening.end():end - 1].strip())
+            labels = [w for w in words if w.lower() not in ("and", "or", "through", "to")]
+            if words == [""] or (len(words) > 1 and all(map(_LABEL_RE.fullmatch, labels))):
+                return True
+            rest = rest[end:]
+        # "[a]", but not a page mark in the middle of the header.
+        if re.match(r"\s*\[(?!\[Page[^\]]*\]\]\s*(?:$|[^\s(]))", rest):
+            return True
+    return False
+
+
+# The bill's own clause: "whenever in this title an amendment or repeal is
+# expressed in terms of an amendment to, or repeal of, a section or other
+# provision, the reference shall be considered to be made to a section or other
+# provision of the Internal Revenue Code of 1986." It isn't read when it has an
+# exception, other than "as otherwise expressly provided", in its own words or
+# later in its section.
+_CLAUSE_RE = re.compile(
+    r"\bwhenever\s+in\s+this\s+(?P<level>[a-z]+),?\s+an\s+amendment\b[^.;()]{0,120}?"
+    r"\ba\s+section\b[^.;()]{0,40}?\bthe\s+reference\s+shall\s+be\s+considered\s+to\s+be"
+    r"\s+made\s+to\s+a\s+section(?:\s+or\s+other\s+provision)?\s+of\s+the\s+Internal"
+    r"\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
+_CLAUSE_LEAD_RE = re.compile(
+    r"\s*(?:(?:except\s+as|unless)\s+otherwise\s+(?:(?:expressly|specifically)\s+)?"
+    r"(?:provided|stated|specified)(?:\s+in\s+this\s+[a-z]+)?,\s*)?", re.IGNORECASE)
+_EXCEPTION_RE = re.compile(
+    r"\b(?:preceding|previous|foregoing)\s+sentence\b"
+    r"|\b(?:this\s+(?:sub)?section|(?:subsection|paragraph)\s+\(\w\))\s+(?:shall|does)\s+not\b",
+    re.IGNORECASE)
+# A sentence that may say which law such references mean.
+_ANY_CLAUSE_RE = re.compile(
+    r"\b(?:in|by)\s+(?:this|titles?|subtitles?|parts?|sections?)\b[^.]{0,300}?"
+    r"\breferences?\b[^.]{0,250}?\b(?:Act|Code|title\s+\d)"
+    r"|\breferences?\s+in\s+this\s+[a-z]+\b[^.]{0,250}?\b(?:Act|Code|title\s+\d)"
+    r"|\bamendments?\s+(?:made\s+)?(?:in|by)\s+this\s+[a-z]+\s+(?:is|are|shall\s+be)\s+"
+    r"(?:(?:considered|deemed|treated)\s+(?:as\s+|to\s+be\s+)?)?(?:made\s+|amendments?\s+)?to\b",
+    re.IGNORECASE)
+# Another law than the Internal Revenue Code, or an exception.
+_OTHER_LAW_RE = re.compile(
+    r"(?<!this\s)\bAct\b|(?<!Internal\sRevenue\s)(?<!the\s)(?<!the\s``)\bCode\b|\btitle\s\d"
+    r"|\bnot\b|\bother\sthan\b|\bexcept\s(?!as\sotherwise)", re.IGNORECASE)
+# The headings that end each level. Bills nest chapters and parts either way.
+_ENDS = {
+    "division": "division", "title": "division title", "subtitle": "division title subtitle",
+    "chapter": "division title subtitle chapter part",
+    "subchapter": "division title subtitle chapter subchapter part",
+    "part": "division title subtitle chapter subchapter part",
+    "subpart": "division title subtitle chapter subchapter part subpart",
+    "section": "division title subtitle chapter subchapter part subpart section",
+}
+_HEADING_RE = re.compile(
+    r"^[ \t]*(?:(?P<level>" + "|".join(f"{w.upper()}|{w.title()}" for w in _ENDS if w != "section")
+    + r")[ \t]+(?:[A-Z]+|\d+[A-Z]?)\b(?!\s+of\b|,)|(?P<section>SECTION|SEC\.|Sec\.)[ \t]+\d)",
+    re.MULTILINE)
+
+
+def _in_quotation(text: str, at: int) -> bool:
+    """Is `at` in text the bill quotes? Only the last paragraph of a quotation
+    closes it, so an opening mark after the last closing one tells."""
+    return (max(text.rfind("``", 0, at), text.rfind("“", 0, at))
+            > max(text.rfind("''", 0, at), text.rfind("”", 0, at)))
+
+
+def _names_only_the_code(text: str, at: int) -> bool:
+    """Does the sentence around `at` name the Internal Revenue Code and no other law?"""
+    end = re.search(r"\.(?:\s|$)", _without_parentheses(text[at:at + 700]))
+    sentence = _sentence_before(text, at) + text[at:at + (end.start() if end else 700)]
+    sentence = re.sub(r"\s+", " ", sentence)
+    return "internal revenue code" in sentence.lower() and not _OTHER_LAW_RE.search(sentence)
+
+
+def _settled_by_clause(bill_text: str) -> list[tuple[int, int]]:
+    """Where the bill's own clause says that a bare "Section 24" is the Code's.
+
+    From the clause to the next heading of the level it names, or of a higher
+    one, or to a sentence that may give such references another meaning. A
+    clause settles nothing when it stands in quoted text, or when the text
+    doesn't show the headings that open its level and its section: then the end
+    can't be seen either.
+    """
+    text = _mask(bill_text, _MARGIN_RE)
+    headings = [(m.start(), (m["level"] or "section").lower(), m["section"])
+                for m in _HEADING_RE.finditer(text)]
+    # In the table of contents a "Sec. 1." line comes next, not "SEC. 1.".
+    body, section_line = [], None
+    for at, level, section in reversed(headings):
+        section_line = section or section_line
+        if section_line != "Sec.":
+            body.append((at, level))
+    other_clauses = [m.start() for m in _ANY_CLAUSE_RE.finditer(text)
+                     if not _in_quotation(text, m.start())
+                     and not _names_only_the_code(text, m.start())]
+
+    settled = []
+    for clause in _CLAUSE_RE.finditer(text):
+        start, level = clause.start(), clause["level"].lower()
+        above = [name for at, name in body if at < start]  # the nearest one first
+        if level == "act":
+            # The whole bill, or the one title or division the clause stands in.
+            level = next((name for name in above if name in ("title", "division")), "act")
+        if level != "act":
+            above = above[:above.index(level) + 1] if level in above else []
+        since = max((at for at, _ in body if at < start), default=0)
+        until = min((at for at, *_ in headings if at > start), default=len(text))
+        excepted = any(not _in_quotation(text, m.start())
+                       for m in _EXCEPTION_RE.finditer(text, start, until))
+        if ("section" not in above or _in_quotation(text, start) or '"' in text[since:start]
+                or not _CLAUSE_LEAD_RE.fullmatch(_sentence_before(text, start)) or excepted):
+            continue
+        ends = [at for at, name, _ in headings
+                if at > start and name in _ENDS.get(level, "").split()]
+        ends += [at for at in other_clauses if at > start]
+        settled.append((clause.end(), min(ends, default=len(text))))
+    return settled
+
+
+# What may follow the section number of a header that relies on the clause: more
+# labels, and ", as amended by section 5 of Public Law 115-97,". Anything else can
+# name another law ("of Public Law 115-97") or a longer number ("1400Z- 1(b)").
+_BARE_RE = re.compile(
+    r"(?:\s*\(\w{1,5}\))*"
+    r"(?:\s*,?\s*(?:and\s+)?as\s+(?:so\s+)?(?:amended|added|redesignated)"
+    r"(?:\s+by(?:\s+(?:(?:sub)?(?:section|paragraph|clause)s?|of|and|Public\s+Law"
+    r"|\d[\w-]*(?:\(\w{1,5}\))*|(?:\(\w{1,5}\))+))+)?)*\s*,?\s*", re.IGNORECASE)
+
+
+def _is_bare(header: re.Match) -> bool:
+    """Does the header name nothing but the section, so that the clause covers it?"""
+    rest = header["header"][header.end("sect") - header.start("header"):]
+    return _BARE_RE.fullmatch(_without_descriptions(_mask(rest, _MARGIN_RE))) is not None
+
+
+def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]) -> None:
+    """Mark every op of a block whose header leaves its target in doubt.
+
+    Marks only: each op keeps its target, verb, payload and place (#120).
+    `headers` holds the _gather_headers pair behind each block.
+    """
+    starts = [m.start() for m, _ in headers]
+    texts = [m.group("header") for m, _ in headers]
+    leads = [_sentence_before(bill_text, start) for start in starts]
+    notes = {i for i, text in enumerate(texts)
+             if _cites_note(text, _target_citation(text))
+             # "set out as a note under Section 32 of title 26"
+             or re.search(r"\bnotes?\s+(?:[a-z]+\s+(?:\(\w+\)\s+)?){1,5}$", leads[i])}
+    # Also the ones _gather_headers doesn't take, such as "is repealed".
+    amended = [m.start() for m in _AMENDED_RE.finditer(bill_text)
+               if _cites_note(sentence := _sentence_before(bill_text, m.start()))
+               and _CITATION_RE.search(sentence)]
+    first_note = min([*amended, *(starts[i] for i in notes)], default=len(bill_text))
+    settled = _settled_by_clause(bill_text) if first_note < max(starts, default=0) else []
+
+    # Titles taken from context. "Of such title" is in doubt when the header it
+    # follows is, both in the bill's order and in the order the parser reads
+    # them, prefixed headers first. A header with its own title settles it.
+    # Any other context is a mention of the Code, in doubt after a note unless
+    # the bill's own clause covers the header.
+    doubtful = set(notes)
+    for order in (sorted(range(len(headers)), key=starts.__getitem__), range(len(headers))):
+        in_text, before, last = not isinstance(order, range), 0, None
+        for i in order:
+            if " USC " not in blocks[i].target and i not in notes:
+                continue
+            if i not in notes and _resolve_target(texts[i], headers[i][1]) is None:
+                if not _CHAIN_REF_RE.search(texts[i]):
+                    in_doubt = starts[i] > first_note and not (
+                        any(start <= starts[i] < end for start, end in settled)
+                        and _is_bare(headers[i][0]))
+                else:
+                    in_doubt = last in doubtful or (
+                        in_text and any(before <= at < starts[i] for at in amended))
+                if in_doubt:
+                    doubtful.add(i)
+            before, last = starts[i], i
+
+    for i, block in enumerate(blocks):
+        reason = (NOTE_REVIEW if i in notes else CONTEXT_REVIEW if i in doubtful
+                  else LABEL_REVIEW if _has_malformed_label(texts[i], leads[i]) else "")
+        for op in block.operations:
+            op.scope_review = reason
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -1204,7 +1514,8 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         return []
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
-    for m, sect in _gather_headers(bill_text):
+    headers = list(_gather_headers(bill_text))
+    for m, sect in headers:
         header = m.group("header")
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
@@ -1277,6 +1588,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             raw=bill_text[m.start():end],
             parse_warnings=warnings,
         ))
+    _mark_for_review(bill_text, headers, blocks)
     return blocks
 
 
@@ -1388,6 +1700,9 @@ def apply_op(op: Op, body: str, block_target: str, *,
     applied against the whole ancestor: that is how an edit aimed at
     subsection (b) lands in subsection (a).
     """
+    if op.scope_review:
+        return body, False, op.scope_review
+
     sub_offsets: tuple[int, int] | None = None
     work_text = body
     scope_unresolved = False

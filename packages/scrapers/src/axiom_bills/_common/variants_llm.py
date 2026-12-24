@@ -26,7 +26,7 @@ from .reencoder_llm import (
     ProposalRejected,
     propose_via_anthropic,
 )
-from .variants import _encodings_for_section
+from .variants import REVIEW_NOTE_PREFIX, _encodings_for_section
 
 
 def _eff_from(row: sqlite3.Row) -> date:
@@ -113,7 +113,7 @@ def propose_for_bill(conn: sqlite3.Connection, bill_id: str, *,
         return {row["id"] for row in _encodings_for_section(conn, citation)}
 
     for v in variant_rows:
-        if v["patched_yaml"]:
+        if v["patched_yaml"] or (v["note"] or "").startswith(REVIEW_NOTE_PREFIX):
             counts["skipped"] += 1
             continue
         # A prior run's validator rejected this variant; the inputs

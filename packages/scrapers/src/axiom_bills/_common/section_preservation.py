@@ -50,6 +50,8 @@ _CORPUS_FIELDS = (
 _OP_PARSE_FIELDS = (
     "kind", "target", "needle", "payload", "anchor", "redesignate_to",
     "at_end", "raw",
+    # A stored diff that applied an op now marked for review can't come back.
+    "scope_review",
 )
 
 # The ``note`` on each operation of a text-only section. It is read after
@@ -131,7 +133,8 @@ def _text_only(fresh: dict, stored: dict) -> dict:
     kept["diff"] = []
     kept["applied_ops"] = []
     kept["unapplied_ops"] = [
-        {**op, "note": NOT_REAPPLIED_NOTE} for op in _all_ops(fresh)
+        {**op, "note": op.get("scope_review") or NOT_REAPPLIED_NOTE}
+        for op in _all_ops(fresh)
     ]
     kept["corpus_diff_dropped"] = True
     return kept
