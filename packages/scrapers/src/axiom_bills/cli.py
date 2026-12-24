@@ -609,7 +609,8 @@ def _scrape_federal(scraper: FederalScraper) -> None:
         for name, state in refresh_states("us", DEFAULT_DB).items():
             if state.pending and int(name.removesuffix("th Congress")) <= scraper.congress:
                 retries[name] = state.pending
-    # An equal share each, so that no Congress can keep another's bills waiting.
+    # An equal share each. The minutes aren't shared: slow failures in the current
+    # Congress can keep an earlier one's bills waiting.
     share = MAX_FEDERAL_RETRIES // len(retries)
     fetched, missed = {}, {}
     scraper.retry_until = time.monotonic() + FEDERAL_RETRY_MINUTES * 60
