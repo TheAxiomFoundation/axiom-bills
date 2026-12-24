@@ -90,6 +90,9 @@ class BillAction(BaseModel):
     action_text: str
     normalized_status: NormalizedStatus | None = None
     source_url: str | None = None
+    # The source gives this action no date of its own, so occurred_at holds a
+    # stand-in, such as the time of the scrape. See db.action_fingerprint.
+    undated: bool = False
 
 
 class BillVersion(BaseModel):

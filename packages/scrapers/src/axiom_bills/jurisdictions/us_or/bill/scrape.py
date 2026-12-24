@@ -160,6 +160,7 @@ def parse_measure(
             chamber=_chamber_for_number(bill_number),
             action_text=str(row["CurrentLocation"]),
             normalized_status=match_first(str(row["CurrentLocation"]), PATTERNS),
+            undated=True,  # ModifiedDate moves with any edit of the record
         ))
 
     return Bill(

@@ -165,6 +165,35 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
+Sync names a bill's action by its moment, chamber and text, or by its chamber
+and text alone when the source gives it no date (Maryland's and Oregon's current
+status, for example), and writes only new or changed actions.
+
+- A stored action never changes its chamber, date or text. When a source corrects
+  one of these, both versions stay, because nothing tells a correction from a
+  second action.
+- An undated action keeps the first date stored, and a bill whose status comes
+  from it shows that date too. If a status comes back later in the same words,
+  it adds no second row.
+- An undated action adds and updates nothing when a dated row of its chamber has
+  the same text. Earlier refreshes stored such statuses as dated rows, so a
+  corrected status or URL doesn't reach those.
+- Copies that earlier refreshes stored stay until the table is rebuilt.
+
+Each bill's `last_scraped_at` is written last, because the next federal refresh
+starts from the newest one. If a sync fails before that step, no time moves. The
+step itself goes in batches of 500, so a failure between two batches moves some
+times and not others. The bills left behind are stored in full, but show an old
+time (1970 for a new bill) until they are scraped again.
+
+For a Delaware item, the first readable date of `IntroducedDate`, `ActionDate`
+and `Date` wins, on every feed. For a Massachusetts bill with no history, the
+filing takes the date in the bill's detail, then the one in the summary. If a
+source gives dates for one of these and none can be read, the whole refresh of
+that state stops, stores nothing and names the bill, even if Delaware's item is
+one the scraper would drop, such as one with no link. A Maryland date in year 1
+is an empty date and gives no action.
+
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
 

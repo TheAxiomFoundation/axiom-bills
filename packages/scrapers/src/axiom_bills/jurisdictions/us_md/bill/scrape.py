@@ -6,7 +6,7 @@ sponsors, and enough dated milestones to build a useful action history.
 """
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 from axiom_bills._common.base import BillScraper
@@ -72,6 +72,7 @@ def parse_bill(row: dict, session_name: str, session_year: int) -> Bill | None:
             chamber=_chamber_for_number(number),
             action_text=status,
             normalized_status=match_first(status, PATTERNS),
+            undated=True,  # StatusCurrentAsOf is the time of the feed
         ))
 
     return Bill(
@@ -139,6 +140,7 @@ def _actions(row: dict, status: str, status_at: datetime) -> list[BillAction]:
             chamber=chamber,
             action_text="Passed by the General Assembly",
             normalized_status=NormalizedStatus.ENROLLED,
+            undated=True,
         ))
     return actions
 
@@ -147,9 +149,13 @@ def _parse_datetime(raw) -> datetime | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(ET)
-    except ValueError:
-        try:
-            return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
-        except ValueError:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if parsed.year == 1:  # how some feeds write an empty date
             return None
+        # The feed's times have no zone. The refreshes run on machines in UTC and
+        # stored them as UTC, so another reading would store every action again.
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(ET)
+    except ValueError:
+        return None
