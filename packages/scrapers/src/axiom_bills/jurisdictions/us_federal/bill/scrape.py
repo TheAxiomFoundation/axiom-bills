@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
@@ -61,6 +62,10 @@ TYPE_DISPLAY: dict[str, str] = {
 
 ET = ZoneInfo("America/New_York")
 
+# How many missed bills a run retries, and until when, to stay inside the job's hour.
+MAX_RETRIES = 200
+RETRY_MINUTES = 20
+
 
 def _action_text_chamber(text: str) -> Chamber | None:
     lo = text.lower()
@@ -82,6 +87,10 @@ def _parse_action_datetime(action: dict) -> datetime:
     else:
         iso = f"{date_str}T00:00:00"
     return datetime.fromisoformat(iso).replace(tzinfo=ET)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _reason(error: Exception) -> str:
@@ -122,7 +131,10 @@ class FederalScraper(BillScraper):
         # updateDate is older than this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
+        self.pending: list[str] = []  # bills earlier runs missed, longest wait first
         self.failed: dict[str, str] = {}  # the bills the last run missed, and why
+        self.attempts: dict[str, str | None] = {}  # when each bill it tried failed, if it did
+        self.began = ""  # when the last run began, before it read the list
 
     def session(self) -> Session:
         return Session(name=f"{self.congress}th Congress", is_current=True)
@@ -148,24 +160,38 @@ class FederalScraper(BillScraper):
         Raises ScrapeFailed at the end, naming any bills it couldn't fetch.
         """
         self.failed = {}
+        started, self.began = time.monotonic(), _now()
         if self.bill_ids:
             bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
         else:
             # Read it all first: saving only the newest would move the cursor past the rest.
             bill_ids = [f"{stub['type'].lower()}/{stub['number']}" for stub in self._list_bills()]
+        listed_at = _now()
 
-        count = 0
-        for bill_id in dict.fromkeys(bill_ids):
+        count = retries = 0
+        # A missed bill waits its turn even when the list has it again.
+        fresh = [bill_id for bill_id in bill_ids if bill_id not in self.pending]
+        for bill_id in dict.fromkeys([*fresh, *self.pending]):
+            if bill_id in self.pending:
+                if retries >= MAX_RETRIES or time.monotonic() - started >= RETRY_MINUTES * 60:
+                    break
+                retries += 1
             try:
                 full = self._fetch_bill(bill_id)
             except Exception as error:
-                self.failed[bill_id] = _reason(error)
+                self.failed[bill_id], self.attempts[bill_id] = _reason(error), _now()
                 continue
+            self.attempts[bill_id] = None
             count += 1
             print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
             if self.limit is not None and not self.bill_ids and count >= self.limit:
                 break
+
+        for bill_id in bill_ids:
+            if bill_id in self.pending and bill_id not in self.attempts:
+                # Its new update is missed too, by any run that began before now.
+                self.failed[bill_id], self.attempts[bill_id] = "left for a later run", listed_at
 
         if self.failed:
             names = ", ".join(f"{bill_id} ({why})" for bill_id, why in self.failed.items())

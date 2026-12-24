@@ -34,6 +34,7 @@ class FakeCongress:
         self.listed = ["hr/1", "hr/2", "s/3"]
         self.broken: dict[str, httpx.Response | Exception] = {}
         self.requested: list[str] = []
+        self.updated: dict[str, str] = {}
 
     def get(self, url: str, *, params: dict) -> httpx.Response:
         congress, _, path = url.partition("/bill/")[2].partition("/")
@@ -47,7 +48,9 @@ class FakeCongress:
         body = {"bill": bill, "actions": [], "textVersions": []}
         if path.startswith("list@"):
             ids = [bill_id.split("/") for bill_id in self.listed[params["offset"] :][:250]]
-            body = {"bills": [{"type": kind.upper(), "number": number} for kind, number in ids]}
+            body = {"bills": [{"type": kind.upper(), "number": number,
+                               "updateDate": self.updated.get(f"{kind}/{number}")}
+                              for kind, number in ids]}
             body["pagination"] = {"next": "more"}
         return reply or httpx.Response(200, json=body)
 
@@ -132,6 +135,10 @@ def run(congress, tmp_path, monkeypatch):
             return dict(conn.execute("SELECT number, 1 FROM bills"))
 
     monkeypatch.setattr(supabase_sync, "sync", sync)
+    # As if the migration for retries isn't applied yet.
+    no_table = httpx.MockTransport(lambda _: httpx.Response(404, json={"code": "PGRST205"}))
+    monkeypatch.setattr(supabase_sync, "_client", lambda: httpx.Client(
+        base_url="https://supabase.test", transport=no_table))
     return lambda *args: CliRunner().invoke(cli.main, args)
 
 
@@ -141,7 +148,8 @@ SCRAPE = ("scrape", "-j", "us", "--since", "2026-11-01")
 def test_the_workflow_saves_the_rest_and_then_fails_with_the_missed_bills(congress, run) -> None:
     congress.broken = {"hr/2": NOT_FOUND}
     # The workflow stops at a failed scrape, before it has saved anything.
-    assert run(*SCRAPE).exit_code == 0
+    scrape = run(*SCRAPE)
+    assert scrape.exit_code == 0 and cli.FEDERAL_MISSES_MIGRATION in scrape.output
     result = run("sync-supabase")
     assert result.exit_code == 3
     assert "H.R.1" in result.output and "S.3" in result.output
@@ -163,4 +171,5 @@ def test_a_scrape_with_nobody_to_report_for_it_exits_1(congress, run, monkeypatc
     congress.broken = {"hr/2": NOT_FOUND}
     assert run(*SCRAPE, "--dry-run").exit_code == 1
     monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "")
-    assert run(*SCRAPE).exit_code == 1
+    result = run(*SCRAPE)
+    assert result.exit_code == 1 and "retry" not in result.output
