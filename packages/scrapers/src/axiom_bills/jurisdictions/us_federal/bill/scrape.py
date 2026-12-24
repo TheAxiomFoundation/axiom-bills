@@ -169,7 +169,7 @@ class FederalScraper(BillScraper):
         relisted: list[str] = []
         if self.pending:
             # A missed bill waits its turn even when the list has it again.
-            relisted = [bill_id for bill_id in bill_ids if bill_id in self.pending]
+            relisted = list(dict.fromkeys(b for b in bill_ids if b in self.pending))
             bill_ids = [b for b in bill_ids if b not in self.pending] + self.pending
 
         count, retries, seen, missed = 0, 0, set(), []

@@ -233,3 +233,21 @@ def test_retries_come_last_and_stop_at_both_limits(congress, remote, refresh, mo
     # Ten minutes pass at each look at the clock.
     monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=count(0, 600).__next__))
     assert tried() == ["119/hr/3", "119/s/4", "119/hr/2"]
+
+
+def test_a_first_sync_that_fails_does_not_lose_updates(congress, remote, machine) -> None:
+    congress.listed, congress.updated = ["hr/1"], {"hr/1": "2026-12-24T01:00:00Z"}
+    run, remote.fail = machine(), [("POST", "bills")]
+    assert (run("--since", "2026-12-23"), run("sync")) == (0, 1)
+    run = machine()  # the workflow now asks for less, as if hr/1 had been synced
+    assert (run("--since", "2026-12-25"), run("sync")) == (0, 0)
+    assert remote.bills == ["119 H.R.1"]
+
+
+def test_a_waiting_bill_listed_twice_is_saved_once(congress, remote, refresh, monkeypatch) -> None:
+    congress.listed, congress.broken = ["hr/1"], {"hr/1": NOT_FOUND}
+    refresh()
+    monkeypatch.setattr(federal, "MAX_RETRIES", 0)
+    congress.listed = ["s/4", "hr/1", "hr/1"]
+    assert refresh() == (0, 3)
+    assert remote.misses == ["119/hr/1"]

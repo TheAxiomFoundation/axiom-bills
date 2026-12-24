@@ -604,6 +604,12 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
                 states = remote._select_all(client, "refresh_state", {
                     "select": "feed_cursor", **where, "jurisdiction": "eq.us"})
                 clock = remote._select_all(client, "rpc/federal_clock", {"select": "began_at"})
+                if not states and scraper.since and scraper.limit is None and not scraper.bill_ids:
+                    # The first run stores where it starts, in case its sync fails halfway.
+                    start = scraper.since.replace(tzinfo=ZoneInfo("America/New_York"))
+                    remote._upsert(client, "refresh_state", [
+                        {"jurisdiction": "us", "session_name": name, "feed_cursor": start.isoformat()}
+                    ], on_conflict="jurisdiction,session_name")
             break
         except Exception as error:
             if remote._names_a_missing_table(str(error)):
