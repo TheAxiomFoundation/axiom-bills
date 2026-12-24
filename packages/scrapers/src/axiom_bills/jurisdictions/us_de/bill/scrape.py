@@ -123,11 +123,11 @@ def _sponsors(item: dict) -> list[Sponsor]:
 
 
 def _item_date(item: dict) -> datetime | None:
-    """The date the feed gives an item, or None if it gives none.
+    """The first date below that can be read, or None if the feed gives none.
 
-    A date this can't read stops the scrape, since the feed's format has changed.
-    Taken for no date, each one would be stored as first seen today, and again
-    beside that under its real date once the format is read.
+    IntroducedDate wins even on a feed of later stages. If the item gives dates
+    and none can be read, this raises, which stops the refresh of the whole
+    state: storing the item as undated would hide that the format changed.
     """
     unread = []
     for key in ("IntroducedDate", "ActionDate", "Date"):

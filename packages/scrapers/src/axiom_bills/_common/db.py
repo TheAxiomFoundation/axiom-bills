@@ -1,14 +1,8 @@
 """Writer: ScrapeResult → SQLite.
 
-Upserts bills by (jurisdiction, session, chamber, number). Keeps one action
-row per fingerprint, so a re-scrape adds no row for a stored action; it can
-update that row's metadata, and an undated action's date to an earlier one
-seen, as _insert_actions settles the copies. In one file that metadata only
-moves up action_rank, so a scraper fix that lowers a status lands through
-`reclassify` or a fresh file, as each CI refresh starts with. A fix that changes
-a dated action's chamber needs the fresh file: the chamber is part of what names
-the action, so in a kept file it adds a row. After actions land, refresh
-bill.current_status from the highest-ranked action.
+Upserts bills by (jurisdiction, session, chamber, number). Inserts actions
+keyed by fingerprint so a re-scrape is idempotent and append-only. After
+actions land, refresh bill.current_status from the highest-ranked action.
 
 The DB path defaults to ~/axiom-bills/db/axiom_bills.sqlite. Override with
 AXIOM_BILLS_DB env var.
@@ -23,7 +17,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping
+from typing import Iterator
 
 from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
@@ -38,14 +32,12 @@ from .models import (
     STATUS_ORDER,
 )
 
-# Fingerprint prefixes: a dated action goes by its moment, chamber and text, an
-# undated one by its text. Two kinds of row are older. EVENT_SCHEME (#109) hashes
-# a moment and a text, with no chamber, and was written for undated actions too.
-# Before it came a bare hash of a random local bill id, the time and the text,
-# which only a run on the SQLite file that made the id can reproduce.
-ACTION_SCHEME = "a2:"
-UNDATED_ACTION_SCHEME = "u1:"
-EVENT_SCHEME = "a1:"
+
+# Fingerprint prefixes. Rows with EVENT, or with a bare hash from before it, are
+# no longer written, but a stored one still stands for its action.
+DATED_ACTION = "a2:"
+UNDATED_ACTION = "u1:"
+EVENT = "a1:"
 
 
 def _default_db_path() -> str:
@@ -79,93 +71,38 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
-def action_instant(occurred_at: datetime) -> datetime:
-    """An action's moment in UTC.
-
-    The action identity convention treats a time with no zone as UTC.
-    """
+def action_instant(occurred_at: datetime | str) -> datetime:
+    """An action's moment in UTC. A time with no zone counts as UTC."""
+    if isinstance(occurred_at, str):
+        occurred_at = datetime.fromisoformat(occurred_at)
     if occurred_at.tzinfo is None:
         return occurred_at.replace(tzinfo=UTC)
     return occurred_at.astimezone(UTC)
 
 
-def _moment(occurred_at: datetime) -> str:
+def _moment(occurred_at: datetime | str) -> str:
     return action_instant(occurred_at).replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
-def action_fingerprint(occurred_at: datetime, action_text: str, chamber: Chamber | str | None, *,
-                       undated: bool = False) -> str:
-    """What identifies an action on its bill, in every scrape of that bill.
+def action_fingerprint(
+    occurred_at: datetime | str | None, action_text: str, chamber: Chamber | str | None
+) -> str:
+    """Name an action within a bill, the same in every run and database.
 
-    The unique key is (bill_id, fingerprint), so the hash leaves the bill out.
-    It has to: every CI run starts from an empty SQLite that gives each bill a
-    new random id, and a hash of that id never matches a later run's.
-
-    An action counts as the same when it has the same moment, chamber and text:
-    both chambers can pass a bill on one day, in the same words. Status and
-    source URL stay out, because a scraper fix can change those on an action
-    that already happened. A fix can change a chamber too, so before the sync
-    adds an action it looks for a stored one to correct (_counterparts in
-    supabase_sync.py). An undated action goes by its text alone (see
-    BillAction.undated).
-
-    supabase/manual/bill_action_cleanup.sql computes the same hash in SQL, and
-    tests/test_bill_action_cleanup.py holds the two together.
+    A dated action goes by its moment, chamber and text: both chambers can pass
+    a bill at one moment in the same words. Pass None as the moment of an
+    undated one, which goes by its chamber and text, since the time that stands
+    in for its date changes between scrapes.
     """
-    if undated:
-        return UNDATED_ACTION_SCHEME + hashlib.sha256(action_text.encode()).hexdigest()
-    named = f"{_moment(occurred_at)}\n{getattr(chamber, 'value', chamber) or ''}\n{action_text}"
-    return ACTION_SCHEME + hashlib.sha256(named.encode()).hexdigest()
+    scheme = UNDATED_ACTION if occurred_at is None else DATED_ACTION
+    moment = "" if occurred_at is None else _moment(occurred_at)
+    branch = Chamber(chamber).value if chamber else ""
+    return scheme + hashlib.sha256(f"{moment}\n{branch}\n{action_text}".encode()).hexdigest()
 
 
-def event_fingerprint(occurred_at: datetime, action_text: str) -> str:
-    """The moment and text of an action, as #109 named it: a row under this name
-    can stand for an action in any chamber."""
-    return EVENT_SCHEME + hashlib.sha256(f"{_moment(occurred_at)}\n{action_text}".encode()).hexdigest()
-
-
-def is_undated_fingerprint(fingerprint: str) -> bool:
-    return fingerprint.startswith(UNDATED_ACTION_SCHEME)
-
-
-ACTION_METADATA = ("chamber", "normalized_status", "source_url")
-
-
-_STATUS_RANK = {status.value: rank for status, rank in STATUS_ORDER.items()}
-
-
-def _value_rank(value: object) -> tuple[bool, str]:
-    """A missing value sorts below every text, the text "None" included."""
-    return (value is not None, "" if value is None else str(value))
-
-
-def _status_rank(value: object) -> tuple[bool, int, str]:
-    """Legislative progress, as the bill's status roll-up ranks it, then the text."""
-    value = getattr(value, "value", value)
-    return (value is not None, -1 if value is None else _STATUS_RANK.get(str(value), -1),
-            "" if value is None else str(value))
-
-
-def action_rank(row: Mapping[str, object]) -> tuple:
-    """Sort key among copies of one action, so their order never decides.
-
-    The status comes first, by STATUS_ORDER, so a copy never moves an action,
-    and with it the bill, back to an earlier stage. The chamber and URL follow,
-    then the moment and its spelling. An undated action takes the first date
-    seen apart from this, so a stored row that already merged earlier copies
-    ranks by the metadata it kept, and merging in any order or in any number of
-    steps gives one result.
-    """
-    occurred = row["occurred_at"]
-    moment = occurred if isinstance(occurred, datetime) else datetime.fromisoformat(str(occurred))
-    return (_status_rank(row["normalized_status"]), _value_rank(row["chamber"]),
-            _value_rank(row["source_url"]), action_instant(moment),
-            _value_rank(occurred if isinstance(occurred, str) else moment.isoformat()))
-
-
-def first_seen(values: Iterable[str]) -> str:
-    """The earliest of an undated action's dates, ties going to the lower spelling."""
-    return min(values, key=lambda value: (action_instant(datetime.fromisoformat(value)), value))
+def event_fingerprint(occurred_at: datetime | str, action_text: str) -> str:
+    """The name #109 gave an action, dated or not. It leaves out the chamber."""
+    return EVENT + hashlib.sha256(f"{_moment(occurred_at)}\n{action_text}".encode()).hexdigest()
 
 
 def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bill],
@@ -399,69 +336,42 @@ def _upsert_bill(
 def _insert_actions(
     conn: sqlite3.Connection, bill_id: str, actions: list[BillAction]
 ) -> int:
-    """Store one row per action, whatever order its copies arrive in.
-
-    The copies of an action share its fingerprint. The stored row and this
-    scrape's copies settle together: the metadata action_rank ranks highest
-    (the furthest status first), and for an undated action the first date
-    seen. Returns the number of new rows.
-
-    A SQLite file can hold rows from before these schemes. Such a row stands
-    for the dated action at its moment, chamber and text, so a replay adds no
-    copy beside it.
-    """
-    copies: dict[str, list[dict]] = {}
-    for action in actions:
-        fp = action_fingerprint(action.occurred_at, action.action_text, action.chamber,
-                                undated=action.undated)
-        copies.setdefault(fp, []).append({
-            "occurred_at": action.occurred_at.isoformat(),
-            "chamber": action.chamber.value if action.chamber else None,
-            "action_text": action.action_text,
-            "normalized_status": action.normalized_status.value if action.normalized_status else None,
-            "source_url": action.source_url,
-        })
-    columns = ("id", "occurred_at", *ACTION_METADATA)
-    older: dict[str, tuple] = {}
-    for *row, text in conn.execute(
-        f"SELECT {', '.join(columns)}, action_text FROM bill_actions"
-        " WHERE bill_id = ? AND substr(fingerprint, 1, 3) NOT IN (?, ?) ORDER BY rowid",
-        (bill_id, ACTION_SCHEME, UNDATED_ACTION_SCHEME),
-    ):
-        _, occurred_at, chamber, *_ = row
-        older.setdefault(action_fingerprint(datetime.fromisoformat(occurred_at), text, chamber), tuple(row))
+    if not actions:
+        return 0
+    # An existing SQLite database can still hold rows with older fingerprints.
+    older = {
+        action_fingerprint(*row)
+        for row in conn.execute(
+            "SELECT occurred_at, action_text, chamber FROM bill_actions WHERE bill_id = ? "
+            "AND substr(fingerprint, 1, 3) NOT IN (?, ?)", (bill_id, DATED_ACTION, UNDATED_ACTION)
+        )
+    }
     inserted = 0
-    for fp, rows in copies.items():
-        found = conn.execute(
-            f"SELECT {', '.join(columns)} FROM bill_actions WHERE bill_id = ? AND fingerprint = ?",
-            (bill_id, fp),
-        ).fetchone() or older.get(fp)
-        stored = dict(zip(columns, found)) if found else None
-        candidates = [*rows, stored] if stored else rows
-        chosen = max(candidates, key=action_rank)
-        occurred_at = (first_seen(row["occurred_at"] for row in candidates)
-                       if is_undated_fingerprint(fp) else chosen["occurred_at"])
-        values = (occurred_at, *(chosen[c] for c in ACTION_METADATA))
-        if stored is None:
-            conn.execute(
-                """
-                INSERT INTO bill_actions
-                    (id, bill_id, occurred_at, chamber, normalized_status,
-                     source_url, action_text, fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (_new_id(), bill_id, *values, rows[0]["action_text"], fp),
-            )
+    for action in actions:
+        fp = action_fingerprint(
+            None if action.undated else action.occurred_at, action.action_text, action.chamber)
+        if fp in older:
+            continue
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO bill_actions
+                (id, bill_id, occurred_at, chamber, action_text,
+                 normalized_status, source_url, fingerprint)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _new_id(),
+                bill_id,
+                action.occurred_at.isoformat(),
+                action.chamber.value if action.chamber else None,
+                action.action_text,
+                action.normalized_status.value if action.normalized_status else None,
+                action.source_url,
+                fp,
+            ),
+        )
+        if cur.rowcount > 0:
             inserted += 1
-        elif values != tuple(stored[c] for c in columns[1:]):
-            conn.execute(
-                """
-                UPDATE bill_actions
-                   SET occurred_at = ?, chamber = ?, normalized_status = ?, source_url = ?
-                 WHERE id = ?
-                """,
-                (*values, stored["id"]),
-            )
     return inserted
 
 

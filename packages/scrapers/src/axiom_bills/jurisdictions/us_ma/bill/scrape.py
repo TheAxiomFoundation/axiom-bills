@@ -90,7 +90,7 @@ def parse_bill(detail: dict, action_rows: list[dict], *, summary: dict, session:
     title = _clean_text(_get(detail, "Title") or _get(summary, "Title")) or number
     actions = _actions(action_rows, number)
     if not actions:
-        filed_at = _filed_at(detail, summary)
+        filed_at = _filed_at(detail, summary, number)
         # The session's start stands in for a date the source doesn't give.
         session_start = session.start_date and datetime.combine(session.start_date, time.min)
         actions.append(BillAction(
@@ -189,9 +189,23 @@ def _versions(detail: dict, number: str) -> list[BillVersion]:
     return versions
 
 
-def _filed_at(detail: dict, summary: dict) -> datetime | None:
-    primary = _get(detail, "PrimarySponsor") or _get(summary, "PrimarySponsor")
-    return _parse_datetime(_get(primary, "ResponseDate")) if isinstance(primary, dict) else None
+def _filed_at(detail: dict, summary: dict, number: str) -> datetime | None:
+    """The sponsor's response date in the detail, else in the summary, else None.
+
+    If a date is given and none can be read, this raises, which stops the
+    refresh of the whole state, as in Delaware.
+    """
+    unread = []
+    for row in (detail, summary):
+        primary = _get(row, "PrimarySponsor")
+        raw = _get(primary, "ResponseDate") if isinstance(primary, dict) else None
+        if (response_date := _parse_datetime(raw)) is not None:
+            return response_date
+        if raw:
+            unread.append(repr(raw))
+    if unread:
+        raise ValueError(f"can't read a ResponseDate Massachusetts gives {number}: {', '.join(unread)}")
+    return None
 
 
 def _chamber(raw: str | None) -> Chamber | None:

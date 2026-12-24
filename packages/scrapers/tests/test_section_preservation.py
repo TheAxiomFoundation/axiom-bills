@@ -779,11 +779,7 @@ def _mock_mixed_hydration_remote(
         ]
         assert query.startswith("in.(") and query.endswith(")")
         values = tuple(query[4:-1].split(","))
-        # Sync reads each query through to an empty page, so serve the Range
-        # asked for and log each query once, at its first page.
-        start, end = (int(part) for part in request.headers["Range"].split("-"))
-        if start == 0:
-            requests.append((route, column, values))
+        requests.append((route, column, values))
         if route == "/bill_texts":
             status = text_status if "remote-b1" in values else 200
             rows = [federal_text] if federal_text else []
@@ -795,7 +791,7 @@ def _mock_mixed_hydration_remote(
         columns = params["select"].split(",")
         return httpx.Response(status, json=[
             {key: row[key] for key in columns} for row in rows if row[column] in values
-        ][start:end + 1])
+        ])
 
     monkeypatch.setattr(supabase_sync, "time", SimpleNamespace(sleep=lambda _: None))
     monkeypatch.setattr(

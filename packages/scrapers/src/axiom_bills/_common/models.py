@@ -90,12 +90,8 @@ class BillAction(BaseModel):
     action_text: str
     normalized_status: NormalizedStatus | None = None
     source_url: str | None = None
-    # Set by the scraper when the source gives this action no date of its own,
-    # so occurred_at stands in for one: when a scrape saw it (a feed's snapshot
-    # time or the clock), a record's last-modified date, as for Oregon's
-    # locations, or the session's start, as for a Massachusetts filing. Later
-    # scrapes may give new times, so these actions go by their text alone and
-    # the stored row keeps the first date seen. See db.action_fingerprint.
+    # The source gives this action no date of its own, so occurred_at holds a
+    # stand-in, such as the time of the scrape. See db.action_fingerprint.
     undated: bool = False
 
 

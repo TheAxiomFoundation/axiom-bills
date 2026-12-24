@@ -165,106 +165,29 @@ migrations and test each role's access. They need `psql` on `PATH` and
 or later. Without the URL they skip, except when `CI` is set, where they fail.
 CI runs them on `postgres:17`.
 
-Earlier refreshes could store another copy of an action already in Supabase,
-because the action fingerprint hashed a new local bill ID on each run. Sync now
-names an action by its moment, chamber and text (`a2:`), since both chambers can
-pass a bill on one day, or by its text alone (`u1:`) when its scraper marks it
-undated. An unchanged repeat sync writes no action rows.
+Sync names a bill's action by its moment, chamber and text, or by its chamber
+and text alone when the source gives it no date (Maryland's and Oregon's current
+status, for example), and writes only new or changed actions.
 
-A dated action matches the stored row of its moment, text and chamber. An `a2:`
-row, or an `a1:` one that main's sync wrote from #109 on, goes by the moment and
-text its fingerprint names, and any other row by its own. When a scrape names a
-chamber that no row there has, and a row there has one the scrape doesn't name,
-sync corrects that row's chamber and adds no row. An undated action updates only
-a `u1:` row, and any stored row with its text counts as present.
+- A stored action never changes its chamber, date or text. When a source corrects
+  one of these, both versions stay, because nothing tells a correction from a
+  second action.
+- An undated action keeps the first date stored. If a status comes back later in
+  the same words, it adds no second row.
+- Copies that earlier refreshes stored stay until the table is rebuilt.
 
-When a source corrects an action's date, both dates stay as two rows. The scrapers
-store no source id for an action, so sync can't tell a corrected date from a
-second event in the same words, and a second event must never be lost.
+Each bill's `last_scraped_at` is written last, because the next federal refresh
+starts from the newest one. If a sync fails before that step, no time moves. The
+step itself goes in batches of 500, so a failure between two batches moves some
+times and not others. The bills left behind are stored in full, but show an old
+time (1970 for a new bill) until they are scraped again.
 
-Sync refuses a local SQLite file that still holds older fingerprints, `a1:` ones
-included: delete it and scrape again (`make reset-db` deletes and remigrates
-`db/axiom_bills.sqlite`).
-
-Maryland's feed gives its milestone times no zone. The old parser read them in
-the host's zone, and the refresh workflows run on GitHub's Ubuntu runners, which
-use UTC. The parser now reads them as UTC on any host, so the actions those
-refreshes stored keep their identities.
-
-`supabase/manual/bill_action_cleanup.py` removes stored copies that share a bill,
-instant, text and chamber, and Maryland's snapshot copies. It builds a replacement
-table in batches, verifies it against the old table and swaps it in.
-`bill_action_cleanup.sql` explains each step and how to reverse it, and
-`bill_action_cleanup.py` what to do before the first one.
-
-From `prepare` until `finish` or `abort`, `bills.bill_actions` refuses inserts,
-updates and deletes, so start no refresh in that time. After an `abort`, a sync
-can insert no action until the fingerprint key is rebuilt, with the statements
-`abort` prints. A step that can't get a lock within a few seconds gives up and
-changes nothing: run it again. The cleanup's checks assume one cleanup at a time
-and no other change to the tables while it runs. `swap-back`, `abort` and
-`finish` take the id `prepare` prints, so running one of them again can't undo or
-end a later cleanup.
-
-Cleanup keeps one row per bill, instant, text and chamber. Rows that differ only
-in chamber stay apart, because nothing in them tells two chambers' actions from
-one action whose chamber changed.
-
-It also folds Maryland's snapshots, each into one row per bill and text with the
-earliest date among its copies, but only where the stored rows show what they
-are. The old parser dated the text "Passed by the General Assembly" with the
-feed's own time and nothing else, so a Maryland bill holding that text at a time
-with seconds or fractions in UTC marks a feed's time. At such a time that text
-folds, and so does a bill's one other text, which is its status. A bill with two
-or more other texts there keeps them all. So does every bill at any other time,
-however many bills share it. `bill_action_cleanup.sql` says what this takes from
-the feed itself, and how Maryland's 2026 list bears it out.
-
-A row whose time and text already have a stored row under a valid `a2:`
-fingerprint keeps its time: sync writes that fingerprint only for an action its
-parser dated, and the cleanup writes it for the dated rows it keeps. Other rows
-keep their exact time too, so copies that older refreshes stored at different
-times, such as actions dated with the refresh's clock or Oregon locations dated
-by a record's modified time, stay. A kept row takes its status and source URL
-from its latest copy.
-
-`prepare` lists Maryland's bills once, so correcting a bill's jurisdiction later
-doesn't change that cleanup. `install` and every cleanup function that changes
-anything refuse to run at an isolation level other than read committed; `status`
-and `problems` only read. `install` refuses while a copy of the file with other
-rules is installed. `prepare` gives the new table the old one's grants, policies,
-options and comments, and refuses a table with something it doesn't carry over,
-such as a trigger, a publication or a column the copy doesn't write; `swap`
-compares it all again. Run no `vacuum full` or `cluster` on `bills.bill_actions`
-until `swap`, which refuses after either. Plain vacuum is safe.
-
-Until the cleanup runs, a sync reads every stored copy of its bills' actions,
-so a refresh of a state with many copies may hit the statement timeout after
-earlier groups have written. Run the cleanup before refreshing such a state.
-
-The event-key migration adds a unique index on bill, instant, action text hash
-and chamber, with no chamber counted as one. An index already under the key's
-name must be that key, valid and
-immediate, and then the migration does nothing more, whatever its guard
-setting. Otherwise it fails on exact copies of an event, saying so, and it
-refuses a table over its guard, 5 million rows unless
-`axiom_bills.event_key_row_guard` sets another (an empty setting keeps the
-default), by the table's row estimate or, when it has none, by counting. A table
-holding exact copies needs the cleanup first, and so does one over the guard
-unless the guard is raised. Apply
-the migration after the cleanup's `finish`: a `swap-back` before then takes the
-replacement table's key with it. When an insert hits the event key, sync
-re-reads the bills and replans while each re-read shows a new winning row.
-
-A sync writes each bill's `last_scraped_at` last, after everything else. The next
-federal refresh starts from the newest one, so after a sync that stopped partway
-it lists the same bills again.
-
-`packages/scrapers/tests/test_bill_action_identity.py` checks the sync's
-properties. `test_bill_action_postgrest.py` and `test_bill_action_cleanup.py`
-run whole syncs through PostgREST. Those cases also need
-`AXIOM_BILLS_TEST_POSTGREST` set to the PostgREST binary. Without it they skip,
-except when `CI` is set, where they fail. CI downloads PostgREST v14.18.
+For a Delaware item, the first readable date of `IntroducedDate`, `ActionDate`
+and `Date` wins, on every feed. For a Massachusetts bill with no history, the
+filing takes the date in the bill's detail, then the one in the summary. If a
+source gives dates for one of these and none can be read, the whole refresh of
+that state stops, stores nothing and names the bill, even if Delaware's item is
+one the scraper would drop.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
@@ -396,7 +319,7 @@ RateLimitedClient  → Congress.gov / NYSenate JSON
         ↓
   axiom_bills._common.db.write()
         ↓
-  SQLite: bills (upsert), bill_actions (one row per fingerprint),
+  SQLite: bills (upsert), bill_actions (append-only by fingerprint),
           bill_versions, scrape_runs
         ↓
   _refresh_current_status() rolls up actions → bills.current_status

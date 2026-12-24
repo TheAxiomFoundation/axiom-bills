@@ -1,11 +1,8 @@
 """Maryland bill scraper.
 
-Maryland publishes an open legislative data JSON file for each
+Maryland publishes an hourly open legislative data JSON file for each
 regular session. It includes bill metadata, current status, subjects,
 sponsors, and enough dated milestones to build a useful action history.
-
-The current status and the PassedByMGA flag do not supply event dates.
-StatusCurrentAsOf dates an observation of those fields.
 """
 from __future__ import annotations
 
@@ -68,14 +65,14 @@ def parse_bill(row: dict, session_name: str, session_year: int) -> Bill | None:
     status = str(row.get("Status") or "")
     status_at = _parse_datetime(row.get("StatusCurrentAsOf")) or datetime.now(tz=ET)
 
-    actions = _actions(row, status_at)
+    actions = _actions(row, status, status_at)
     if status and not any(a.action_text == status for a in actions):
         actions.append(BillAction(
             occurred_at=status_at,
             chamber=_chamber_for_number(number),
             action_text=status,
             normalized_status=match_first(status, PATTERNS),
-            undated=True,
+            undated=True,  # StatusCurrentAsOf is the time of the feed
         ))
 
     return Bill(
@@ -111,7 +108,7 @@ def _subjects(row: dict) -> list[str]:
     return out
 
 
-def _actions(row: dict, status_at: datetime) -> list[BillAction]:
+def _actions(row: dict, status: str, status_at: datetime) -> list[BillAction]:
     number = str(row.get("BillNumber") or "")
     chamber = _chamber_for_number(number)
     milestones = [
@@ -153,12 +150,8 @@ def _parse_datetime(raw) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        # The feed's times carry no zone, and the old parser read them in the
-        # machine's zone. The refresh workflows run on GitHub's Ubuntu runners,
-        # which use UTC, so this takes stored Maryland actions to hold UTC
-        # readings. An action's identity includes its moment, so pin that
-        # reading on every machine: another one would store each dated action
-        # again. Moving to Maryland wall time needs a migration of stored identities.
+        # The feed's times have no zone. The refreshes run on machines in UTC and
+        # stored them as UTC, so another reading would store every action again.
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(ET)

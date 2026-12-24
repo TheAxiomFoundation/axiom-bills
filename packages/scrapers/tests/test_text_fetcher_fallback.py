@@ -3,7 +3,6 @@
 import hashlib
 import json
 import sqlite3
-import uuid
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -192,21 +191,10 @@ def remote_tables(monkeypatch):
         params = request.url.params
         if request.method == "POST":
             key_columns = params["on_conflict"].split(",")
-            keep_stored = "resolution=ignore-duplicates" in request.headers.get("Prefer", "")
             for row in json.loads(request.content):
                 key = tuple(row[column] for column in key_columns)
-                if key not in rows:
-                    # The column defaults, for a payload that leaves these out.
-                    rows[key] = {"id": uuid.uuid4().hex, "ingested_at": "2026-06-02T00:00:00+00:00", **row}
-                elif not keep_stored:
-                    rows[key].update(row)
+                rows.setdefault(key, {}).update(row)
             return httpx.Response(201)
-        if request.method == "PATCH":
-            wanted = {column: query.removeprefix("eq.") for column, query in params.multi_items()}
-            for row in rows.values():
-                if all(row[column] == value for column, value in wanted.items()):
-                    row.update(json.loads(request.content))
-            return httpx.Response(204)
 
         assert request.method == "GET"
         selected = list(rows.values())
@@ -216,10 +204,8 @@ def remote_tables(monkeypatch):
                 values = query[4:-1].split(",")
                 selected = [row for row in selected if row[column] in values]
         columns = params["select"].split(",")
-        # Sync reads through to an empty page, so serve the Range asked for.
-        start, end = (int(part) for part in request.headers["Range"].split("-"))
         return httpx.Response(
-            200, json=[{column: row[column] for column in columns} for row in selected][start:end + 1]
+            200, json=[{column: row[column] for column in columns} for row in selected]
         )
 
     monkeypatch.setattr(

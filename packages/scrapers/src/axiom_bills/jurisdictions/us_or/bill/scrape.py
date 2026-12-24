@@ -154,15 +154,13 @@ def parse_measure(
     actions = [_parse_action(action, bill_number) for action in action_rows]
     actions = [action for action in actions if action is not None]
     if row.get("CurrentLocation"):
-        # ModifiedDate stamps the whole record and can move while the location
-        # stays, so the location goes by its text and keeps the first date seen.
-        modified = _parse_datetime(row.get("ModifiedDate"))
+        when = _parse_datetime(row.get("ModifiedDate")) or datetime.now(tz=PT)
         actions.append(BillAction(
-            occurred_at=modified or datetime.now(tz=PT),
+            occurred_at=when,
             chamber=_chamber_for_number(bill_number),
             action_text=str(row["CurrentLocation"]),
             normalized_status=match_first(str(row["CurrentLocation"]), PATTERNS),
-            undated=True,
+            undated=True,  # ModifiedDate moves with any edit of the record
         ))
 
     return Bill(

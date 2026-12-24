@@ -27,20 +27,16 @@ from typing import Any
 import httpx
 
 from .db import (
-    ACTION_METADATA,
-    ACTION_SCHEME,
-    EVENT_SCHEME,
-    UNDATED_ACTION_SCHEME,
+    DATED_ACTION,
+    EVENT,
+    UNDATED_ACTION,
     action_fingerprint,
     action_instant,
-    action_rank,
     event_fingerprint,
-    first_seen,
-    is_undated_fingerprint,
     refresh_states,
     write_refresh_state,
 )
-from .models import Chamber, RefreshState
+from .models import RefreshState
 from .section_preservation import (
     has_corpus_miss,
     preserve_stored_sections,
@@ -110,19 +106,10 @@ def _chunks(seq: list, n: int) -> Iterable[list]:
         yield seq[i:i + n]
 
 
-def _postgrest_error(response: httpx.Response) -> dict:
-    try:
-        body = response.json()
-    except ValueError:
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
 def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> list[dict]:
     rows: list[dict] = []
     page_size = 1000
     start = 0
-    previous: list[dict] = []
     while True:
         end = start + page_size - 1
         resp = _send_with_retry(
@@ -139,21 +126,10 @@ def _select_all(client: httpx.Client, table: str, params: dict[str, str]) -> lis
                 f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
             )
         batch = resp.json()
-        # The server's max-rows setting can return fewer rows than asked for
-        # before the end, so only an empty page ends the read. Every read is
-        # ordered by a unique key, so a page that repeats the last one means
-        # the server ignored Range or rows moved between requests, and reading
-        # on might never end.
-        if not batch:
-            return rows
-        if batch == previous:
-            raise RuntimeError(
-                f"Supabase read from {table} returned the same page twice: the server "
-                "ignored Range, or rows changed between requests"
-            )
         rows.extend(batch)
-        previous = batch
-        start += len(batch)
+        if len(batch) < page_size:
+            return rows
+        start += page_size
 
 
 def _remote_rows_by_in(
@@ -164,7 +140,6 @@ def _remote_rows_by_in(
     column: str,
     values: Iterable[str],
     chunk: int = 100,
-    tiebreak: str = "id",
 ) -> list[dict]:
     unique_values = sorted({value for value in values if value})
     rows: list[dict] = []
@@ -178,23 +153,22 @@ def _remote_rows_by_in(
                 # Order by the FILTER column (then id for stable Range
                 # pagination), not id alone. Ordering by id.asc let Postgres
                 # walk the id PK index applying the `column in (...)` filter
-                # row-by-row until it filled the page. Leading with the filter
-                # column lets Postgres use an index that already covers it
-                # (e.g. idx_actions_bill_occurred on bill_actions(bill_id,...)).
-                # A filter on the tiebreak column itself orders by it once.
-                "order": (f"{tiebreak}.asc" if column == tiebreak
-                          else f"{column}.asc,{tiebreak}.asc"),
+                # row-by-row until it filled the 1000-row window; on a large
+                # child table like bill_actions that scan grew into a 57014
+                # statement timeout. Leading with the filter column forces the
+                # planner onto the index that already covers it
+                # (e.g. idx_actions_bill_occurred on bill_actions(bill_id,...)),
+                # so it probes just the matching rows.
+                "order": "id.asc" if column == "id" else f"{column}.asc,id.asc",
             },
         ))
     return rows
 
 
 def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
-            on_conflict: str | None = None, chunk: int = 500,
-            ignore_duplicates: bool = False) -> int:
+            on_conflict: str | None = None, chunk: int = 500) -> int:
     if not rows:
         return 0
-    headers = {"Prefer": "resolution=ignore-duplicates,return=minimal"} if ignore_duplicates else None
     written = 0
     for batch in _chunks(rows, chunk):
         params = {}
@@ -202,14 +176,10 @@ def _upsert(client: httpx.Client, table: str, rows: list[dict], *,
             params["on_conflict"] = on_conflict
         payload = json.dumps(batch)
         resp = _send_with_retry(
-            lambda params=params, payload=payload: client.post(
-                f"/{table}", params=params, content=payload, headers=headers),
+            lambda params=params, payload=payload: client.post(f"/{table}", params=params, content=payload),
             what=f"write {table}",
         )
         if resp.status_code >= 300:
-            if table == "bill_actions" and _lost_action_race(resp):
-                raise _ActionEventConflict(
-                    written, redact_key(resp.text, SUPABASE_KEY)[:500], batch)
             raise RuntimeError(
                 f"Supabase write to {table} failed ({resp.status_code}): "
                 f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
@@ -342,11 +312,13 @@ def _map_bill_ids(rows: list[dict], remote_rows: list[dict],
 
 def _remote_bill_ids(client: httpx.Client, rows: list[dict],
                      known_remote_sessions: set[str] | None = None) -> dict[str, str]:
-    # Look up existing remote bills by jurisdiction, not session_id. A sync
-    # covers one jurisdiction, which idx_bills_jurisdiction_status indexes, so
-    # one query returns both the exact key matches and the rows the fallback
-    # below needs for a bill whose session was re-keyed. A session_id lookup
-    # would miss those rows and need a second query.
+    # Look up existing remote bills by JURISDICTION, not session_id.
+    # bills.session_id has no index, so a `session_id=in.(...)` lookup is a
+    # full-table sequential scan that timed out (57014) once the table grew.
+    # jurisdiction is indexed (idx_bills_jurisdiction_status), and a sync only
+    # ever covers a single jurisdiction, so this one query is both fast and
+    # sufficient — we derive the precise key match and the ambiguity-safe
+    # fallback from the same rows instead of issuing a second query.
     remote_rows = _remote_rows_by_in(
         client,
         "bills",
@@ -385,312 +357,72 @@ def _remote_child_ids(
     }
 
 
-# Limit each remote read to this many bills. Pages deep in the result have to
-# walk past earlier rows, including any copies that predate cleanup.
-_ACTION_BILLS_PER_READ = 20
-_ACTION_METADATA = ACTION_METADATA
-# A bill, moment and text. The database's event key holds that and the chamber unique.
-_Event = tuple[str, datetime, str]
+def _action_rows(
+    client: httpx.Client, local: sqlite3.Connection, bill_id_map: dict[str, str],
+) -> list[dict]:
+    """The rows to write: actions not stored yet, and stored ones whose status or
+    source URL changed.
 
-
-class _ActionEventConflict(RuntimeError):
-    """Another sync stored one of these exact events after this one read them."""
-
-    def __init__(self, written: int, message: str, rows: list[dict]) -> None:
-        super().__init__(f"Concurrent bill action write: {message}")
-        self.written = written
-        self.events = {_event_key(row) for row in rows}
-
-
-def _lost_action_race(response: httpx.Response) -> bool:
-    """Whether a bill_actions write met a unique key that another row holds."""
-    error = _postgrest_error(response)
-    return (response.status_code == 409 and error.get("code") == "23505"
-            and any(f'"{key}"' in error.get("message", "")
-                    for key in ("bill_actions_event_key", "bill_actions_bill_id_fingerprint_key")))
-
-
-def _bill_key(bill_id: str) -> str:
-    """One spelling of a bill id: SQLite holds hex, Postgres returns dashes."""
-    return bill_id.replace("-", "").lower()
-
-
-def _instant(value: str) -> datetime:
-    return action_instant(datetime.fromisoformat(value))
-
-
-def _event_key(row: dict) -> tuple[_Event, str | None]:
-    return ((_bill_key(row["bill_id"]), _instant(row["occurred_at"]), row["action_text"]),
-            row["chamber"])
-
-
-def _copy_rank(row: dict) -> tuple:
-    """Sort key for the copy that stands for an action held in several rows.
-
-    A row on a current scheme comes first, then one that still names its own
-    moment and text, then the latest ingest. The fingerprint breaks ties, so the
-    order the rows arrive in can't change which row gets written.
+    A stored row matches only an action of its own chamber. When a scrape gives
+    another chamber, nothing here tells a correction from a second action, so
+    the stored row stays as it is and the new one goes in beside it.
     """
-    return (
-        not row["fingerprint"].startswith((ACTION_SCHEME, UNDATED_ACTION_SCHEME)),
-        not row["fingerprint"].startswith(EVENT_SCHEME),
-        -_instant(row["ingested_at"]).timestamp(),
-        row["fingerprint"],
-    )
-
-
-def _undated_rank(row: dict) -> tuple:
-    """Sort key for the row that stands for an undated action: the first date seen."""
-    return (_instant(row["occurred_at"]), *_copy_rank(row))
-
-
-def _local_rank(row: dict) -> tuple:
-    """Sort key among local rows for one action, as db.action_rank orders them.
-
-    The whole row breaks ties, so the order the rows arrive in never decides.
-    A null sorts apart from the text "None".
-    """
-    return (action_rank(row),
-            sorted((key, value is not None, "" if value is None else str(value))
-                   for key, value in row.items()))
-
-
-def _action_write(local: dict, target: dict | None, *, occurred_at: datetime,
-                  undated: bool) -> dict | None:
-    """Describe a new action or a stored one's change, or None if it already matches.
-
-    ``stored_fingerprint`` names the row to change, and is None for a new one. An
-    a2 fingerprint holds the chamber, so it changes along with it.
-    """
-    if target is not None and all(local[c] == target[c] for c in _ACTION_METADATA):
-        return None
-    held = target["fingerprint"] if target else None
-    return {
-        "bill_id": local["bill_id"],
-        "occurred_at": target["occurred_at"] if target else occurred_at.isoformat(),
-        "chamber": local["chamber"],
-        "action_text": local["action_text"],
-        "normalized_status": local["normalized_status"],
-        "source_url": local["source_url"],
-        "fingerprint": (held if held and not held.startswith(ACTION_SCHEME) else action_fingerprint(
-            occurred_at, local["action_text"], local["chamber"], undated=undated)),
-        "stored_fingerprint": held,
-    }
-
-
-def _dated_names(moment: datetime, text: str) -> list[str]:
-    """Each fingerprint that names an action at this moment and text: an a1 one,
-    which leaves the chamber out, and an a2 one per chamber."""
-    return [event_fingerprint(moment, text),
-            *(action_fingerprint(moment, text, chamber) for chamber in (None, *Chamber))]
-
-
-def _chamber_order(chamber: str | None) -> tuple[bool, str]:
-    """No chamber first: such a row is the likeliest to have gained one."""
-    return chamber is not None, chamber or ""
-
-
-def _counterparts(actions: dict[str | None, dict],
-                  stored: list[dict]) -> dict[str | None, dict | None]:
-    """The stored row for each chamber's action at one moment and text, or None if new.
-
-    ``actions`` holds what the scrape lists there, by chamber, and ``stored``
-    what the database does. A stored row stands for the action in its chamber.
-    When the scrape names a chamber that no row has, and a row has one that the
-    scrape doesn't name, they are one action whose chamber was corrected, as by
-    a scraper fix. That row then takes the new chamber.
-    """
-    best: dict[str | None, dict] = {}
-    for row in sorted(stored, key=_copy_rank):
-        best.setdefault(row["chamber"], row)
-    unstored = sorted(actions.keys() - best.keys(), key=_chamber_order)
-    unlisted = sorted(best.keys() - actions.keys(), key=_chamber_order)
-    best.update((chamber, best[old]) for chamber, old in zip(unstored, unlisted))
-    return {chamber: best.get(chamber) for chamber in actions}
-
-
-def _action_changes(local_rows: list[dict], remote_rows: list[dict]) -> list[dict]:
-    """The inserts and updates that store the local actions.
-
-    ``local_rows`` carry remote bill ids and current fingerprints, and
-    ``remote_rows`` hold everything stored for those bills. Applying the plan
-    then planning again yields no writes. The plan preserves each stored row's
-    date, text, id and ingested_at, and any fingerprint but an a2 one whose
-    chamber was corrected.
-
-    A dated action is one moment and text in one chamber, so both chambers can
-    pass a bill on one day. A stored a1 or a2 row stands for the moment and text
-    its fingerprint names (#135, #136). An earlier sync sent zone-less times,
-    which a database session outside UTC would have stored at another moment,
-    where the row could pass for a different action. Any other row stands for
-    its own moment and text. _counterparts then goes by chamber.
-
-    An undated action is present when any stored row on its bill has its text,
-    but only a stored undated row takes its metadata: a dated row records its
-    own event. When a scrape also gives that text a real date, the dated action
-    speaks for it.
-    """
-    # One local row per action. Several local bills can map to one stored bill,
-    # so pick the same row whatever order they arrive in: the metadata
-    # _local_rank puts last, with an undated action's first date seen.
-    dated_rows: dict[_Event, dict[str | None, list[dict]]] = {}
-    undated_rows: dict[tuple, list[dict]] = {}
-    for row in local_rows:
-        bill, text = _bill_key(row["bill_id"]), row["action_text"]
-        if is_undated_fingerprint(row["fingerprint"]):
-            undated_rows.setdefault((bill, text), []).append(row)
-        else:
-            event = bill, _instant(row["occurred_at"]), text
-            dated_rows.setdefault(event, {}).setdefault(row["chamber"], []).append(row)
-    undated = {
-        key: {**max(rows, key=_local_rank),
-              "occurred_at": first_seen(row["occurred_at"] for row in rows)}
-        for key, rows in undated_rows.items()
-    }
-
-    named = {(bill, name): (bill, moment, text)
-             for bill, moment, text in dated_rows for name in _dated_names(moment, text)}
-    copies_of_event: dict[_Event, list[dict]] = {}
-    texts: set[tuple] = set()
-    undated_copies: dict[tuple, list[dict]] = {}
-    for row in remote_rows:
-        bill, text = _bill_key(row["bill_id"]), row["action_text"]
-        event = (named.get((bill, row["fingerprint"]))
-                 if row["fingerprint"].startswith((ACTION_SCHEME, EVENT_SCHEME))
-                 else (bill, _instant(row["occurred_at"]), text))
-        if event is not None:  # None: its fingerprint names no action this scrape dates.
-            copies_of_event.setdefault(event, []).append(row)
-        texts.add((bill, text))
-        if is_undated_fingerprint(row["fingerprint"]):
-            undated_copies.setdefault((bill, text), []).append(row)
-
-    writes: list[dict | None] = []
-    for event, by_chamber in dated_rows.items():
-        actions = {chamber: max(rows, key=_local_rank) for chamber, rows in by_chamber.items()}
-        for chamber, target in _counterparts(actions, copies_of_event.get(event, [])).items():
-            writes.append(_action_write(actions[chamber], target, occurred_at=event[1], undated=False))
-    dated_texts = {(bill, text) for bill, _, text in dated_rows}
-    for key, row in undated.items():
-        if key in dated_texts:
-            continue
-        copies = undated_copies.get(key)
-        if copies:
-            writes.append(_action_write(row, min(copies, key=_undated_rank),
-                                        occurred_at=_instant(row["occurred_at"]), undated=True))
-        elif key not in texts:
-            writes.append(_action_write(row, None, occurred_at=_instant(row["occurred_at"]),
-                                        undated=True))
-    return [write for write in writes if write is not None]
-
-
-def _write_action_changes(client: httpx.Client, changes: list[dict]) -> int:
-    inserts = [{column: value for column, value in row.items() if column != "stored_fingerprint"}
-               for row in changes if row["stored_fingerprint"] is None]
-
-    # Ignore fingerprint races so a stale plan can't overwrite a stored date.
-    written = _upsert(
-        client, "bill_actions", inserts, on_conflict="bill_id,fingerprint", ignore_duplicates=True,
-    )
-    for row in changes:
-        stored = row["stored_fingerprint"]
-        if stored is None:
-            continue
-        match = {"bill_id": f"eq.{row['bill_id']}", "fingerprint": f"eq.{stored}"}
-        changed = {column: row[column] for column in _ACTION_METADATA}
-        if row["fingerprint"] != stored:
-            changed["fingerprint"] = row["fingerprint"]
-        resp = _send_with_retry(
-            lambda match=match, changed=changed: client.patch("/bill_actions", params=match, json=changed),
-            what="update bill_actions metadata",
-        )
-        # Only a corrected chamber can meet a unique key here.
-        if _lost_action_race(resp):
-            raise _ActionEventConflict(written, redact_key(resp.text, SUPABASE_KEY)[:500], [row])
-        if resp.status_code >= 300:
-            raise RuntimeError(
-                f"Supabase update of bill_actions failed ({resp.status_code}): "
-                f"{redact_key(resp.text, SUPABASE_KEY)[:500]}"
-            )
-        written += 1
-
-    return written
-
-
-def _refuse_old_action_fingerprints(local: sqlite3.Connection) -> None:
-    """Stop before any write if the local database holds fingerprints of an older scheme.
-
-    Those can't say whether an action was dated or only observed: #109's a1
-    names both the same way, and what came before it hashed a random local bill
-    id. Sync would treat an observed action as a dated event and store it again
-    at each new observed time. A refresh builds a new database, so only one
-    kept from before the current schemes holds them.
-    """
-    if not _has_column(local, "bill_actions", "fingerprint"):
-        return
-    (old,) = local.execute(
-        "SELECT COUNT(*) FROM bill_actions WHERE substr(fingerprint, 1, 3) NOT IN (?, ?)",
-        (ACTION_SCHEME, UNDATED_ACTION_SCHEME),
-    ).fetchone()
-    if old:
-        held = "action has" if old == 1 else "actions have"
-        raise RuntimeError(
-            f"{old:,} local bill {held} fingerprints from before the "
-            f"{ACTION_SCHEME} and {UNDATED_ACTION_SCHEME} schemes, which can't tell a dated action "
-            "from one a scrape only observed, so syncing them could store those actions again. "
-            "Nothing was written. Delete the local database "
-            "(make reset-db does that for db/axiom_bills.sqlite), scrape again, then sync."
-        )
-
-
-def _sync_actions(client: httpx.Client, local: sqlite3.Connection,
-                  bill_id_map: dict[str, str]) -> int:
-    """Push local actions to bills.bill_actions, a few bills at a time.
-
-    Local actions load at once; stored rows load for a few bills at a time, so
-    each remote read stays bounded by those bills. A repeat sync writes no row.
-    Returns the number of inserts and updates submitted. A concurrent insert
-    can make a submitted insert a no-op.
-    """
-    by_bill: dict[str, list[dict]] = {}
-    for r in local.execute("""
-        SELECT bill_id, occurred_at, chamber, action_text,
-               normalized_status, source_url, fingerprint
+    actions: dict[tuple[str, str], dict] = {}
+    dated_texts = set()
+    for row in local.execute("""
+        SELECT id, bill_id, occurred_at, chamber, action_text,
+               normalized_status, source_url, fingerprint, ingested_at
           FROM bill_actions
     """):
-        row = dict(r)
-        row["bill_id"] = bill_id_map.get(row["bill_id"], row["bill_id"])
-        by_bill.setdefault(row["bill_id"], []).append(row)
+        row = dict(row, bill_id=bill_id_map[row["bill_id"]],
+                   occurred_at=action_instant(row["occurred_at"]).isoformat())
+        if not row["fingerprint"].startswith(UNDATED_ACTION):
+            # A database from before this scheme still holds older fingerprints.
+            row["fingerprint"] = action_fingerprint(
+                row["occurred_at"], row["action_text"], row["chamber"])
+            dated_texts.add((row["bill_id"], row["chamber"], row["action_text"]))
+        # Send each conflict key at most once: two local bills can map to one.
+        actions.setdefault((row["bill_id"], row["fingerprint"]), row)
 
-    written = 0
-    for bill_ids in _chunks(sorted(by_bill), _ACTION_BILLS_PER_READ):
-        local_rows = [row for bill_id in bill_ids for row in by_bill[bill_id]]
-        conflict = None
-        resolved_events = set()
-        while True:
-            remote_rows = _remote_rows_by_in(
-                client,
-                "bill_actions",
-                select=("id,bill_id,occurred_at,chamber,action_text,normalized_status,"
-                        "source_url,fingerprint,ingested_at"),
-                column="bill_id",
-                values=bill_ids,
-                tiebreak="fingerprint",
-            )
-            if conflict is not None:
-                winners = conflict.events.intersection(_event_key(row) for row in remote_rows)
-                if not winners - resolved_events:
-                    raise conflict
-                resolved_events.update(winners)
-            changes = _action_changes(local_rows, remote_rows)
-            try:
-                written += _write_action_changes(client, changes)
-                break
-            except _ActionEventConflict as exc:
-                # Each rejected request is atomic. Re-read this bill group to
-                # match the winning row and submit the remaining changes.
-                written += exc.written
-                conflict = exc
-    return written
+    by_fingerprint: dict[tuple[str, str], dict] = {}
+    by_content: dict[tuple[str, str], dict] = {}
+    for row in _remote_rows_by_in(
+        client, "bill_actions",
+        select=("id,bill_id,occurred_at,chamber,action_text,normalized_status,"
+                "source_url,fingerprint,ingested_at"),
+        column="bill_id", values=(bill_id for bill_id, _ in actions),
+    ):
+        by_fingerprint[row["bill_id"], row["fingerprint"]] = row
+        if not row["fingerprint"].startswith(UNDATED_ACTION):
+            dated_texts.add((row["bill_id"], row["chamber"], row["action_text"]))
+        if not row["fingerprint"].startswith((DATED_ACTION, UNDATED_ACTION, EVENT)):
+            # Only a bare hash needs its name worked out from the stored time.
+            # The others name their moment, whatever time zone Postgres read a
+            # zone-less one in.
+            fp = action_fingerprint(row["occurred_at"], row["action_text"], row["chamber"])
+            by_content.setdefault((row["bill_id"], fp), row)
+
+    rows = []
+    for key, action in actions.items():
+        bill_id, fp = key
+        stored = by_fingerprint.get(key)
+        if stored is None and fp.startswith(UNDATED_ACTION):
+            # Earlier syncs stored these under the time of each scrape.
+            if (bill_id, action["chamber"], action["action_text"]) in dated_texts:
+                continue
+        elif stored is None:
+            stored = by_fingerprint.get(
+                (bill_id, event_fingerprint(action["occurred_at"], action["action_text"])))
+            if stored is None or stored["chamber"] != action["chamber"]:
+                stored = by_content.get(key)
+        if stored is not None:
+            if all(stored[field] == action[field] for field in ("normalized_status", "source_url")):
+                continue
+            # The update must target the stored row's own conflict key.
+            for field in ("id", "occurred_at", "fingerprint", "ingested_at"):
+                action[field] = stored[field]
+        rows.append(action)
+    return rows
 
 
 def _stored_diffs_by_bill(
@@ -750,14 +482,12 @@ def _preserve_into_rows(client: httpx.Client, bills_rows: list[dict]) -> int:
     return preserved
 
 
-_BILL_KEY = ("jurisdiction", "session_id", "chamber", "number")
-_NEVER_SCRAPED = "1970-01-01T00:00:00+00:00"
+BILL_KEY = ("jurisdiction", "session_id", "chamber", "number")
 
 
 def sync(db_path: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     local = _local(db_path)
-    _refuse_old_action_fingerprints(local)
     with _client() as client:
         # 1. Jurisdictions — seeded by the migration but include our
         #    local ones in case they drift.
@@ -842,19 +572,17 @@ def sync(db_path: str) -> dict[str, int]:
                 } if include_backlog else {}),
             })
         bill_id_map = _remote_bill_ids(client, bills_rows, known_remote_sessions)
-        # last_scraped_at goes in last (step 12). The next federal refresh starts
-        # from the newest one, so a sync that stopped partway after moving it
-        # would leave that refresh to skip bills it never finished storing. Until
-        # then a stored bill keeps its own, and a new one, whose column can't be
-        # empty, says it was never scraped.
+        # last_scraped_at goes in last (step 12), because the next federal
+        # refresh starts from the newest one. Until then a stored bill keeps its
+        # own, and a new one, whose column can't be empty, gets 1970.
         stored_bills, new_bills, scraped_at = [], [], []
         for row in bills_rows:
             local_id, row["id"] = row["id"], bill_id_map[row["id"]]
             scraped_at.append({column: row[column] for column in (
-                "id", *_BILL_KEY, "source_url", "last_scraped_at")})
+                "id", *BILL_KEY, "source_url", "last_scraped_at")})
             if row["id"] == local_id:
                 new_bills.append(row)
-                row["last_scraped_at"] = _NEVER_SCRAPED
+                row["last_scraped_at"] = "1970-01-01T00:00:00+00:00"
             else:
                 stored_bills.append(row)
                 del row["last_scraped_at"]
@@ -869,12 +597,15 @@ def sync(db_path: str) -> dict[str, int]:
         # produce multi-MB request bodies that time out server-side.
         # One request's rows must share their columns, so new bills go apart.
         counts["bills"] = sum(
-            _upsert(client, "bills", rows, on_conflict=",".join(_BILL_KEY), chunk=50)
+            _upsert(client, "bills", rows, on_conflict=",".join(BILL_KEY), chunk=50)
             for rows in (stored_bills, new_bills)
         )
 
         # 4. Bill actions
-        counts["bill_actions"] = _sync_actions(client, local, bill_id_map)
+        counts["bill_actions"] = _upsert(
+            client, "bill_actions", _action_rows(client, local, bill_id_map),
+            on_conflict="bill_id,fingerprint",
+        )
 
         # 5. Bill versions
         rows = []
@@ -1233,9 +964,9 @@ def sync(db_path: str) -> dict[str, int]:
         )
 
         # 12. When each bill was scraped, now that the rest is stored. Postgres
-        #     checks the required columns before it looks for the stored row, so
+        #     checks required columns before it looks for the stored row, so
         #     source_url goes along unchanged.
-        _upsert(client, "bills", scraped_at, on_conflict=",".join(_BILL_KEY))
+        _upsert(client, "bills", scraped_at, on_conflict=",".join(BILL_KEY))
 
     local.close()
     return counts
