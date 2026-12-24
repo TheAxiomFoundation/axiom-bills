@@ -50,12 +50,13 @@ class DelawareScraper(BillScraper):
         for feed_name, status, action_text in FEEDS:
             payload = self.http.get_json(f"{JSON_ROOT}/{feed_name}")
             for item in payload.get("Items", []) or []:
+                when = _item_date(item)  # first, so that no unreadable date is skipped
                 link = item.get("Link")
                 if not link:
                     continue
                 row = bills_by_link.setdefault(link, dict(item, Actions=[]))
                 row.update({k: v for k, v in item.items() if v not in (None, "")})
-                row["Actions"].append((status, action_text, _item_date(item)))
+                row["Actions"].append((status, action_text, when))
 
         session = _session_for_rows(bills_by_link.values())
         bills = [parse_feed_item(row, session.name) for row in bills_by_link.values()]
@@ -78,6 +79,7 @@ def parse_feed_item(item: dict, session_name: str) -> Bill | None:
             chamber=_chamber_for_number(number),
             action_text=text,
             normalized_status=status,
+            undated=when is None,
         )
         for status, text, when in item.get("Actions", [])
     ]
@@ -122,14 +124,26 @@ def _sponsors(item: dict) -> list[Sponsor]:
 
 
 def _item_date(item: dict) -> datetime | None:
+    """The first date below that can be read, or None if the feed gives none.
+
+    IntroducedDate wins even on a feed of later stages. If the item gives dates
+    and none can be read, this raises, which stops the refresh of the whole
+    state: storing the item as undated would hide that the format changed.
+    """
+    unread = []
     for key in ("IntroducedDate", "ActionDate", "Date"):
-        raw = item.get(key)
+        raw = "" if item.get(key) is None else str(item[key]).strip()
         if not raw:
             continue
         try:
-            return datetime.fromisoformat(str(raw)).replace(tzinfo=ET)
+            when = datetime.fromisoformat(raw)
         except ValueError:
+            unread.append(f"{key} {raw!r}")
             continue
+        return when.astimezone(ET) if when.tzinfo else when.replace(tzinfo=ET)
+    if unread:
+        name = item.get("Title") or item.get("Link")
+        raise ValueError(f"can't read a date Delaware gives {name}: {', '.join(unread)}")
     return None
 
 
