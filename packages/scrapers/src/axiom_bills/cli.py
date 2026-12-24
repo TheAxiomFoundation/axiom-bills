@@ -69,7 +69,7 @@ from .jurisdictions.us_ia.bill.scrape import IowaScraper
 from .jurisdictions.us_ia.bill.status import PATTERNS as IA_PATTERNS
 from .jurisdictions.us_ia.bill.kind import classify as classify_us_ia
 from .jurisdictions.us_ia.bill.citations import extract as extract_us_ia
-from .jurisdictions.us_federal.bill.scrape import FederalScraper
+from .jurisdictions.us_federal.bill.scrape import NOT_FOUND, TYPE_CHAMBER, FederalScraper
 from .jurisdictions.us_federal.bill.status import PATTERNS as FEDERAL_PATTERNS
 from .jurisdictions.us_federal.bill.kind import classify as classify_us
 from .jurisdictions.us_federal.bill.citations import extract as extract_us
@@ -241,6 +241,8 @@ from .jurisdictions.us_wy.bill.citations import extract as extract_us_wy
 # Exit codes for a scrape that leaves bills worth syncing and a saved place behind.
 EXIT_BILLS_FAILED = 3
 EXIT_OUT_OF_TIME = 4
+# Most missed federal bills to retry in one run, to stay inside the job's hour.
+MAX_FEDERAL_RETRIES = 200
 
 REGISTRY: dict[str, type[BillScraper]] = {
     "us":    FederalScraper,
@@ -512,8 +514,8 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     scrape after fetching a bill. Exit 3 means a bill or a later plan failed,
     or the budget ran out after planning but before fetching any bill.
 
-    A federal scrape that will be synced exits 0 when it misses bills, and
-    sync-supabase exits 3 after saving the rest.
+    With Supabase set up, a federal scrape that misses bills exits 0, and
+    sync-supabase exits 3.
     """
     cls = REGISTRY[jurisdiction]
     if time_budget_minutes is not None and not cls.supports_refresh_state:
@@ -524,7 +526,10 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     if congress is not None and jurisdiction == "us":
         kwargs["congress"] = congress
     if bill and jurisdiction == "us":
-        kwargs["bill_ids"] = list(bill)
+        kwargs["bill_ids"] = [bill_id.strip().lower() for bill_id in bill]
+        for bill_id in kwargs["bill_ids"]:
+            if not re.fullmatch(f"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]*", bill_id):
+                raise click.UsageError(f"--bill {bill_id!r} isn't an id like hr/7024.")
     if since and jurisdiction == "us":
         kwargs["since"] = _parse_since_cursor(since)
         click.echo(f"Refresh since {kwargs['since'].isoformat()}.")
@@ -586,39 +591,58 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
 def _scrape_federal(scraper: FederalScraper) -> None:
     """Scrape, and keep the bills it misses in Supabase for the next run.
 
-    The refresh workflow stops at the first command that fails, so exiting 3 here
-    would lose the bills this run did fetch. sync-supabase does it instead.
+    The refresh workflow stops at the first failed command, which would lose the
+    bills this run did fetch, so sync-supabase reports the misses instead.
     """
     from ._common.supabase_sync import hydrate_refresh_state, push_refresh_state
-    session = scraper.session()
     try:
         hydrate_refresh_state(DEFAULT_DB, "us")
     except Exception as error:
         # A run that misses nothing can do without the list.
         click.echo(f"Couldn't read the bills to retry: {error}", err=True)
-    saved = read_refresh_state("us", session.name, DEFAULT_DB)
-    scraper.pending = saved.pending if saved else []
+    named = bool(scraper.bill_ids)
+    retries = {scraper.session().name: []}
+    if not named and scraper.limit is None:
+        for name, state in refresh_states("us", DEFAULT_DB).items():
+            if state.pending and int(name.removesuffix("th Congress")) <= scraper.congress:
+                retries[name] = state.pending
+    # An equal share each, so that no Congress can keep another's bills waiting.
+    share = MAX_FEDERAL_RETRIES // len(retries)
+    fetched, missed = {}, {}
     try:
-        _echo_scrape_counts(
-            write_streaming("us", session, scraper.bills_iter(), db_path=DEFAULT_DB)
-        )
-    except ScrapeFailed as failure:
-        click.echo(f"Scrape failed: {failure}", err=True)
-        if not scraper.failed:
-            raise SystemExit(1) from None  # No list, so nothing to sync.
-        # Save these before a sync can move the cursor past them. If that fails,
-        # this command fails too and nothing syncs.
-        hydrate_refresh_state(DEFAULT_DB, "us")
-        saved = read_refresh_state("us", session.name, DEFAULT_DB) or RefreshState(feed_cursor="")
-        saved.pending = list(dict.fromkeys([*saved.pending, *scraper.failed]))
-        write_refresh_state("us", session.name, saved, DEFAULT_DB)
-        push_refresh_state(DEFAULT_DB, "us")
+        for name, pending in retries.items():
+            if fetched:  # an earlier Congress: fetch these bills and skip its list
+                scraper.congress = int(name.removesuffix("th Congress"))
+                scraper.bill_ids = pending[:share]
+            scraper.pending = pending[:share]
+            try:
+                bills = scraper.bills_iter()
+                _echo_scrape_counts(write_streaming("us", scraper.session(), bills, DEFAULT_DB))
+            except ScrapeFailed as failure:
+                click.echo(f"Scrape failed: {failure}", err=True)
+                if not scraper.failed:
+                    raise SystemExit(1) from None  # No list, so nothing to sync.
+            fetched[name] = scraper.fetched
+            # A named bill that doesn't exist would stay on the list for good.
+            missed[name] = [b for b, why in scraper.failed.items() if not named or why != NOT_FOUND]
     finally:
         scraper.close()
-    if saved:
+
+    if any(missed.values()):
+        # Save these before a sync can move the cursor past them, or fail here.
+        hydrate_refresh_state(DEFAULT_DB, "us")
+        for name, bills in missed.items():
+            state = read_refresh_state("us", name, DEFAULT_DB) or RefreshState(feed_cursor="")
+            # Bills that failed go last, so that they can't crowd out the others.
+            state.pending = [*(b for b in state.pending if b not in bills), *bills]
+            write_refresh_state("us", name, state, DEFAULT_DB)
+        push_refresh_state(DEFAULT_DB, "us")
+    if named and NOT_FOUND in scraper.failed.values():
+        raise SystemExit(1)
+    for name, state in refresh_states("us", DEFAULT_DB).items():
         # sync-supabase pushes this shorter list once the fetched bills are stored.
-        saved.pending = [b for b in saved.pending if b not in scraper.fetched]
-        write_refresh_state("us", session.name, saved, DEFAULT_DB)
+        state.pending = [b for b in state.pending if b not in fetched.get(name, ())]
+        write_refresh_state("us", name, state, DEFAULT_DB)
 
 
 def _scrape_new_york(scraper: NewYorkScraper) -> None:

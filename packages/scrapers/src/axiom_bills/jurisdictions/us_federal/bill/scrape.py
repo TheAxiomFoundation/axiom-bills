@@ -60,6 +60,7 @@ TYPE_DISPLAY: dict[str, str] = {
 }
 
 ET = ZoneInfo("America/New_York")
+NOT_FOUND = "HTTP 404"  # the reason for a bill Congress.gov doesn't have
 
 
 def _action_text_chamber(text: str) -> Chamber | None:
@@ -150,11 +151,11 @@ class FederalScraper(BillScraper):
 
         Raises ScrapeFailed at the end, naming any bills it couldn't fetch.
         """
+        self.fetched, self.failed = set(), {}
         if self.bill_ids:
-            bill_ids = [bill_id.lower() for bill_id in self.bill_ids]
+            bill_ids = self.bill_ids
         else:
-            # Read the whole list before yielding. It runs newest first, so saving
-            # only its start would move the next run's cursor past the rest.
+            # Read it all first: saving only the newest would move the cursor past the rest.
             bill_ids = [f"{stub['type'].lower()}/{stub['number']}" for stub in self._list_bills()]
             bill_ids += self.pending
 
@@ -167,7 +168,7 @@ class FederalScraper(BillScraper):
             self.fetched.add(bill_id)
             print(f"  [{len(self.fetched)}] {full.number}", file=sys.stderr, flush=True)
             yield full
-            if not self.bill_ids and len(self.fetched) == self.limit:
+            if self.limit is not None and not self.bill_ids and len(self.fetched) >= self.limit:
                 break
 
         if self.failed:
@@ -216,8 +217,11 @@ class FederalScraper(BillScraper):
         chamber = TYPE_CHAMBER[bill_type]
 
         url = f"{API_ROOT}/bill/{self.congress}/{bill_type}/{number}"
-        detail = self.http.get_json(url, params={"api_key": self.api_key, "format": "json"})
-        if "bill" not in detail:  # such as a 404's JSON body
+        response = self.http.get(url, params={"api_key": self.api_key, "format": "json"})
+        if response.status_code == 404:
+            raise ScrapeFailed(NOT_FOUND)
+        detail = response.json()
+        if "bill" not in detail:
             raise ScrapeFailed("no bill in the reply")
         body = detail["bill"]
 
@@ -257,7 +261,9 @@ class FederalScraper(BillScraper):
         payload = self.http.get_json(
             url, params={"api_key": self.api_key, "format": "json", "limit": 250}
         )
-        for action in payload.get("actions", []):
+        if "actions" not in payload:
+            raise ScrapeFailed("no actions in the reply")
+        for action in payload["actions"]:
             text = action.get("text", "").strip()
             if not text:
                 continue
