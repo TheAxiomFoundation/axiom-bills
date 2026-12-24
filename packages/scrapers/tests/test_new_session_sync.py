@@ -319,6 +319,8 @@ def _store(db: str, congress: int, scraped: str) -> None:
         conn.execute(
             "UPDATE bills SET last_scraped_at = ? WHERE session_id ="
             " (SELECT id FROM sessions WHERE name = ?)", (scraped, f"{congress}th Congress"))
+        # The newest bill counts, so leave an older one next to it.
+        conn.execute("UPDATE bills SET last_scraped_at = '2026-11-01 12:00:00' WHERE number = 'S.1'")
         conn.execute("UPDATE scrape_runs SET started_at = ?", (scraped,))
 
 
