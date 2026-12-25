@@ -1,6 +1,7 @@
 """One stored row per bill action: what names it, and what a sync may change."""
 from __future__ import annotations
 
+import json
 import time
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -47,11 +48,18 @@ def bill(*actions: BillAction, number: str = "HB1") -> Bill:
                 title="An Act", source_url=f"https://example.test/{number}", actions=list(actions))
 
 
+def check_bill_batch(batch: list[dict]) -> None:
+    # PostgREST requires uniform keys. Postgres checks NOT NULL before upsert.
+    assert all(row.keys() == batch[0].keys() for row in batch), "mixed columns"
+    assert all(row.get("source_url") is not None for row in batch), "missing source_url"
+
+
 class Remote:
     """The fake Supabase, refreshed as CI does it: an empty SQLite, one scrape, one sync."""
 
     def __init__(self, tables, template, tmp_path, monkeypatch) -> None:
         self.tables, self.template, self.tmp_path = tables, template, tmp_path
+        self.bill_batches: list[list[dict]] = []
         self.writes: list[str] = []
         self.refuse = lambda table, nth: False
         connect_to_fake = supabase_sync._client
@@ -66,11 +74,16 @@ class Remote:
     def _on_request(self, request: httpx.Request) -> None:
         if request.method != "GET":
             table = request.url.path.rsplit("/", 1)[-1]
+            if table == "bills":
+                batch = json.loads(request.content)
+                check_bill_batch(batch)
+                self.bill_batches.append(batch)
             self.writes.append(table)
             if self.refuse(table, self.writes.count(table)):
                 raise RuntimeError(f"refused {table}")
 
     def refresh(self, *bills: Bill, scraped_at: str = "2026-06-01 09:00:00") -> None:
+        self.bill_batches.clear()
         self.writes.clear()
         with TemporaryDirectory(dir=self.tmp_path) as folder:
             db = copyfile(self.template, f"{folder}/runner.sqlite")
@@ -583,3 +596,27 @@ def test_the_earliest_dated_copy_can_be_in_the_middle(remote) -> None:
     remote.refresh(bill(signed(9, undated=True)))
     [row] = remote.tables["bills"].values()
     assert row["current_status_at"] == signed(1).occurred_at.isoformat()
+
+
+@pytest.mark.parametrize(("batch", "error"), [
+    ([{"id": "1", "source_url": "url"}, {"id": "2", "source_url": "url", "title": "Act"}], "mixed columns"),
+    ([{"id": "1"}], "missing source_url"),
+    ([{"id": "1", "source_url": None}], "missing source_url"),
+])
+def test_fake_rejects_invalid_bill_writes(remote, batch, error) -> None:
+    with supabase_sync._client() as client, pytest.raises(AssertionError, match=error):
+        client.post("/bills", params={"on_conflict": "id"}, json=batch)
+
+
+def test_the_last_write_includes_the_source_url(remote) -> None:
+    remote.refresh(bill())
+    assert remote.writes[-1] == "bills"
+    assert remote.bill_batches[-1][0]["source_url"] == bill().source_url
+
+
+def test_new_bills_go_in_a_separate_request(remote) -> None:
+    remote.refresh(bill())
+    remote.refresh(bill(), bill(number="HB2"))
+    first, second, final = remote.bill_batches
+    assert sorted([row["number"] for row in batch] for batch in (first, second)) == [["HB1"], ["HB2"]]
+    assert {row["number"] for row in final} == {"HB1", "HB2"}
