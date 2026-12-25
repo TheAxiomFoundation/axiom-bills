@@ -471,3 +471,57 @@ def test_transition_local_query(monkeypatch):
     assert "other.jurisdiction = r.jurisdiction AND other.id <> r.id" in query
     assert "other.started_at <= r.finished_at" in query
     assert "(other.finished_at IS NULL OR other.finished_at >= r.started_at)" in query
+
+
+@pytest.mark.parametrize("args, expected", [
+    ([], 0), (["--since", "2026-12-30"], 2), (["--bill", "hr/1"], 1),
+])
+def test_transition_cli_cursor(monkeypatch, args, expected):
+    from unittest.mock import Mock
+
+    _on(monkeypatch, datetime(2027, 1, 3, 12, tzinfo=NEW_YORK))
+    monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
+    lookup = Mock(return_value=datetime(2027, 1, 2))
+    monkeypatch.setattr(cli, "last_successful_scrape", lookup)
+    result = CliRunner().invoke(cli.main, ["scrape", "-j", "us", "--dry-run", *args])
+    assert result.exit_code == 0, result.output
+    assert f"Dry run: {expected} bills" in result.output
+    if args:
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with("us", "120th Congress", cli.DEFAULT_DB)
+
+
+@pytest.mark.parametrize("requested, number, date", [
+    ("", 120, AFTER), ("119", 119, BEFORE), ("118", 118, ""),
+])
+def test_transition_workflow(monkeypatch, capsys, requested, number, date):
+    from unittest.mock import MagicMock
+
+    _on(monkeypatch, datetime(2027, 1, 3, 12, tzinfo=NEW_YORK))
+    monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
+    monkeypatch.setenv("REQUESTED_CONGRESS", requested)
+    monkeypatch.setattr(supabase_sync, "_client", MagicMock())
+    assert federal.FederalScraper(congress=number).session().is_current == (number == 120)
+
+    def select(client, table, params):
+        if table == "sessions":
+            return [{"name": name, "id": name[:3], "jurisdiction": "us"}
+                    for name in ("119th Congress", "120th Congress", "118th Congress ")]
+        assert table == "bills"
+        assert params["jurisdiction"] == "eq.us"
+        assert params["session_id"] == f"eq.{number}"
+        assert (params["order"], params["limit"]) == ("last_scraped_at.desc", "1")
+        return [{"last_scraped_at": date}]
+
+    monkeypatch.setattr(supabase_sync, "_select_all", select)
+    steps = {s.get("name"): s.get("run")
+             for s in yaml.safe_load(WORKFLOW.read_text())["jobs"]["refresh"]["steps"]}
+    cursor = steps["Determine federal cursor"]
+    exec(re.search(r"<<'PY'.*?\n(.*?)^PY$", cursor, re.DOTALL | re.MULTILINE)[1], {})
+    assert capsys.readouterr().out.splitlines() == [f"since={date}", f"congress={number}"]
+    refresh = steps["Refresh federal bills"]
+    assert 'congress="${REQUESTED_CONGRESS:-${{ steps.cursor.outputs.congress }}}"' in refresh
+    assert 'scrape_args+=(--congress "$congress")' in refresh
+    assert 'scrape_args+=(--since "${{ steps.cursor.outputs.since }}")' in refresh
+    assert 'axiom-bills scrape "${scrape_args[@]}"' in refresh
