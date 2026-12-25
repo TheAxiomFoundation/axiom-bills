@@ -476,3 +476,30 @@ def test_such_code_after_a_held_header_is_not_an_earlier_title(words):
     text = (_TAX + _references("title", _SSA) + "Section 223(d) (42 U.S.C. 423(d))" + _EDIT
             + "Section 1862(a)" + words + _EDIT + "Section 24(h) of such Code" + _EDIT)
     assert _targets(text) == [("42 USC 423(d)", ""), ("unscoped:1862(a)", _NOT_TAX), ("26 USC 24(h)", "")]
+
+
+@pytest.mark.parametrize("section", ["106", "4973", "4975", "56(g)(4)(B)"])
+def test_such_code_skips_an_intervening_usc_citation(section):
+    # Public Law 108-173, title XII, in miniature.
+    text = (_TAX + "Section 10 (21 U.S.C. 10)" + _EDIT
+            + f"Section {section} of such Code" + _EDIT)
+    assert _targets(text) == [("21 USC 10", ""), (f"26 USC {section}", "")]
+
+
+@pytest.mark.parametrize("words", [
+    # Public Law 109-280, sections 827 and 854, and Public Law 105-33, in miniature.
+    " is amended by striking ``x'' and inserting ``chapter 83 of title 5, United States Code''.\n",
+    _EDIT + "This does not apply to a debt under chapter 37 of title 38, United States Code.\n"])
+def test_such_code_is_not_a_title_named_in_between(words):
+    text = f"Section 105(a) of the {_CODE}" + words + "Section 24(h) of such Code" + _EDIT
+    assert _targets(text) == [("26 USC 105(a)", ""), _FREE]
+
+
+def test_such_code_keeps_the_chain_until_a_code_is_named():
+    text = ("Section 10 (21 U.S.C. 10)" + _EDIT + "Section 11 of such Code" + _EDIT
+            + _TAX + "Section 12 of such title" + _EDIT
+            + "Section 13 of such Code (38 U.S.C. 13)" + _EDIT
+            + "Section 14 of such Act" + _EDIT)
+    assert [b.target for b in parse_bill_amendments(text)] == [
+        "21 USC 10", "21 USC 11", "21 USC 12", "38 USC 13", "unscoped:14",
+    ]
