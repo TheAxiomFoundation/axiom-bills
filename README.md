@@ -186,6 +186,10 @@ step itself goes in batches of 500, so a failure between two batches moves some
 times and not others. The bills left behind are stored in full, but show an old
 time (1970 for a new bill) until they are scraped again.
 
+A federal refresh reads every bill updated since the start of the day, in
+Washington, on which the last one began. Congress.gov's list may give a plain
+day, which can't show whether a bill changed before or after that refresh.
+
 For a Delaware item, the first readable date of `IntroducedDate`, `ActionDate`
 and `Date` wins, on every feed. For a Massachusetts bill with no history, the
 filing takes the date in the bill's detail, then the one in the summary. If a

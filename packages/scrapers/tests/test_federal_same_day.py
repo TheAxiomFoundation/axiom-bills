@@ -1,0 +1,165 @@
+"""Bills that reach the list on the day of an earlier refresh."""
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from axiom_bills import cli
+from axiom_bills.jurisdictions.us_federal.bill import scrape as federal
+
+from .test_federal_failures import NOT_FOUND, FakeCongress, collect, congress  # noqa: F401
+from .test_new_session_sync import NEW_YORK, _on
+
+MINUTE = timedelta(minutes=1)
+REAL_CURRENT_CONGRESS = federal._current_congress
+
+
+def _day(at: datetime, number: int) -> str:
+    return at.astimezone(NEW_YORK).date().isoformat()
+
+
+def _utc_day(at: datetime, number: int) -> str:
+    return at.date().isoformat()
+
+
+def _time(at: datetime, number: int) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _local_time(at: datetime, number: int) -> str:
+    return at.astimezone(NEW_YORK).isoformat()
+
+
+def _mixed(at: datetime, number: int) -> str:
+    return (_day, _time)[number % 2](at, number)
+
+
+def _mixed_utc(at: datetime, number: int) -> str:
+    return (_time, _utc_day)[number % 2](at, number)
+
+
+FORMS = [_day, _utc_day, _time, _local_time, _mixed, _mixed_utc]
+
+
+def _at(day: str, time: str, fold: int = 0) -> datetime:
+    """A time in Washington, in UTC, where two times can be compared across a clock change."""
+    return datetime.fromisoformat(f"{day}T{time}").replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC)
+
+
+def _list(api: FakeCongress, updates: list[datetime], now: datetime, form) -> None:
+    """List the bills updated so far, newest first, bill 1 being the first update."""
+    listed = [(form(at, number), f"hr/{number}")
+              for number, at in enumerate(updates, start=1) if at <= now]
+    listed.sort(reverse=True)
+    api.listed = [bill_id for _, bill_id in listed]
+    api.updated = {bill_id: date for date, bill_id in listed}
+
+
+def _missed(api: FakeCongress, updates: list[datetime], runs: list[datetime], form) -> list[str]:
+    """Refresh at each time, each from the start of the one before, as Supabase stores
+    it. Returns the updates that the next refresh didn't read."""
+    missed = []
+    for earlier, now in zip(runs, runs[1:]):
+        _list(api, updates, now, form)
+        read, message = collect(since=cli._parse_since_cursor(earlier.isoformat()))
+        assert message == ""
+        missed += [f"H.R.{number} at {at:%d %H:%M}Z" for number, at in enumerate(updates, start=1)
+                   if earlier < at <= now and f"H.R.{number}" not in read]
+    return missed
+
+
+SPRING, FALL = "2027-03-14", "2027-11-07"  # 2:00 becomes 3:00, and 2:00 becomes 1:00
+DAYS = {
+    "January 3 before noon": [_at("2027-01-03", time) for time in ("00:20", "08:00", "11:30")],
+    "January 3 after noon": [_at("2027-01-03", time) for time in ("13:00", "16:00", "23:40")],
+    "January 3 around noon": [_at("2027-01-03", time) for time in ("11:00", "11:59", "12:30")],
+    "summer": [_at("2027-07-06", time) for time in ("09:00", "13:00", "21:00")],
+    "clocks go forward": [_at(SPRING, time) for time in ("00:30", "01:45", "03:15")],
+    "clocks go back": [_at(FALL, "00:30"), _at(FALL, "01:45"), _at(FALL, "01:30", fold=1)],
+}
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("runs", DAYS.values(), ids=DAYS)
+def test_three_refreshes_in_a_day_miss_no_bill(congress, runs, form) -> None:  # noqa: F811
+    # Bills arrive before, between and after the three, with a refresh the day before and after.
+    runs = [runs[0] - timedelta(days=1), *runs, runs[-1] + timedelta(days=1)]
+    updates = sorted(at for run in runs for at in (run - 8 * MINUTE, run - MINUTE, run + MINUTE, run + 8 * MINUTE))
+
+    assert _missed(congress, updates, runs, form) == []
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_bill_listed_some_minutes_after_its_time_is_read(congress, form) -> None:  # noqa: F811
+    """Updated at 12:55, and on the list only after the 13:00 refresh had read it."""
+    _list(congress, [_at("2027-01-03", "12:55")], _at("2027-01-03", "16:00"), form)
+
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.1"], "")
+
+
+@pytest.mark.parametrize("form", [_day, _utc_day, _time, _local_time])
+def test_an_earlier_day_still_ends_the_list(congress, form) -> None:  # noqa: F811
+    """At 16:00 from 13:00: the day's two bills, and not the one from noon the day before."""
+    updates = [_at("2027-01-02", "12:00"), _at("2027-01-03", "09:00"), _at("2027-01-03", "15:00")]
+    _list(congress, updates, _at("2027-01-03", "16:00"), form)
+
+    assert sorted(collect(since=datetime(2027, 1, 3, 13))[0]) == ["H.R.2", "H.R.3"]
+
+
+def test_a_time_from_the_evening_before_does_not_hide_a_plain_day(congress) -> None:  # noqa: F811
+    """hr/1 was updated at 21:00 on January 2, when it was January 3 in UTC."""
+    congress.listed = ["hr/1", "hr/2", "hr/3"]
+    congress.updated = {"hr/1": "2027-01-03T02:00:00Z", "hr/2": "2027-01-03", "hr/3": "2027-01-02T23:00:00Z"}
+
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.1", "H.R.2"], "")
+
+
+def test_the_new_congress_keeps_the_bills_of_its_first_day(congress, monkeypatch) -> None:  # noqa: F811
+    """The first refresh after noon on January 3 has no date. The next two have one."""
+    monkeypatch.setattr(federal, "_current_congress", REAL_CURRENT_CONGRESS)
+    updates = [_at("2027-01-03", time) for time in ("10:00", "12:10", "14:00", "18:00")]
+    since, read = None, []
+    for time in ("12:30", "16:00", "20:00"):
+        now = _at("2027-01-03", time)
+        _on(monkeypatch, now)
+        _list(congress, updates, now, _day)
+        congress.requested.clear()
+        read.append(sorted(collect(since=since)[0]))
+        assert {path.split("/")[0] for path in congress.requested} == {"120"}
+        since = cli._parse_since_cursor(now.isoformat())
+
+    assert read == [["H.R.1", "H.R.2"], ["H.R.1", "H.R.2", "H.R.3"], ["H.R.1", "H.R.2", "H.R.3", "H.R.4"]]
+
+
+def test_bills_read_again_do_not_keep_others_from_a_retry(congress, monkeypatch) -> None:  # noqa: F811
+    """Two retries fit in a run. hr/1 and hr/2 fail all day and stay on the day's list."""
+    monkeypatch.setattr(federal, "MAX_RETRIES", 2)
+    congress.listed = ["hr/4", "hr/3", "hr/2", "hr/1"]
+    congress.updated = {**dict.fromkeys(congress.listed, "2027-01-03"), "hr/4": "2027-01-04"}
+    congress.broken = {"hr/1": NOT_FOUND, "hr/2": NOT_FOUND}
+
+    def refresh(*pending: str) -> tuple[list[str], list[str]]:
+        congress.requested.clear()
+        scraper, saved = federal.FederalScraper(since=datetime(2027, 1, 3, 13)), []
+        scraper.pending, scraper.save_misses = list(pending), saved.extend
+        list(scraper.bills_iter())
+        return [path[4:] for path in congress.requested if path.count("/") == 2], saved
+
+    # s/9 has waited longest, and isn't on the list. What wasn't tried is saved first.
+    assert refresh("s/9", "hr/1", "hr/2") == (["hr/4", "hr/3", "s/9", "hr/1"], ["hr/2", "hr/1"])
+    # hr/4 has certainly changed since the last refresh, so it still goes first.
+    assert refresh("s/9", "hr/1", "hr/4") == (["hr/3", "hr/2", "hr/4", "s/9"], ["hr/1", "hr/2"])
+
+
+@pytest.mark.parametrize("form", [_day, _time, _mixed])
+def test_what_a_day_of_refreshes_reads(congress, form) -> None:  # noqa: F811
+    """A refresh each hour with ten updates before each: 10 bills at first, 240 at last."""
+    runs = [_at("2027-01-12", "00:30") + timedelta(hours=hour) for hour in range(25)]
+    updates = [run + 6 * MINUTE * n - MINUTE for run in runs for n in range(1, 11)]
+    read = []
+    for earlier, now in zip(runs, runs[1:]):
+        _list(congress, updates, now, form)
+        read.append(len(collect(since=cli._parse_since_cursor(earlier.isoformat()))[0]))
+
+    assert read == [10 * hour for hour in range(1, 25)]

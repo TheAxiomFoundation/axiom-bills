@@ -148,7 +148,7 @@ def test_a_retry_does_not_move_the_date(congress, remote, refresh, monkeypatch) 
     refresh()
     assert asked[0] < remote.date[0] < asked[1]
     # s/2 changes after that run read the list, but before it stored hr/2.
-    congress.updated = {"s/2": remote.date[0], "s/1": asked[0]}
+    congress.updated = {"s/2": remote.date[0], "s/1": "2020-01-01"}
     congress.listed = ["s/2", "s/1"]
     assert refresh() == (0, 0)
     assert remote.bills == ["119 H.R.2", "119 S.2"]

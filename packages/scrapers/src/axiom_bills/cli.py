@@ -497,7 +497,8 @@ def list_jurisdictions() -> None:
                    "'hr/7024' (repeatable). When set, skips the "
                    "recent-updates listing.")
 @click.option("--since", default=None,
-              help="Federal-only: only scrape bills updated at or after this ISO timestamp.")
+              help="Federal-only: only scrape bills updated on or after the day of this ISO "
+                   "timestamp, in Washington.")
 @click.option("--dry-run", is_flag=True,
               help="Scrape but do not write to Postgres.")
 @click.option("--time-budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None,

@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -126,9 +126,12 @@ class FederalScraper(BillScraper):
         # tax bill into the index.
         self.bill_ids = bill_ids
         # When set, stop paginating once Congress.gov returns a bill whose
-        # updateDate is older than this cursor. Skips the bulk of the
+        # updateDate is before the day of this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
+        # Bills listed with a time before the cursor, or only its day. An earlier
+        # run may have read them as they are now.
+        self.maybe_unchanged: set[str] = set()
         self.pending: list[str] = []  # bills earlier runs missed, longest wait first
         # Remembers the bills this run misses. Without it, the first one ends the run.
         self.save_misses: Callable[[list[str]], None] | None = None
@@ -172,9 +175,12 @@ class FederalScraper(BillScraper):
 
         relisted: list[str] = []
         if self.pending:
-            # Missed bills come last. Those the list has again have changed, so they go first.
-            relisted = list(dict.fromkeys(b for b in bill_ids if b in self.pending))
-            bill_ids = [b for b in bill_ids if b not in self.pending] + relisted + self.pending
+            # Missed bills come last. Those that have changed go first. One that may not have
+            # is listed all day, so it waits its turn.
+            listed = dict.fromkeys(b for b in bill_ids if b in self.pending)
+            changed = [b for b in listed if b not in self.maybe_unchanged]
+            bill_ids = [b for b in bill_ids if b not in self.pending] + changed + self.pending
+            relisted = changed + [b for b in self.pending if b in listed and b not in changed]
 
         count, retries, seen, missed = 0, 0, set(), []
         for bill_id in bill_ids:
@@ -204,7 +210,7 @@ class FederalScraper(BillScraper):
                 return
 
         if self.save_misses:
-            # A bill listed again but not tried has a new update to miss. In this order,
+            # A bill listed again but not tried may have a new update to miss. In this order,
             # those that failed again are retried last.
             self.save_misses([*(b for b in relisted if b not in seen), *missed])
 
@@ -227,15 +233,21 @@ class FederalScraper(BillScraper):
         for place, stub in self._list_bills():
             if not (isinstance(stub, dict) and stub.get("type") and stub.get("number")):
                 raise ScrapeFailed(f"The bill list has no bill type or number at {place}")
-            yield f"{stub['type']}/{stub['number']}".lower()
+            bill_id = f"{stub['type']}/{stub['number']}".lower()
+            updated = stub.get("updateDate")
+            if self.since is not None and updated and _parse_update_date(updated) < self.since:
+                self.maybe_unchanged.add(bill_id)
+            yield bill_id
 
     def _list_bills(self):
         """Paginate the recent-bills endpoint for the active Congress.
 
         Sorted by updateDate desc. If a `since` cursor is set, stop the
-        moment we see a bill older than it — that's the rest of the
+        moment we see a bill from before its day — that's the rest of the
         Congress, unchanged since our last successful refresh, and not
-        worth touching.
+        worth touching. The cursor's own day is read again in full: the list
+        may give only a day, which doesn't tell a bill the last refresh read
+        from one that came after it.
         """
         offset = 0
         page_size = 250
@@ -253,7 +265,7 @@ class FederalScraper(BillScraper):
             for position, stub in enumerate(stubs, start=1):
                 if self.since is not None and isinstance(stub, dict):
                     upd = stub.get("updateDate")
-                    if upd and _parse_update_date(upd) < self.since:
+                    if upd and _update_day(upd) < self.since.date():
                         return
                 yield f"page {offset // page_size + 1}, position {position}", stub
             offset += page_size
@@ -413,6 +425,15 @@ def _parse_update_date(s: str) -> datetime:
     if dt.tzinfo is not None:
         dt = dt.astimezone(ET).replace(tzinfo=None)
     return dt
+
+
+def _update_day(s: str) -> date:
+    """The day of an updateDate, as written.
+
+    2027-01-03T02:00:00Z is still January 2 in Washington, but the list can have
+    a plain 2027-01-03 after it.
+    """
+    return datetime.fromisoformat(s).date()
 
 
 def _current_congress() -> int:
