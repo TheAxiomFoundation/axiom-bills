@@ -591,7 +591,7 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
     """Give the scraper the bills to retry, the date to read on from and a place for
     its own misses. Returns the time in Supabase, or None if it can't hold misses."""
     from ._common import supabase_sync as remote
-    from .jurisdictions.us_federal.bill.scrape import _current_congress
+    from .jurisdictions.us_federal.bill.scrape import _current_congress, _ordinal
     if not remote.SUPABASE_KEY:
         return None
     name = scraper.session().name
@@ -606,20 +606,19 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
                     client, "refresh_state", {
                         "select": "session_name,feed_cursor", "jurisdiction": "eq.us"})}
                 clock = remote._select_all(client, "rpc/federal_clock", {"select": "began_at"})
-                if undated := {name, f"{_current_congress()}th Congress"} - dates.keys():
-                    # Until a date is stored, a refresh starts at the newest last_scraped_at.
-                    # Every sync moves that for all Congresses, whatever its run left unread.
+                if undated := {name, f"{_ordinal(_current_congress())} Congress"} - dates.keys():
+                    # Until a date is stored, a refresh starts at its Congress's newest
+                    # last_scraped_at. Every sync moves that, whatever its run left unread.
                     # So a run of any kind stores it first, for its own and the current one.
-                    newest = [_parse_since_cursor(row["last_scraped_at"])
-                              for row in remote._select_all(client, "bills", {
-                                  "select": "last_scraped_at", "jurisdiction": "eq.us",
-                                  "order": "last_scraped_at.desc", "limit": "1"})]
+                    # A Congress without stored bills has to be read from its beginning.
                     own = [scraper.since] if whole_list and scraper.since else []
                     for session in undated:
-                        if starts := newest + (own if session == name else []):
-                            dates[session] = min(starts).replace(
-                                tzinfo=ZoneInfo("America/New_York")).isoformat()
-                    _store_federal_dates(client, {s: dates[s] for s in undated & dates.keys()})
+                        newest = remote.newest_federal_scrape(session)
+                        starts = [_parse_since_cursor(newest)] if newest else []
+                        starts += own if session == name else []
+                        dates[session] = min(starts, default=datetime(1970, 1, 1)).replace(
+                            tzinfo=ZoneInfo("America/New_York")).isoformat()
+                    _store_federal_dates(client, {s: dates[s] for s in undated})
             break
         except Exception as error:
             if remote._names_a_missing_table(str(error)):
