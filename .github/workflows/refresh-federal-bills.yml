@@ -43,9 +43,10 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     # Cap runtime so a wedged run can't hold the (cancel-in-progress: false)
-    # queue for hours. Incremental hourly refreshes finish in minutes; a
-    # manual full_refresh scrapes the whole Congress and gets 5 hours.
-    timeout-minutes: ${{ inputs.full_refresh == 'true' && 300 || 60 }}
+    # queue for hours. An ordinary refresh finishes in minutes. full_refresh
+    # scrapes the whole Congress, and since= catches up after a very busy day:
+    # both get 5 hours.
+    timeout-minutes: ${{ (inputs.full_refresh == 'true' || inputs.since) && 300 || 60 }}
     env:
       CONGRESS_API_KEY: ${{ secrets.CONGRESS_API_KEY }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -154,7 +155,7 @@ jobs:
           uv run --project packages/scrapers axiom-bills index-encodings --repo "$RULESPEC_US_ROOT" --repo-name rulespec-us
           # Non-fatal: a graph failure (e.g. a rulespec layout change at
           # unpinned HEAD) keeps the previous snapshot; it must not
-          # discard the hour's scrape before sync-supabase runs.
+          # discard this run's scrape before sync-supabase runs.
           uv run --project packages/scrapers axiom-bills precompute-graph --repo "$RULESPEC_US_ROOT" --repo-name rulespec-us \
             || echo "::warning::precompute-graph failed - keeping the previous graph snapshot."
           if [[ "$FETCH_TEXTS" != "false" ]]; then
@@ -191,10 +192,10 @@ jobs:
               uv run --project packages/scrapers axiom-bills propose-llm-variants --jurisdiction us --limit "$LLM_VARIANT_LIMIT"
               # Reuse reconciliation verdicts already in Supabase whose
               # section fingerprints are unchanged — the fresh SQLite
-              # would otherwise re-analyze the same sections hourly.
+              # would otherwise re-analyze the same sections each run.
               # Both reconciliation steps are non-fatal: a transient
               # Supabase/Anthropic failure must not throw away the
-              # bills/texts/diffs/variants computed this hour.
+              # bills/texts/diffs/variants computed in this run.
               uv run --project packages/scrapers axiom-bills hydrate-reconciliations \
                 || echo "::warning::hydrate-reconciliations failed - reconcile may re-analyze cached sections."
               # Capped agentic bill↔encoding reconciliation pass:

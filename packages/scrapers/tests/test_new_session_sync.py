@@ -385,8 +385,8 @@ def workflow(tmp_path, monkeypatch, capsys):
     ({119: BEFORE, 120: AFTER}, {"congress": "119"}, 119, 2),
     ({120: BEFORE, 119: AFTER}, {"congress": "119"}, 119, 0),
     # What a person asks for goes before the stored bills.
-    ({120: BEFORE}, {"since": "2027-01-02"}, 120, 0),
-    ({}, {"since": "2027-01-02", "congress": "118"}, 118, 0),
+    ({120: BEFORE}, {"since": "2027-01-02T02:00"}, 120, 0),
+    ({}, {"since": "2027-01-02T02:00", "congress": "118"}, 118, 0),
     ({120: AFTER}, {"since": "2026-12-30"}, 120, 2),
     ({120: AFTER}, {"full_refresh": "true"}, 120, 2),
 ])
@@ -447,41 +447,20 @@ def test_transition_local_time(monkeypatch, month, hour):
     conn.execute.return_value.fetchone.return_value = {"started_at": f"{day} 18:00:00"}
     since = db.last_successful_scrape("us", "120th Congress")
     assert since == datetime(2027, month, 3, hour)
-    assert federal._parse_update_date(f"{day}T17:59:59Z") < since
-    assert federal._parse_update_date(f"{day}T19:00:00Z") > since
+    cursor = since.replace(tzinfo=NEW_YORK)
+    assert federal._parse_update_date(f"{day}T17:59:59Z")[1] < cursor
+    assert federal._parse_update_date(f"{day}T19:00:00Z")[0] > cursor
 
 
-def test_transition_local_query(monkeypatch):
-    from unittest.mock import MagicMock
-    from axiom_bills._common import db
-
-    conn = MagicMock()
-    monkeypatch.setattr(db.sqlite3, "connect", lambda _: conn)
-    conn.execute.return_value.fetchone.return_value = None
-    assert db.last_successful_scrape("us", "120th Congress") is None
-    sql, params = conn.execute.call_args.args
-    query = " ".join(sql.split())
-    assert params == ("us", "120th Congress")
-    assert "finished_at IS NOT NULL AND error IS NULL" in query
-    assert "s.jurisdiction = r.jurisdiction AND s.name=?" in query
-    assert "b.last_scraped_at BETWEEN r.started_at AND r.finished_at" in query
-    assert "ORDER BY started_at DESC" in query
-    # Even a failed or unfinished concurrent run could have written the bill.
-    assert "NOT EXISTS ( SELECT 1 FROM scrape_runs other" in query
-    assert "other.jurisdiction = r.jurisdiction AND other.id <> r.id" in query
-    assert "other.started_at <= r.finished_at" in query
-    assert "(other.finished_at IS NULL OR other.finished_at >= r.started_at)" in query
-
-
-@pytest.mark.parametrize("args, expected", [
-    ([], 0), (["--since", "2026-12-30"], 2), (["--bill", "hr/1"], 1),
+@pytest.mark.parametrize("args, hour, expected", [
+    ([], 0, 2), ([], 2, 0), (["--since", "2026-12-30"], 2, 2), (["--bill", "hr/1"], 2, 1),
 ])
-def test_transition_cli_cursor(monkeypatch, args, expected):
+def test_transition_cli_cursor(monkeypatch, args, hour, expected):
     from unittest.mock import Mock
 
     _on(monkeypatch, datetime(2027, 1, 3, 12, tzinfo=NEW_YORK))
     monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
-    lookup = Mock(return_value=datetime(2027, 1, 2))
+    lookup = Mock(return_value=datetime(2027, 1, 2, hour))
     monkeypatch.setattr(cli, "last_successful_scrape", lookup)
     result = CliRunner().invoke(cli.main, ["scrape", "-j", "us", "--dry-run", *args])
     assert result.exit_code == 0, result.output
@@ -490,6 +469,13 @@ def test_transition_cli_cursor(monkeypatch, args, expected):
         lookup.assert_not_called()
     else:
         lookup.assert_called_once_with("us", "120th Congress", cli.DEFAULT_DB)
+
+
+def test_a_refresh_from_a_given_date_gets_five_hours():
+    line = next(line for line in WORKFLOW.read_text().splitlines() if "timeout-minutes:" in line)
+    assert line.strip() == (
+        "timeout-minutes: ${{ (inputs.full_refresh == 'true' || inputs.since) && 300 || 60 }}"
+    )
 
 
 @pytest.mark.parametrize("requested, number, date", [

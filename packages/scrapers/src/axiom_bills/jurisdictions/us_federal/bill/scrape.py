@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime, time as day_time, timedelta, timezone
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -66,6 +66,11 @@ ET = ZoneInfo("America/New_York")
 # job's hour. A full refresh has five hours and tries them all.
 MAX_RETRIES = 200
 RETRY_MINUTES = 20
+# After a long list they get this long all the same, or a busy day would stop them.
+LEAST_RETRY_MINUTES = 5
+# How far before the cursor to read bills listed with a time. Some reach the list late,
+# and when the clocks go back, an update after the cursor can show an hour before it.
+LIST_OVERLAP = timedelta(hours=2)
 BILL_ID = re.compile(rf"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]{{0,4}}")
 
 
@@ -125,10 +130,10 @@ class FederalScraper(BillScraper):
         # "hr/7024". Useful for targeted backfills like pulling a known
         # tax bill into the index.
         self.bill_ids = bill_ids
-        # When set, stop paginating once Congress.gov returns a bill whose
-        # updateDate is older than this cursor. Skips the bulk of the
-        # 6500+-bill Congress on routine refresh runs.
         self.since = since
+        # Bills whose listed date doesn't show that they changed after the cursor. An
+        # earlier run may have read them as they are now.
+        self.maybe_unchanged: set[str] = set()
         self.pending: list[str] = []  # bills earlier runs missed, longest wait first
         # Remembers the bills this run misses. Without it, the first one ends the run.
         self.save_misses: Callable[[list[str]], None] | None = None
@@ -172,16 +177,24 @@ class FederalScraper(BillScraper):
 
         relisted: list[str] = []
         if self.pending:
-            # Missed bills come last. Those the list has again have changed, so they go first.
-            relisted = list(dict.fromkeys(b for b in bill_ids if b in self.pending))
-            bill_ids = [b for b in bill_ids if b not in self.pending] + relisted + self.pending
+            # Both Congress spellings can supply the same miss. Keep its oldest place.
+            self.pending = list(dict.fromkeys(self.pending))
+            # Missed bills come last. Those that have changed go first. One that may not have
+            # is listed all day, so it waits its turn.
+            listed = dict.fromkeys(b for b in bill_ids if b in self.pending)
+            changed = [b for b in listed if b not in self.maybe_unchanged]
+            bill_ids = [b for b in bill_ids if b not in self.pending] + changed + self.pending
+            relisted = changed + [b for b in self.pending if b in listed and b not in changed]
 
-        count, retries, seen, missed = 0, 0, set(), []
+        count, retries, seen, missed, retry_until = 0, 0, set(), [], 0.0
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
             if self.since is not None and bill_id in self.pending:
-                if retries >= MAX_RETRIES or time.monotonic() - started >= RETRY_MINUTES * 60:
+                now = time.monotonic()
+                if not retries:
+                    retry_until = max(started + RETRY_MINUTES * 60, now + LEAST_RETRY_MINUTES * 60)
+                if retries >= MAX_RETRIES or now >= retry_until:
                     break
                 retries += 1
             seen.add(bill_id)
@@ -204,7 +217,7 @@ class FederalScraper(BillScraper):
                 return
 
         if self.save_misses:
-            # A bill listed again but not tried has a new update to miss. In this order,
+            # A bill listed again but not tried may have a new update to miss. In this order,
             # those that failed again are retried last.
             self.save_misses([*(b for b in relisted if b not in seen), *missed])
 
@@ -224,19 +237,19 @@ class FederalScraper(BillScraper):
         return payload if isinstance(payload, dict) else {}
 
     def _list_bill_ids(self) -> Iterator[str]:
-        for place, stub in self._list_bills():
+        for place, stub, uncertain in self._list_bills():
             if not (isinstance(stub, dict) and stub.get("type") and stub.get("number")):
                 raise ScrapeFailed(f"The bill list has no bill type or number at {place}")
-            yield f"{stub['type']}/{stub['number']}".lower()
+            bill_id = f"{stub['type']}/{stub['number']}".lower()
+            if uncertain:
+                self.maybe_unchanged.add(bill_id)
+            yield bill_id
 
     def _list_bills(self):
-        """Paginate the recent-bills endpoint for the active Congress.
-
-        Sorted by updateDate desc. If a `since` cursor is set, stop the
-        moment we see a bill older than it — that's the rest of the
-        Congress, unchanged since our last successful refresh, and not
-        worth touching.
-        """
+        """Filter each page by elapsed time before deciding whether to request another."""
+        cursor = self.since.replace(tzinfo=ET, fold=0).astimezone(UTC) if self.since else None
+        past_window = False
+        out_of_order = False
         offset = 0
         page_size = 250
         while True:
@@ -251,11 +264,22 @@ class FederalScraper(BillScraper):
             if not stubs:
                 return
             for position, stub in enumerate(stubs, start=1):
-                if self.since is not None and isinstance(stub, dict):
-                    upd = stub.get("updateDate")
-                    if upd and _parse_update_date(upd) < self.since:
-                        return
-                yield f"page {offset // page_size + 1}, position {position}", stub
+                updated = stub.get("updateDate") if isinstance(stub, dict) else None
+                uncertain = False
+                if cursor and updated:
+                    earliest, latest = _parse_update_date(updated)
+                    age = cursor - latest
+                    if age > LIST_OVERLAP:
+                        if _past_list_window(cursor, latest):
+                            past_window = True
+                        continue
+                    uncertain = earliest <= cursor
+                if past_window:
+                    # A newer entry followed the cutoff. Don't trust later pages to be sorted.
+                    out_of_order = True
+                yield f"page {offset // page_size + 1}, position {position}", stub, uncertain
+            if past_window and not out_of_order:
+                return
             offset += page_size
             if self.limit is not None and offset >= self.limit:
                 return
@@ -399,20 +423,29 @@ def _url_slug(bill_type: str) -> str:
     }.get(bill_type, bill_type)
 
 
-def _parse_update_date(s: str) -> datetime:
-    """Congress.gov's updateDate is sometimes 'YYYY-MM-DD', sometimes ISO.
+def _past_list_window(cursor: datetime, latest: datetime) -> bool:
+    """Leave a day of slack, even if the list mixes times and plain days."""
+    if cursor - latest <= LIST_OVERLAP + timedelta(days=1):
+        return False
+    # A lower written time can have a -12 offset, or be a whole Washington day.
+    # Either can still qualify after an early +14 timestamp.
+    west = latest.replace(tzinfo=timezone(timedelta(hours=-12)))
+    day = max(latest.date(), latest.astimezone(UTC).date())
+    day_end = datetime.combine(day, day_time.max, tzinfo=ET)
+    return cursor - max(west, day_end) > LIST_OVERLAP
 
-    Returns a naive datetime in local time so it can be compared directly
-    against the naive `started_at` we read out of SQLite (those rows are
-    written by datetime('now') and stored without tz).
-    """
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        dt = datetime.fromisoformat(s + "T00:00:00")
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(ET).replace(tzinfo=None)
-    return dt
+
+def _parse_update_date(s: str) -> tuple[datetime, datetime]:
+    """Earliest and latest possible instants. Midnight may stand for a whole Washington day."""
+    written = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if written.time() == day_time.min:
+        start = written.replace(tzinfo=ET)
+        return start, datetime.combine(start.date(), day_time.max, tzinfo=ET)
+    if written.tzinfo:
+        return written, written
+    # An hour comes twice in November, and a time without an offset can mean either.
+    both = [written.replace(tzinfo=ET, fold=fold).astimezone(UTC) for fold in (0, 1)]
+    return min(both), max(both)
 
 
 def _current_congress() -> int:

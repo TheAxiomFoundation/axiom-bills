@@ -148,7 +148,7 @@ def test_a_retry_does_not_move_the_date(congress, remote, refresh, monkeypatch) 
     refresh()
     assert asked[0] < remote.date[0] < asked[1]
     # s/2 changes after that run read the list, but before it stored hr/2.
-    congress.updated = {"s/2": remote.date[0], "s/1": asked[0]}
+    congress.updated = {"s/2": remote.date[0], "s/1": "2020-01-01"}
     congress.listed = ["s/2", "s/1"]
     assert refresh() == (0, 0)
     assert remote.bills == ["119 H.R.2", "119 S.2"]
@@ -536,3 +536,28 @@ def test_transition_marker_does_not_rename_session(retry_service):
     retry_service.select.return_value = []
     assert cli._settle_federal_misses() == []
     retry_service.store.assert_called_once_with(retry_service, {"102nd Congress": BEFORE})
+
+
+def test_transition_duplicate_misses(retry_service, monkeypatch):
+    monkeypatch.setattr(federal, "MAX_RETRIES", 1)
+    retry_service.congress.listed = ["hr/1"]
+    retry_service.congress.updated = {"hr/1": "2027-01-03"}
+    rows = [{"session_name": name + " Congress", "bill_id": bill}
+            for name, bill in [("102th", "s/1"), ("102nd", "hr/1"), ("102th", "hr/1")]]
+
+    def select(client, table, query):
+        if table == "federal_misses":
+            assert query["order"] == "failed_at.asc,bill_id.asc"
+            assert query["session_name"] == "in.(102nd Congress,102th Congress)"
+            return rows
+        if table == "refresh_state":
+            return [{"session_name": "102nd Congress", "feed_cursor": "2027-01-03T13:00"}]
+        return [{"began_at": BEFORE}]
+
+    retry_service.select.side_effect = select
+    saved = []
+    monkeypatch.setattr(supabase_sync, "_upsert", lambda client, table, rows, **kw: saved.extend(rows))
+    scraper = federal.FederalScraper(congress=102, since=datetime(2027, 1, 3, 13))
+    cli._take_up_federal_misses(scraper)
+    assert [b.number for b in scraper.bills_iter()] == ["S.1"]
+    assert saved == [{"session_name": "102nd Congress", "bill_id": "hr/1"}]
