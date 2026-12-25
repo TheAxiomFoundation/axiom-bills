@@ -471,6 +471,13 @@ def test_transition_cli_cursor(monkeypatch, args, hour, expected):
         lookup.assert_called_once_with("us", "120th Congress", cli.DEFAULT_DB)
 
 
+def test_a_refresh_from_a_given_date_gets_five_hours():
+    line = next(line for line in WORKFLOW.read_text().splitlines() if "timeout-minutes:" in line)
+    assert line.strip() == (
+        "timeout-minutes: ${{ (inputs.full_refresh == 'true' || inputs.since) && 300 || 60 }}"
+    )
+
+
 @pytest.mark.parametrize("requested, number, date", [
     ("", 120, AFTER), ("119", 119, BEFORE), ("118", 118, ""),
 ])

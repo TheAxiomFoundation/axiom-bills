@@ -163,17 +163,18 @@ def test_bills_read_again_do_not_keep_others_from_a_retry(congress, monkeypatch)
 
 @pytest.mark.parametrize("form", [_day, _time, _mixed])
 def test_what_a_day_of_refreshes_reads(congress, form) -> None:  # noqa: F811
-    """A refresh each hour with ten updates before each. Plain days are read again all
-    day, and times only for two hours."""
-    runs = [_at("2027-01-12", "00:30") + timedelta(hours=hour) for hour in range(25)]
+    """A refresh each hour with ten updates before each, after a day like it. Plain days
+    are read again all day, the day before until 2:00, and times only for two hours."""
+    runs = [_at("2027-01-10", "23:30") + timedelta(hours=hour) for hour in range(50)]
     updates = [run + 6 * MINUTE * n - MINUTE for run in runs for n in range(1, 11)]
     read = []
     for earlier, now in zip(runs, runs[1:]):
         _list(congress, updates, now, form)
         read.append(len(collect(since=cli._parse_since_cursor(earlier.isoformat()))[0]))
 
-    plain, times = [10 * hour for hour in range(1, 25)], [10, 20, *[30] * 22]
-    assert read == {_day: plain, _time: times, _mixed: [(p + t) // 2 for p, t in zip(plain, times)]}[form]
+    plain, times = [255, 265, *range(35, 246, 10)], [30] * 24
+    mixed = [(p + t + 1) // 2 for p, t in zip(plain, times)]
+    assert read[25:] == {_day: plain, _time: times, _mixed: mixed}[form]
 
 
 @pytest.mark.parametrize(("minutes_a_bill", "retried"), [(1, 9), (30, 1)])
@@ -208,6 +209,12 @@ def test_a_long_day_still_leaves_time_for_retries(congress, monkeypatch, minutes
     ("2027-01-03T00:00", "2027-01-03T00:00Z", True, True),
     ("2027-01-03T13:00", "2027-01-03T00:00:00.001", False, False),
     ("2027-12-31T00:00", "2027-12-30T22:00", True, True),
+    # The second 1:45 of that night is an hour and 45 minutes before the cursor.
+    ("2027-11-07T03:30", "2027-11-07T01:45", True, True),
+    ("2027-11-07T03:30", "2027-11-07T01:29:59", False, False),
+    # It may have been the first 1:45, before this cursor.
+    ("2027-11-07T01:50", "2027-11-07T01:45", True, True),
+    ("2027-01-03T13:00", "2027-01-04Z", True, False),
 ])
 def test_refresh_window(congress, cursor, updated, read, uncertain):  # noqa: F811
     congress.listed = ["hr/1"]
@@ -285,3 +292,26 @@ def test_plain_day_on_next_page_after_eastern_offset(congress):  # noqa: F811
     congress.listed = ["hr/1"] * 250 + ["hr/2"]
     congress.updated = {"hr/1": "2027-01-03T01:00+14:00", "hr/2": "2027-01-03"}
     assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2"], "")
+
+
+def test_plain_day_on_next_page_after_an_evening_in_washington(congress):  # noqa: F811
+    # A list sorted by the instant puts a plain day at midnight UTC.
+    congress.listed = ["hr/1"] * 250 + ["hr/2"]
+    congress.updated = {"hr/1": "2027-01-02T20:30:00-05:00", "hr/2": "2027-01-03"}
+    assert collect(since=datetime(2027, 1, 3, 22, 45)) == (["H.R.2"], "")
+
+
+@pytest.mark.parametrize("day", ["2027-01-11", "2027-01-11T00:00:00Z"])
+def test_a_plain_day_below_an_older_time_opens_no_further_pages(congress, day):  # noqa: F811
+    congress.listed = ["hr/1"] * 249 + ["hr/2", "hr/3"]
+    congress.updated = {"hr/1": "2027-01-11T05:00:00Z", "hr/2": day, "hr/3": "2027-01-10"}
+    assert collect(since=datetime(2027, 1, 12, 13)) == ([], "")
+    assert congress.requested == ["119/"]
+
+
+def test_a_miss_given_twice_keeps_its_oldest_place(congress, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(federal, "MAX_RETRIES", 1)
+    congress.listed = []
+    scraper = federal.FederalScraper(since=datetime(2027, 1, 3, 13))
+    scraper.pending = ["hr/1", "s/1", "hr/1"]
+    assert [b.number for b in scraper.bills_iter()] == ["H.R.1"]

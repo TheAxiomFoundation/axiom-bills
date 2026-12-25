@@ -272,8 +272,6 @@ class FederalScraper(BillScraper):
                     if age > LIST_OVERLAP:
                         if _past_list_window(cursor, latest):
                             past_window = True
-                        elif past_window:
-                            out_of_order = True
                         continue
                     uncertain = earliest <= cursor
                 if past_window:
@@ -432,18 +430,22 @@ def _past_list_window(cursor: datetime, latest: datetime) -> bool:
     # A lower written time can have a -12 offset, or be a whole Washington day.
     # Either can still qualify after an early +14 timestamp.
     west = latest.replace(tzinfo=timezone(timedelta(hours=-12)))
-    day_end = datetime.combine(latest.date(), day_time.max, tzinfo=ET)
+    day = max(latest.date(), latest.astimezone(UTC).date())
+    day_end = datetime.combine(day, day_time.max, tzinfo=ET)
     return cursor - max(west, day_end) > LIST_OVERLAP
 
 
 def _parse_update_date(s: str) -> tuple[datetime, datetime]:
     """Earliest and latest possible instants. Midnight may stand for a whole Washington day."""
-    written = datetime.fromisoformat(s)
+    written = datetime.fromisoformat(s.replace("Z", "+00:00"))
     if written.time() == day_time.min:
         start = written.replace(tzinfo=ET)
         return start, datetime.combine(start.date(), day_time.max, tzinfo=ET)
-    at = written if written.tzinfo else written.replace(tzinfo=ET)
-    return at, at
+    if written.tzinfo:
+        return written, written
+    # An hour comes twice in November, and a time without an offset can mean either.
+    both = [written.replace(tzinfo=ET, fold=fold).astimezone(UTC) for fold in (0, 1)]
+    return min(both), max(both)
 
 
 def _current_congress() -> int:

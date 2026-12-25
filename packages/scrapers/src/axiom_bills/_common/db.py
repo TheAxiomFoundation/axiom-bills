@@ -194,7 +194,7 @@ def last_successful_scrape(jurisdiction: str, session_name: str,
     later one.
 
     Used as the since-cursor by the federal scraper so we stop paginating
-    once Congress.gov returns bills older than our last touch.
+    once Congress.gov returns bills from more than a day before our last touch.
     """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -221,7 +221,7 @@ def last_successful_scrape(jurisdiction: str, session_name: str,
         conn.close()
     if not row:
         return None
-    # SQLite datetime('now') is UTC. The scraper compares Eastern wall times.
+    # SQLite datetime('now') is UTC. The scraper takes a cursor as Washington time.
     started = datetime.fromisoformat(row["started_at"]).replace(tzinfo=UTC)
     return started.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
 
