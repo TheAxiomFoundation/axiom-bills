@@ -140,6 +140,8 @@ def _item_date(item: dict) -> datetime | None:
         except ValueError:
             unread.append(f"{key} {raw!r}")
             continue
+        if when.year == 1:
+            continue
         return when.astimezone(ET) if when.tzinfo else when.replace(tzinfo=ET)
     if unread:
         name = item.get("Title") or item.get("Link")

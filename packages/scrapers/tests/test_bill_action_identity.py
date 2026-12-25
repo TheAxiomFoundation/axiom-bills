@@ -1,6 +1,7 @@
 """One stored row per bill action: what names it, and what a sync may change."""
 from __future__ import annotations
 
+import json
 import time
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -47,11 +48,18 @@ def bill(*actions: BillAction, number: str = "HB1") -> Bill:
                 title="An Act", source_url=f"https://example.test/{number}", actions=list(actions))
 
 
+def check_bill_batch(batch: list[dict]) -> None:
+    # PostgREST requires uniform keys. Postgres checks NOT NULL before upsert.
+    assert all(row.keys() == batch[0].keys() for row in batch), "mixed columns"
+    assert all(row.get("source_url") is not None for row in batch), "missing source_url"
+
+
 class Remote:
     """The fake Supabase, refreshed as CI does it: an empty SQLite, one scrape, one sync."""
 
     def __init__(self, tables, template, tmp_path, monkeypatch) -> None:
         self.tables, self.template, self.tmp_path = tables, template, tmp_path
+        self.bill_batches: list[list[dict]] = []
         self.writes: list[str] = []
         self.refuse = lambda table, nth: False
         connect_to_fake = supabase_sync._client
@@ -66,11 +74,16 @@ class Remote:
     def _on_request(self, request: httpx.Request) -> None:
         if request.method != "GET":
             table = request.url.path.rsplit("/", 1)[-1]
+            if table == "bills":
+                batch = json.loads(request.content)
+                check_bill_batch(batch)
+                self.bill_batches.append(batch)
             self.writes.append(table)
             if self.refuse(table, self.writes.count(table)):
                 raise RuntimeError(f"refused {table}")
 
     def refresh(self, *bills: Bill, scraped_at: str = "2026-06-01 09:00:00") -> None:
+        self.bill_batches.clear()
         self.writes.clear()
         with TemporaryDirectory(dir=self.tmp_path) as folder:
             db = copyfile(self.template, f"{folder}/runner.sqlite")
@@ -532,3 +545,151 @@ def test_one_unreadable_delaware_date_stops_every_bill_and_names_the_item(item, 
     good = {"Title": "HB 1", "IntroducedDate": "2026-01-05"}
     with pytest.raises(ValueError, match=f"Delaware gives {name}: ActionDate '6 March'"):
         delaware("HousePassedLegislation", good, {**item, "ActionDate": "6 March"}, limit=1)
+
+
+@pytest.mark.parametrize("empty", ["0001-01-01T00:00:00Z", "0001-07-12", "0001-12-31T23:00:00-05:00"])
+def test_delaware_skips_year_one_before_converting_zones(empty) -> None:
+    item = {"Title": "HB 1", "IntroducedDate": empty}
+    [missing, dated] = delaware("IntroducedLegislation", item, {**item, "Title": "HB 2", "Date": GOOD})
+    assert missing.actions[0].undated
+    assert not dated.actions[0].undated
+    assert dated.actions[0].occurred_at.date() == date(2025, 1, 16)
+    with pytest.raises(ValueError, match="Delaware gives HB 1: Date '16/01/2025'"):
+        delaware("IntroducedLegislation", {**item, "Date": BAD})
+
+
+@pytest.mark.parametrize("empty", ["0001-01-01T00:00:00Z", "0001-07-12", "0001-12-31T23:00:00-05:00"])
+def test_massachusetts_skips_year_one_in_either_filing_date(empty) -> None:
+    assert filed(sponsor(empty), sponsor(empty)) == (datetime(2025, 1, 1), True)
+    assert filed(sponsor(empty), sponsor(GOOD)) == (datetime.fromisoformat(GOOD), False)
+    with pytest.raises(ValueError, match="Massachusetts gives H1: '16/01/2025'"):
+        filed(sponsor(BAD), sponsor(empty))
+
+
+def test_a_bad_date_still_allows_a_real_fallback_after_year_one() -> None:
+    item = {"Title": "HB 1", "IntroducedDate": BAD, "ActionDate": "0001-02-01", "Date": GOOD}
+    [scraped] = delaware("IntroducedLegislation", item)
+    assert scraped.actions[0].occurred_at.date() == date(2025, 1, 16)
+
+
+def massachusetts(*history: tuple[str, str | None], detail: dict = NAMED) -> Bill:
+    rows = [{"Action": text, "Date": raw} for text, raw in history]
+    session = Session(name="194th", start_date=date(2025, 1, 1))
+    return parse_massachusetts(detail, rows, summary={}, session=session)
+
+
+COMMITTEE = ("Referred to the committee on Education", "2025-02-27T10:00:00")
+EMPTY = pytest.mark.parametrize("empty", [None, "", " ", "0001-01-01T00:00:00", "0001-01-01T00:00:00Z"])
+
+
+@EMPTY
+def test_massachusetts_keeps_a_history_row_with_an_empty_date(remote, empty) -> None:
+    scraped = massachusetts(("Signed by the Governor", empty), COMMITTEE)
+    assert [(a.action_text, a.occurred_at, a.undated) for a in scraped.actions] == [
+        (COMMITTEE[0], datetime(2025, 2, 27, 10), False), ("Signed by the Governor", datetime(2025, 1, 1), True)]
+    remote.refresh(scraped)
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("signed", "2025-01-01")
+
+
+@EMPTY
+def test_a_massachusetts_status_with_a_date_goes_before_one_without(remote, empty) -> None:
+    remote.refresh(massachusetts(("Rules suspended", empty), COMMITTEE))
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("in_committee", "2025-02-27")
+
+
+@EMPTY
+def test_a_massachusetts_history_with_no_date_still_has_its_filing(empty) -> None:
+    scraped = massachusetts(("Read", empty), detail=sponsor(GOOD))
+    assert [(a.action_text, a.occurred_at, a.undated) for a in scraped.actions] == [
+        ("Filed", datetime.fromisoformat(GOOD), False), ("Read", datetime(2025, 1, 1), True)]
+
+
+def test_massachusetts_still_leaves_out_a_history_row_whose_date_cannot_be_read() -> None:
+    assert [a.action_text for a in massachusetts(("Read", BAD), COMMITTEE).actions] == [COMMITTEE[0]]
+
+
+YEAR_ONE = datetime(1, 1, 1, tzinfo=UTC)
+
+
+def test_a_stored_year_one_row_does_not_date_a_status(remote) -> None:
+    old = signed(0).model_copy(update={"occurred_at": YEAR_ONE})
+    remote.refresh(bill(signed(0, undated=True)))
+    remote.refresh(bill(old))
+    assert len(remote.actions()) == 2
+    remote.refresh(bill(signed(5, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(0).occurred_at.isoformat()
+
+
+def test_a_stored_year_one_filing_gives_way_to_the_stand_in(remote) -> None:
+    scraped = massachusetts(detail=sponsor("0001-01-01T00:00:00"))
+    [filing] = scraped.actions
+    old = filing.model_copy(update={"occurred_at": YEAR_ONE, "undated": False})
+    remote.refresh(scraped.model_copy(update={"actions": [old]}))
+    for _ in range(2):
+        remote.refresh(scraped)
+        [row] = remote.tables["bills"].values()
+        assert row["current_status_at"][:10] == "2025-01-01"
+        assert len(remote.actions()) == 2
+
+
+@pytest.mark.parametrize("days", [(0, 3, 5), (5, 3, 0)])
+def test_an_undated_refresh_keeps_the_known_status_date(remote, days) -> None:
+    first, real, last = days
+    remote.refresh(bill(signed(first, undated=True)))
+    remote.refresh(bill(signed(real)))
+    before = remote.actions()
+    remote.refresh(bill(signed(last, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(real).occurred_at.isoformat()
+    assert remote.actions() == before
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_second_undated_row_of_the_status_can_hold_the_real_date(remote, order) -> None:
+    remote.refresh(massachusetts(COMMITTEE))
+    undated = [("Referred to the committee on Ways and Means", None), (COMMITTEE[0], None)]
+    for _ in range(2):
+        remote.refresh(massachusetts(*undated[::order]))
+        [row] = remote.tables["bills"].values()
+        assert (row["current_status"], row["current_status_at"][:10]) == ("in_committee", "2025-02-27")
+
+
+def test_a_new_undated_filing_keeps_the_real_date_of_an_undated_row(remote) -> None:
+    remote.refresh(massachusetts(("Bill filed", "2025-02-01T10:00:00")))
+    remote.refresh(massachusetts(("Bill filed", None), detail=sponsor(None)))
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("introduced", "2025-02-01")
+
+
+def test_the_earliest_dated_copy_can_be_in_the_middle(remote) -> None:
+    remote.refresh(bill(signed(4), signed(1), signed(2)))
+    remote.refresh(bill(signed(9, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(1).occurred_at.isoformat()
+
+
+@pytest.mark.parametrize(("batch", "error"), [
+    ([{"id": "1", "source_url": "url"}, {"id": "2", "source_url": "url", "title": "Act"}], "mixed columns"),
+    ([{"id": "1"}], "missing source_url"),
+    ([{"id": "1", "source_url": None}], "missing source_url"),
+])
+def test_fake_rejects_invalid_bill_writes(remote, batch, error) -> None:
+    with supabase_sync._client() as client, pytest.raises(AssertionError, match=error):
+        client.post("/bills", params={"on_conflict": "id"}, json=batch)
+
+
+def test_the_last_write_includes_the_source_url(remote) -> None:
+    remote.refresh(bill())
+    assert remote.writes[-1] == "bills"
+    assert remote.bill_batches[-1][0]["source_url"] == bill().source_url
+
+
+def test_new_bills_go_in_a_separate_request(remote) -> None:
+    remote.refresh(bill())
+    remote.refresh(bill(), bill(number="HB2"))
+    first, second, final = remote.bill_batches
+    assert sorted([row["number"] for row in batch] for batch in (first, second)) == [["HB1"], ["HB2"]]
+    assert {row["number"] for row in final} == {"HB1", "HB2"}
