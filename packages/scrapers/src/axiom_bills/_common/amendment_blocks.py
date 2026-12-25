@@ -732,16 +732,20 @@ def _has_malformed_label(header: str, lead: str = "") -> bool:
 _CLAUSE_START = (
     r"\bwhenever\s+in\s+this\s+(?P<level>[a-z]+),?\s+an\s+amendment\b[^.;()]{0,120}?"
     r"\ba\s+section\b[^.;()]{0,40}?\bthe\s+reference\s+shall\s+be\s+considered\s+to\s+be"
-    r"\s+made\s+to\s+a\s+section(?:\s+or\s+other\s+provision)?\s+of\s+the\s+")
+    r"\s+made\s+to\s+(?:a|that)\s+section(?:\s+or\s+other\s+provision)?\s+of\s+(?:the\s+)?")
 _CLAUSE_RE = re.compile(
     _CLAUSE_START + r"Internal\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
 _NAMED_CLAUSE_RE = re.compile(
-    _CLAUSE_START + r"(?P<law>[^.;()]{0,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
+    _CLAUSE_START + r"(?P<law>title\s+\d+,\s+United\s+States\s+Code"
+    r"|[^.;()]{0,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
     r"(?:\s*\([^()]*\))?\.", re.IGNORECASE)
-_TAX_CODE_NAMES = {"internal revenue code", "internal revenue code of 1986", "1986 code", "code"}
-# "(b) Credit.--", not "(i) in subsection (a)--" or a wrapped "(b) of this section".
+_TAX_CODE_NAMES = {
+    "internal revenue code", "internal revenue code of 1954", "internal revenue code of 1986",
+    "1986 code", "code", "title 26, united states code"}
+# "(b) Credit.--" or "(b)(1) Section 24", not "(i) in subsection (a)--" or a wrapped
+# "(b) of this section".
 _SUBSECTION_RE = re.compile(
-    r"(?:^[ \t]*|(?<=\.)[ \t]+)\([a-z]{1,2}\)\s+(?=[A-Z])", re.MULTILINE)
+    r"(?:^[ \t]*|(?<=\.)[ \t]+)\((?P<label>[a-z]{1,2})\)(?:\s*\(1\))?\s+(?=[A-Z])", re.MULTILINE)
 _CLAUSE_LEAD_RE = re.compile(
     r"\s*(?:(?:except\s+as|unless)\s+otherwise\s+(?:(?:expressly|specifically)\s+)?"
     r"(?:provided|stated|specified)(?:\s+in\s+this\s+[a-z]+)?,\s*)?", re.IGNORECASE)
@@ -819,6 +823,21 @@ _CLAUSE_RANK = {level: rank for rank, level in enumerate(
      "section", "subsection"))}
 
 
+def _subsection_end(text: str, since: int, start: int, after: int, end: int) -> int:
+    """Where the subsection that holds the clause at `start` ends.
+
+    That is at the letter after its own, because an item "(i)" can look like a
+    subsection. When that letter doesn't come, the first label ends it.
+    """
+    labels = [m for m in _SUBSECTION_RE.finditer(text, since, end)
+              if not _in_quotation(text, m.start())]
+    own = [m["label"] for m in labels if m.start() < start]
+    later = [m for m in labels if m.start() >= after]
+    following = [m for m in later if own and len(own[-1]) == 1
+                 and m["label"] == chr(ord(own[-1]) + 1)]
+    return next((m.start() for m in following or later), end)
+
+
 def _law_clauses(bill_text: str) -> list[tuple[int, int, float, str]]:
     """Where each clause of the bill says which law a bare "Section 24" is of:
     start, end, rank and law.
@@ -845,8 +864,7 @@ def _law_clauses(bill_text: str) -> list[tuple[int, int, float, str]]:
         end = next((at for at, name in headings
                     if at > start and name in ends and not _in_quotation(text, at)), len(text))
         if level == "subsection":
-            end = next((m.start() for m in _SUBSECTION_RE.finditer(text, clause.end(), end)
-                        if not _in_quotation(text, m.start())), end)
+            end = _subsection_end(text, since, start, clause.end(), end)
         clauses.append((clause.end(), end, rank, law))
         if clause["level"].lower() == "act":
             clauses.append((end, len(text), -1, law))
@@ -1607,12 +1625,14 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             ))
             continue
         laws = _other_laws_at(clauses, m.start())
-        if laws and _is_bare(m):
+        context_title = _scan_context_title(bill_text[:m.start()], bill_text)
+        if laws and (_is_bare(m) or context_title and not _resolve_target(
+                header, sect, None, chain_title)):
+            # The header names no law itself, so an earlier mention doesn't settle it.
             target = f"unscoped:{sect}"
-            clause_reviews[i] = (
-                "the bill assigns bare section references to the " + " and the ".join(laws))
+            clause_reviews[i] = "the bill assigns bare section references to " + " and ".join(
+                law if law.lower().startswith("title ") else f"the {law}" for law in laws)
         else:
-            context_title = _scan_context_title(bill_text[:m.start()], bill_text)
             target = _resolve_target(header, sect, context_title, chain_title)
             if target and not target.startswith("unresolved"):
                 mt = re.match(r"(\d+)\s+USC\b", target)

@@ -362,6 +362,64 @@ def test_code_alone_is_the_tax_code(law):
     assert _targets(text) == [_FREE]
 
 
+@pytest.mark.parametrize("label", ["(b)(1) ", "(b) (1) ", "(b) "])
+def test_a_subsection_clause_ends_at_the_next_letter(label):
+    text = (_TAX + "(a) References.--" + _references("subsection", _SSA)
+            + "(1) Section 223" + _EDIT + "(i) Section 224" + _EDIT + label + "Section 24(h)" + _EDIT)
+    assert _targets(text) == [("unscoped:223", _NOT_TAX), ("unscoped:224", _NOT_TAX), ("26 USC 24(h)", "")]
+
+
+def test_a_subsection_clause_without_a_next_letter_ends_at_the_first_label():
+    text = (_TAX + "(a) References.--" + _references("subsection", _SSA)
+            + "Section 223" + _EDIT + "(c) Section 24" + _EDIT)
+    assert _targets(text) == [("unscoped:223", _NOT_TAX), ("26 USC 24", "")]
+
+
+@pytest.mark.parametrize("words", [
+    ", in the matter preceding paragraph (1),", ", as amended by section 101 of this title,",
+    ", relating to exclusions,", " (relating to exclusions)",
+    ", as added by section 101 and amended by section 102,"])
+def test_a_header_with_more_words_is_held_too(words):
+    text = _TAX + _references("title", _SSA) + "Section 1862(a)" + words + _EDIT
+    assert _targets(text) == [("unscoped:1862(a)", _NOT_TAX)]
+
+
+@pytest.mark.parametrize(("words", "target"), [
+    (" of the Internal Revenue Code of 1986", "26 USC 1862(a)"),
+    (" of the Social Security Act (42 U.S.C. 1395y(a))", "42 USC 1395y(a)")])
+def test_a_header_that_names_its_law_is_not_held(words, target):
+    text = _TAX + _references("title", _SSA) + "Section 1862(a)" + words + _EDIT
+    assert _targets(text) == [(target, "")]
+
+
+def test_the_clause_of_a_veterans_law_is_read():
+    # Public Law 110-389, section 2.
+    clause = (
+        "Except as otherwise expressly provided, whenever in this Act an amendment or repeal is\n"
+        "expressed in terms of an amendment to, or repeal of, a section or other provision, the\n"
+        "reference shall be considered to be made to a section or other provision of title 38,\n"
+        "United States Code.\n")
+    text = _TOP + clause + _TAX + "Section 3111" + _EDIT
+    reason = "the bill assigns bare section references to title 38, United States Code"
+    assert _targets(text) == [("unscoped:3111", reason)]
+    assert _targets(text.replace("title 38", "title 26")) == [("26 USC 3111", "")]
+
+
+def test_that_section_or_other_provision_is_read():
+    # The words of Public Law 108-173, section 1(b), with "this title" for its division A.
+    clause = (
+        "Except as otherwise specifically provided, whenever in this title an amendment is\n"
+        "expressed in terms of an amendment to or repeal of a section or other provision, the\n"
+        "reference shall be considered to be made to that section or other provision of the\n"
+        "Social Security Act.\n")
+    assert _targets(_TAX + clause + "Section 223" + _EDIT) == [("unscoped:223", _NOT_TAX)]
+
+
+def test_a_clause_for_the_code_of_1954_holds_nothing():
+    text = _TAX + _references("title", "Internal Revenue Code of 1954") + _BARE24
+    assert _targets(text) == [_FREE]
+
+
 def test_act_clause_crosses_titles_but_quoted_clause_does_not_count():
     clause = _references("Act", "Social Security Act")
     header = "TITLE II--MORE\nSEC. 201. MORE.\nSection 223" + _EDIT
