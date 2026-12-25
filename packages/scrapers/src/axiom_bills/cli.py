@@ -696,11 +696,18 @@ def _settle_federal_misses() -> list[str]:
         for name in names:
             key = (name, row["bill_id"])
             began[key] = max(began.get(key, ""), row["began_at"])
-    if not began:
-        return []
     query = {"select": "session_name,bill_id", "order": "session_name.asc,failed_at.asc,bill_id.asc"}
     with remote._client() as client:
-        for row in remote._select_all(client, "federal_misses", query):
+        try:
+            misses = remote._select_all(client, "federal_misses", query)
+        except RuntimeError as error:
+            # A full scrape can still run before the retry migration.
+            if not began and remote._names_a_missing_table(str(error)):
+                return []
+            raise
+        if not began:
+            return [f"{row['bill_id']} ({row['session_name']})" for row in misses]
+        for row in misses:
             if (key := (row["session_name"], row["bill_id"])) in began:
                 remote._send_with_retry(lambda key=key: client.delete("/federal_misses", params={
                     "session_name": f"eq.{key[0]}", "bill_id": f"eq.{key[1]}",
@@ -1190,6 +1197,11 @@ def sync_supabase() -> None:
     counts = sync(DEFAULT_DB)
     for table, n in counts.items():
         click.echo(f"  {table:<22} {n}")
+    # Even an empty federal scrape writes its session. State-only jobs
+    # must not fail on another workflow's federal retries.
+    with connect(DEFAULT_DB) as conn:
+        if not conn.execute("SELECT 1 FROM sessions WHERE jurisdiction='us' LIMIT 1").fetchone():
+            return
     waiting = _settle_federal_misses()
     if waiting:
         click.echo(f"Synced, but {len(waiting)} federal bills couldn't be read and wait "

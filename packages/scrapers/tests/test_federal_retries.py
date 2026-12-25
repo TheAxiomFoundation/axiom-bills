@@ -499,3 +499,24 @@ def test_transition_initial_dates(congress, retry_service, since, newest, expect
     cli._take_up_federal_misses(scraper)
     retry_service.store.assert_called_once_with(
         retry_service, {"118th Congress": expected, "119th Congress": BEFORE})
+
+
+def test_transition_empty_sync(retry_service):
+    retry_service.select.return_value = [{"session_name": "119th Congress", "bill_id": "hr/2"}]
+    result = CliRunner().invoke(cli.main, ["sync-supabase"])
+    assert result.exit_code == 3, result.output
+    assert "hr/2 (119th Congress)" in result.output
+    retry_service.store.assert_not_called()
+    retry_service.delete.assert_not_called()
+
+
+def test_transition_state_only_sync(retry_service):
+    retry_service.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
+    assert CliRunner().invoke(cli.main, ["sync-supabase"]).exit_code == 0
+    retry_service.select.assert_not_called()
+
+
+def test_transition_sync_before_migration(retry_service):
+    retry_service.select.side_effect = RuntimeError("PGRST205")
+    assert CliRunner().invoke(cli.main, ["sync-supabase"]).exit_code == 0
+    retry_service.select.assert_called_once()
