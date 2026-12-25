@@ -362,7 +362,7 @@ def test_code_alone_is_the_tax_code(law):
     assert _targets(text) == [_FREE]
 
 
-@pytest.mark.parametrize("label", ["(b)(1) ", "(b) (1) ", "(b) "])
+@pytest.mark.parametrize("label", ["(b)(1) ", "(b) (1) ", "(b) ", "(b)(1)(A) "])
 def test_a_subsection_clause_ends_at_the_next_letter(label):
     text = (_TAX + "(a) References.--" + _references("subsection", _SSA)
             + "(1) Section 223" + _EDIT + "(i) Section 224" + _EDIT + label + "Section 24(h)" + _EDIT)
@@ -446,3 +446,33 @@ def test_subsection_ends_at_the_next_section_and_keeps_a_note_warning():
     assert held.operations[0].scope_review == \
         "the bill assigns bare section references to the Food for Peace Act"
     assert after.target == "26 USC 24"
+
+
+@pytest.mark.parametrize(("words", "target"), [
+    (" of such Code", "26 USC 24(h)"), (" of the Code", "26 USC 24(h)"),
+    (" of the 1986 Code", "26 USC 24(h)"),
+    (" of title 26 of the United States Code", "26 USC 24(h)"),
+    (" of the Affordable Care Act (Public Law 111-148)", "publiclaw:PL111-148")])
+def test_a_header_with_another_name_for_its_law_is_not_held(words, target):
+    text = _TAX + _references("title", _SSA) + "Section 24(h)" + words + _EDIT
+    assert _targets(text) == [(target, "")]
+
+
+def test_a_prefixed_header_of_such_code_is_not_held():
+    # The parser reads prefixed headers first, so none has set the title yet.
+    text = (_TAX + _references("title", _SSA) + f"Section 1402(a) of the {_CODE}" + _EDIT
+            + "Paragraph (2) of section 3121(b) of such Code" + _EDIT)
+    assert _targets(text) == [("26 USC 3121(b)(2)", ""), ("26 USC 1402(a)", "")]
+
+
+@pytest.mark.parametrize("law", ["such Code", "title 26 of the United States Code"])
+def test_a_clause_with_another_name_for_the_tax_code_holds_nothing(law):
+    text = _TAX + _references("title", _SSA).replace(f"the {_SSA}", law) + _BARE24
+    assert _targets(text) == [_FREE]
+
+
+@pytest.mark.parametrize("words", ["", ", relating to exclusions,"])
+def test_such_code_after_a_held_header_is_not_an_earlier_title(words):
+    text = (_TAX + _references("title", _SSA) + "Section 223(d) (42 U.S.C. 423(d))" + _EDIT
+            + "Section 1862(a)" + words + _EDIT + "Section 24(h) of such Code" + _EDIT)
+    assert _targets(text) == [("42 USC 423(d)", ""), ("unscoped:1862(a)", _NOT_TAX), ("26 USC 24(h)", "")]

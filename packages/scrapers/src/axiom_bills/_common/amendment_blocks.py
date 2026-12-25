@@ -732,7 +732,7 @@ def _has_malformed_label(header: str, lead: str = "") -> bool:
 _CLAUSE_START = (
     r"\bwhenever\s+in\s+this\s+(?P<level>[a-z]+),?\s+an\s+amendment\b[^.;()]{0,120}?"
     r"\ba\s+section\b[^.;()]{0,40}?\bthe\s+reference\s+shall\s+be\s+considered\s+to\s+be"
-    r"\s+made\s+to\s+(?:a|that)\s+section(?:\s+or\s+other\s+provision)?\s+of\s+(?:the\s+)?")
+    r"\s+made\s+to\s+(?:a|that)\s+section(?:\s+or\s+other\s+provision)?\s+of\s+(?:the\s+|(?=title\s+\d))")
 _CLAUSE_RE = re.compile(
     _CLAUSE_START + r"Internal\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
 _NAMED_CLAUSE_RE = re.compile(
@@ -740,11 +740,12 @@ _NAMED_CLAUSE_RE = re.compile(
     r"(?:\s*\([^()]*\))?\.", re.IGNORECASE)
 _TAX_CODE_NAMES = {
     "internal revenue code", "internal revenue code of 1954", "internal revenue code of 1986",
-    "1986 code", "code", "title 26, united states code"}
+    "1986 code", "code", "title 26, united states code",
+    "title 26 of the united states code"}
 # "(b) Credit.--" or "(b)(1) Section 24", not "(i) in subsection (a)--" or a wrapped
 # "(b) of this section".
 _SUBSECTION_RE = re.compile(
-    r"(?:^[ \t]*|(?<=\.)[ \t]+)\((?P<label>[a-z]{1,2})\)(?:\s*\(1\))?\s+(?=[A-Z])", re.MULTILINE)
+    r"(?:^[ \t]*|(?<=\.)[ \t]+)\((?P<label>[a-z]{1,2})\)(?:\s*\(1\)(?:\s*\(A\))?)?\s+(?=[A-Z])", re.MULTILINE)
 _CLAUSE_LEAD_RE = re.compile(
     r"\s*(?:(?:except\s+as|unless)\s+otherwise\s+(?:(?:expressly|specifically)\s+)?"
     r"(?:provided|stated|specified)(?:\s+in\s+this\s+[a-z]+)?,\s*)?", re.IGNORECASE)
@@ -1625,12 +1626,17 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             continue
         laws = _other_laws_at(clauses, m.start())
         context_title = _scan_context_title(bill_text[:m.start()], bill_text)
-        if laws and (_is_bare(m) or context_title and not _resolve_target(
-                header, sect, None, chain_title)):
+        from_mention = (
+            _resolve_target(header, sect, context_title, chain_title)
+            and not _resolve_target(header, sect, None, chain_title)
+            and not re.search(r"\bCode\b", header))
+        if laws and (_is_bare(m) or from_mention):
             # The header names no law itself, so an earlier mention doesn't settle it.
             target = f"unscoped:{sect}"
             clause_reviews[i] = "the bill assigns bare section references to " + " and ".join(
                 law if law.lower().startswith("title ") else f"the {law}" for law in laws)
+            if context_title:
+                chain_title = None  # "Such Code" after it isn't an earlier header's title.
         else:
             target = _resolve_target(header, sect, context_title, chain_title)
             if target and not target.startswith("unresolved"):
