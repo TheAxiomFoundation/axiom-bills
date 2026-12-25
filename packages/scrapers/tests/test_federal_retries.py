@@ -471,3 +471,31 @@ def test_transition_settle_retries(retry_service):
     assert [call.kwargs["params"] for call in retry_service.delete.call_args_list] == [
         {"session_name": f"eq.{name} Congress", "bill_id": "eq.hr/2", "failed_at": f"lt.{BEFORE}"}
         for name in ("102nd", "102th")]
+
+
+@pytest.mark.parametrize("limited, newest, stops", [
+    (True, None, True), (False, None, False), (True, BEFORE, False),
+])
+def test_transition_missing_table(congress, retry_service, limited, newest, stops):
+    retry_service.select.side_effect = RuntimeError("PGRST205")
+    retry_service.newest.return_value = newest
+    scraper = federal.FederalScraper(limit=1 if limited else None)
+    if stops:
+        with pytest.raises(cli.click.ClickException, match="--limit"):
+            cli._take_up_federal_misses(scraper)
+        assert congress.requested == []
+    else:
+        assert cli._take_up_federal_misses(scraper) is None
+
+
+@pytest.mark.parametrize("since, newest, expected", [
+    (None, None, BEGINNING), (EARLIER, None, EARLIER),
+    (EARLIER, BEFORE, EARLIER), (BEFORE, EARLIER, EARLIER),
+])
+def test_transition_initial_dates(congress, retry_service, since, newest, expected):
+    retry_service.select.side_effect = [[], [], [{"began_at": BEFORE}]]
+    retry_service.newest.side_effect = lambda name: newest if name == "118th Congress" else BEFORE
+    scraper = federal.FederalScraper(congress=118, since=cli._parse_since_cursor(since) if since else None)
+    cli._take_up_federal_misses(scraper)
+    retry_service.store.assert_called_once_with(
+        retry_service, {"118th Congress": expected, "119th Congress": BEFORE})

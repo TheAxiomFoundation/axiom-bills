@@ -517,6 +517,8 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     A federal scrape without --bill or --limit saves the bills it can't read in
     Supabase, goes on and exits 0; sync-supabase then exits 3. It also retries the
     saved ones, and reads on from the last such run if --since is later.
+    With no stored bills or refresh date, a whole-list --since sets the
+    starting date. Otherwise the first run protects the list back to 1970.
     """
     cls = REGISTRY[jurisdiction]
     if time_budget_minutes is not None and not cls.supports_refresh_state:
@@ -561,9 +563,9 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
         return
 
     began = None
-    if jurisdiction == "us":
-        began = _take_up_federal_misses(scraper)
     try:
+        if jurisdiction == "us":
+            began = _take_up_federal_misses(scraper)
         # Federal and New York scrapers stream bills one at a time and we
         # commit per bill so a network blip can't lose 6500-bill of work.
         # Other jurisdictions still use the bulk path.
@@ -625,7 +627,7 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
                     # Until a date is stored, a refresh starts at its Congress's newest
                     # last_scraped_at. Every sync moves that, whatever its run left unread.
                     # So a run of any kind stores it first, for its own and the current one.
-                    # A Congress without stored bills has to be read from its beginning.
+                    # Without bills, use a whole-list run's supplied date, otherwise 1970.
                     own = [scraper.since] if whole_list and scraper.since else []
                     for session in undated:
                         newest = remote.newest_federal_scrape(session)
@@ -639,6 +641,11 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
             if remote._names_a_missing_table(str(error)):
                 click.echo("Can't keep unreadable bills for a retry: apply supabase/migrations/"
                            f"{FEDERAL_MISSES_MIGRATION}, and refresh_state's before it.", err=True)
+                if not whole_list and not remote.newest_federal_scrape(name):
+                    raise click.ClickException(
+                        f"Can't save the starting date for {name} before its first partial refresh. "
+                        "Run without --limit or --bill, or apply the migrations first."
+                    ) from None
                 return None
             if last_try:
                 click.echo(f"Couldn't read the bills to retry: {error}", err=True)
