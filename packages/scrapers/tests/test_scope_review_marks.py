@@ -202,7 +202,7 @@ LAST = "\n<<NOTE: Time periods.>> TITLE III--OTHER\n\nSEC. 301. MORE.\n\n"
     (TAX + _clause("Act") + BARE + LAST + BARE, ["", CONTEXT_REVIEW]),
     # A clause for another law, of any reach, ends the first one.
     (TAX + _clause("title") + BARE + NEXT + _clause("section", "Social Security Act") + BARE,
-     ["", CONTEXT_REVIEW]),
+     ["", "the bill assigns bare section references to the Social Security Act"]),
     (TAX + _clause("title") + NEXT + "Any reference in this section to a section shall be"
      " considered to be to the Foo Act.\n" + BARE, [CONTEXT_REVIEW]),
     (TAX + _clause("title") + "Any reference in this title to a section is to the Internal Revenue"
@@ -226,7 +226,7 @@ LAST = "\n<<NOTE: Time periods.>> TITLE III--OTHER\n\nSEC. 301. MORE.\n\n"
      " ``This section shall not apply.''.\n" + NEXT + "Subsection (a) shall not apply to it.\n"
      + BARE, [""]),
     (TAX + _clause("title", "Internal Revenue Code of 1986 or the Foo Act") + BARE,
-     [CONTEXT_REVIEW]),
+     ["the bill assigns bare section references to the Internal Revenue Code of 1986 or the Foo Act"]),
     (TAX + _clause("subsection") + BARE, [CONTEXT_REVIEW]),
     (TAX + "``(a) Foo.\n    ``" + _clause("title").strip() + "''.\n" + BARE, [CONTEXT_REVIEW]),
 ])

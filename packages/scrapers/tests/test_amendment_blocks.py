@@ -6,6 +6,8 @@ synthetic minimal cases for each op kind we support.
 """
 from __future__ import annotations
 
+import pytest
+
 from axiom_bills._common.amendment_blocks import parse_bill_amendments
 
 
@@ -242,7 +244,7 @@ def test_food_for_peace_subsection():
     assert parse_bill_amendments(inline)[-1].target == "26 USC 24"
     first, second, after = parse_bill_amendments(text)
     for block in (first, second):
-        assert block.target.startswith("unresolved:")
+        assert block.target.startswith("unscoped:")
         assert "Food for Peace Act" in block.operations[0].scope_review
     assert after.target == "26 USC 24"
     assert not after.operations[0].scope_review
@@ -254,25 +256,110 @@ def test_social_security_clause_blocks_the_patch_even_without_a_note():
     clause = _references("title", "Social Security Act")
     for intro in (_TAX, ""):
         block, = parse_bill_amendments(intro + clause + "Section 223" + _EDIT)
-        assert block.target == "unresolved:223"
+        assert block.target == "unscoped:223"
         op, = block.operations
         assert op.target == block.target
         assert "Social Security Act" in op.scope_review
         assert apply_op(op, "old text", block.target) == ("old text", False, op.scope_review)
 
 
+def _targets(text):
+    return [(b.target, *{op.scope_review for op in b.operations}) for b in parse_bill_amendments(text)]
+
+
+# Lines of H.R. 11270, enrolled, as #149 and the review of #153 give them: the
+# stray quotation mark, the clause, and an edit whose items start with "(i)" and
+# whose wrapped line starts with "(b)". The bill has 14 headers under the clause; the
+# numbers here are a run of 14, not the bill's own list.
+_FARM_BILL = (
+    "The Internal Revenue Code of 1986.\nTITLE I--FARMS\nSEC. 101. CREDIT.\n"
+    'section 1271E(f); and"\n'
+    "SEC. 102. FOOD FOR PEACE.\n(a) References.--" + _references(
+        "subsection", "Food for Peace Act (7 U.S.C. 1691 et seq.)"))
+_FARM_EDIT = (
+    " is amended--\n        (i) in subsection (a)--\n            (I) by striking ``old text''"
+    " and inserting ``new text''; and\n        (ii) by striking ``this'' in subsection\n"
+    "    (b) of this section.\n")
+
+
+def test_every_farm_bill_header_under_the_clause_is_held():
+    numbers = range(202, 216)
+    held = "".join(f"    ({n - 201}) Section {n}{_FARM_EDIT}" for n in numbers)
+    *blocks, after = parse_bill_amendments(_FARM_BILL + held + "(b) Credit.--Section 24" + _EDIT)
+    assert [block.target.split(":")[1] for block in blocks] == [str(n) for n in numbers]
+    for block in blocks:
+        assert block.operations
+        for op in block.operations:
+            assert op.scope_review == \
+                "the bill assigns bare section references to the Food for Peace Act"
+    assert (after.target, after.operations[0].scope_review) == ("26 USC 24", "")
+
+
+_SSA, _CODE = "Social Security Act", "Internal Revenue Code of 1986"
+_NOT_TAX = f"the bill assigns bare section references to the {_SSA}"
+_TOP = "SEC. 1. RULES.\n"
+_T1, _T2, _T3 = (f"TITLE {n}--X\nSEC. {i}01. RULES.\n" for i, n in enumerate(("I", "II", "III"), 1))
+_DIV_A, _DIV_B = "DIVISION A--X\nSEC. 1. RULES.\n", "DIVISION B--Y\nSEC. 1001. RULES.\n"
+_QUOTED = "The Foo Act says ``(a) Foo.\nTITLE V--Z\n(b) Bar.''.\n"
+_BARE24, _HELD, _FREE = "Section 24(h)" + _EDIT, ("unscoped:24(h)", _NOT_TAX), ("26 USC 24(h)", "")
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    # The title's own clause decides there, and nowhere else.
+    (_TOP + _references("Act", _SSA) + _T1 + _BARE24 + _T2 + _references("title", _CODE) + _BARE24
+     + _T3 + _BARE24, [_HELD, _FREE, _HELD]),
+    (_DIV_A + _references("Act", _SSA) + _BARE24 + _DIV_B + _references("division", _CODE) + _BARE24,
+     [_HELD, _FREE]),
+    # "This Act" inside a division is that division when the next has its own clause.
+    (_DIV_A + _references("Act", _SSA) + _BARE24 + _DIV_B + _references("Act", _CODE) + _BARE24,
+     [_HELD, _FREE]),
+    (_DIV_A + _references("Act", _CODE) + _BARE24 + _DIV_B + _references("Act", _SSA) + _BARE24,
+     [_FREE, _HELD]),
+    # Two titles of a division, each with an "Act" clause: the later one goes on.
+    (_T1 + _references("Act", _SSA) + _T2 + _references("Act", _CODE) + _T3 + _BARE24, [_FREE]),
+    # The bill's own first clause covers what a clause inside a title doesn't.
+    (_TOP + _references("Act", _CODE) + _T1 + _references("Act", _SSA) + _BARE24 + _T2 + _BARE24,
+     [_HELD, _FREE]),
+    # Without a clause of its own, the next title stays under the "Act" clause.
+    (_T1 + _references("Act", _SSA) + _T2 + _BARE24, [_HELD]),
+    # In one title, "this title" is smaller than "this Act".
+    (_T1 + _references("Act", _SSA) + _references("title", _CODE) + _BARE24, [_FREE]),
+    (_T1 + _references("title", _CODE) + _references("section", _SSA) + _BARE24, [_HELD]),
+    # Two laws for the same part: in doubt.
+    (_T1 + _references("title", _SSA) + _references("title", _CODE) + _BARE24,
+     [("unscoped:24(h)", f"{_NOT_TAX} and the {_CODE}")]),
+    # A clause for the Code with an exception decides nothing.
+    (_TOP + _references("Act", _SSA) + _T1 + _references("title", _CODE)
+     + "The preceding sentence shall not apply to section 24.\n" + _BARE24, [_HELD]),
+    # A heading in the table of contents or in quoted text doesn't hold the clause...
+    *((f"SEC. 1. RULES.\n{heading}" + _references("Act", _SSA) + _T1 + _references("Act", _CODE)
+       + _BARE24 + _T2 + _BARE24, [_FREE, _HELD])
+      for heading in ("TITLE I--X\nSec. 101. Rules.\n", _QUOTED)),
+    # ... nor does one in quoted text end it.
+    *((_T1 + _references(level, _SSA) + _QUOTED + _BARE24, [_HELD])
+      for level in ("title", "subsection")),
+])
+def test_the_clause_for_the_smallest_part_decides(text, expected):
+    assert _targets(f"The {_CODE}.\n" + text) == expected
+
+
 def test_only_covering_clauses_count():
     text = (_TAX + _references("title", "Social Security Act")
             + "Section 223 of the Internal Revenue Code of 1986" + _EDIT
             + _references("section", "Internal Revenue Code of 1986")
-            + "Section 223" + _EDIT + "TITLE II--TAX\nSEC. 201. TAX.\n"
+            + "Section 223" + _EDIT + "SEC. 102. MORE.\nSection 223" + _EDIT
+            + "TITLE II--TAX\nSEC. 201. TAX.\n"
             + _references("title", "1986 Code") + "Section 24" + _EDIT)
-    explicit, overlap, after = parse_bill_amendments(text)
-    assert explicit.target == "26 USC 223"
-    assert overlap.target == "unresolved:223"
-    assert "Social Security Act" in overlap.operations[0].scope_review
-    assert after.target == "26 USC 24"
-    assert not after.operations[0].scope_review
+    assert _targets(text) == [
+        ("26 USC 223", ""), ("26 USC 223", ""), ("unscoped:223", _NOT_TAX), ("26 USC 24", "")]
+
+
+@pytest.mark.parametrize("law", ["Code", "\n    Code"])
+def test_code_alone_is_the_tax_code(law):
+    assert _targets(_TAX + _references("title", law) + _BARE24) == [_FREE]
+    # So it decides in its part, like the full name.
+    text = _TOP + _references("Act", _SSA) + _TAX + _references("title", law) + _BARE24
+    assert _targets(text) == [_FREE]
 
 
 def test_act_clause_crosses_titles_but_quoted_clause_does_not_count():
@@ -281,7 +368,7 @@ def test_act_clause_crosses_titles_but_quoted_clause_does_not_count():
     quoted, = parse_bill_amendments(_TAX + "``" + clause + "''\n" + header)
     assert quoted.target == "26 USC 223"
     held, = parse_bill_amendments("SEC. 1. RULES.\n" + clause + _TAX + header)
-    assert held.target == "unresolved:223"
+    assert held.target == "unscoped:223"
 
 
 def test_a_quoted_example_is_not_the_bills_rule():
@@ -295,7 +382,9 @@ def test_subsection_ends_at_the_next_section_and_keeps_a_note_warning():
             + "(a) " + _references("subsection", "Food for Peace Act")
             + "Section 202" + _EDIT + "SEC. 102. TAX.\nSection 24" + _EDIT)
     _, held, after = parse_bill_amendments(text)
-    assert held.target == "unresolved:202"
+    assert held.target == "unscoped:202"
     assert any("Food for Peace Act" in warning for warning in held.parse_warnings)
-    assert held.operations[0].scope_review
+    # The reason names the law, though the header follows an amendment to a note.
+    assert held.operations[0].scope_review == \
+        "the bill assigns bare section references to the Food for Peace Act"
     assert after.target == "26 USC 24"

@@ -736,9 +736,12 @@ _CLAUSE_START = (
 _CLAUSE_RE = re.compile(
     _CLAUSE_START + r"Internal\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
 _NAMED_CLAUSE_RE = re.compile(
-    _CLAUSE_START + r"(?P<law>[^.;()]{1,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
+    _CLAUSE_START + r"(?P<law>[^.;()]{0,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
     r"(?:\s*\([^()]*\))?\.", re.IGNORECASE)
-_SUBSECTION_RE = re.compile(r"(?:^[ \t]*|(?<=\.)[ \t]+)\([a-z]{1,2}\)\s+", re.MULTILINE)
+_TAX_CODE_NAMES = {"internal revenue code", "internal revenue code of 1986", "1986 code", "code"}
+# "(b) Credit.--", not "(i) in subsection (a)--" or a wrapped "(b) of this section".
+_SUBSECTION_RE = re.compile(
+    r"(?:^[ \t]*|(?<=\.)[ \t]+)\([a-z]{1,2}\)\s+(?=[A-Z])", re.MULTILINE)
 _CLAUSE_LEAD_RE = re.compile(
     r"\s*(?:(?:except\s+as|unless)\s+otherwise\s+(?:(?:expressly|specifically)\s+)?"
     r"(?:provided|stated|specified)(?:\s+in\s+this\s+[a-z]+)?,\s*)?", re.IGNORECASE)
@@ -788,31 +791,79 @@ def _names_only_the_code(text: str, at: int) -> bool:
     return "internal revenue code" in sentence.lower() and not _OTHER_LAW_RE.search(sentence)
 
 
-def _other_law_clauses(bill_text: str) -> list[tuple[int, int, str]]:
-    """Keep independent ranges so a later Code clause cannot erase a conflict."""
+def _headings(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Each heading's place and level: all of them, and those outside the table
+    of contents with the nearest to the end first."""
+    found = [(m.start(), (m["level"] or "section").lower(), m["section"])
+             for m in _HEADING_RE.finditer(text)]
+    # In the table of contents a "Sec. 1." line comes next, not "SEC. 1.".
+    body, section_line = [], None
+    for at, level, section in reversed(found):
+        section_line = section or section_line
+        if section_line != "Sec.":
+            body.append((at, level))
+    return [(at, level) for at, level, _ in found], body
+
+
+def _has_exception(text: str, headings: list[tuple[int, str]], start: int) -> bool:
+    """Does the clause at `start`, or what follows it in its section, make an exception?"""
+    until = min((at for at, _ in headings if at > start), default=len(text))
+    return (not _CLAUSE_LEAD_RE.fullmatch(_sentence_before(text, start))
+            or any(not _in_quotation(text, m.start())
+                   for m in _EXCEPTION_RE.finditer(text, start, until)))
+
+
+# Which clause decides where two cover a header: the one for the smaller part.
+_CLAUSE_RANK = {level: rank for rank, level in enumerate(
+    ("act", "division", "title", "subtitle", "chapter", "subchapter", "part", "subpart",
+     "section", "subsection"))}
+
+
+def _law_clauses(bill_text: str) -> list[tuple[int, int, float, str]]:
+    """Where each clause of the bill says which law a bare "Section 24" is of:
+    start, end, rank and law.
+
+    "This Act" inside a title or division means that part first. After it the
+    clause goes on, but gives way to any other.
+    """
     text = _mask(bill_text, _MARGIN_RE)
-    ranges = []
+    headings, body = _headings(text)
+    clauses = []
     for clause in _NAMED_CLAUSE_RE.finditer(text):
-        law = _norm_ws(clause["law"])
-        if law.lower() in ("internal revenue code", "internal revenue code of 1986", "1986 code"):
+        start, law, level = clause.start(), _norm_ws(clause["law"]), clause["level"].lower()
+        since = max((at for at, _ in headings if at < start), default=0)
+        if (level not in _CLAUSE_RANK or _in_quotation(text, start)
+                or text.count('"', since, start) % 2
+                or law.lower() in _TAX_CODE_NAMES and _has_exception(text, headings, start)):
             continue
-        if _in_quotation(text, clause.start()) or text.count('"', 0, clause.start()) % 2:
-            continue
-        level = clause["level"].lower()
+        rank = _CLAUSE_RANK[level]
         if level == "act":
-            end = len(text)
-        else:
-            ends = _ENDS.get("section" if level == "subsection" else level)
-            if not ends:
-                continue
-            end = next((m.start() for m in _HEADING_RE.finditer(text, clause.end())
-                        if (m["level"] or "section").lower() in ends.split()
-                        and not _in_quotation(text, m.start())), len(text))
-            if level == "subsection":
-                end = next((m.start() for m in _SUBSECTION_RE.finditer(text, clause.end(), end)
-                            if not _in_quotation(text, m.start())), end)
-        ranges.append((clause.end(), end, law))
-    return ranges
+            level = next((name for at, name in body if at < start and name in ("title", "division")
+                          and not _in_quotation(text, at)), "act")
+            rank = max(0, _CLAUSE_RANK[level] - 0.5)  # "this title" is smaller
+        ends = _ENDS.get("section" if level == "subsection" else level, "").split()
+        end = next((at for at, name in headings
+                    if at > start and name in ends and not _in_quotation(text, at)), len(text))
+        if level == "subsection":
+            end = next((m.start() for m in _SUBSECTION_RE.finditer(text, clause.end(), end)
+                        if not _in_quotation(text, m.start())), end)
+        clauses.append((clause.end(), end, rank, law))
+        if clause["level"].lower() == "act":
+            clauses.append((end, len(text), -1, law))
+    return clauses
+
+
+def _other_laws_at(clauses: list[tuple[int, int, float, str]], at: int) -> list[str]:
+    """The laws that a bare section number at `at` can be of, or none when the
+    bill gives it to the tax code or to no law."""
+    covering = [(rank, law) for start, end, rank, law in clauses if start <= at < end]
+    first = max((rank for rank, _ in covering), default=0)
+    laws = [law for rank, law in covering if rank == first]
+    if first < 0:
+        laws = laws[-1:]
+    if all(law.lower() in _TAX_CODE_NAMES for law in laws):
+        return []
+    return list(dict.fromkeys(laws))
 
 
 def _settled_by_clause(bill_text: str) -> list[tuple[int, int]]:
@@ -825,14 +876,7 @@ def _settled_by_clause(bill_text: str) -> list[tuple[int, int]]:
     can't be seen either.
     """
     text = _mask(bill_text, _MARGIN_RE)
-    headings = [(m.start(), (m["level"] or "section").lower(), m["section"])
-                for m in _HEADING_RE.finditer(text)]
-    # In the table of contents a "Sec. 1." line comes next, not "SEC. 1.".
-    body, section_line = [], None
-    for at, level, section in reversed(headings):
-        section_line = section or section_line
-        if section_line != "Sec.":
-            body.append((at, level))
+    headings, body = _headings(text)
     other_clauses = [m.start() for m in _ANY_CLAUSE_RE.finditer(text)
                      if not _in_quotation(text, m.start())
                      and not _names_only_the_code(text, m.start())]
@@ -847,13 +891,10 @@ def _settled_by_clause(bill_text: str) -> list[tuple[int, int]]:
         if level != "act":
             above = above[:above.index(level) + 1] if level in above else []
         since = max((at for at, _ in body if at < start), default=0)
-        until = min((at for at, *_ in headings if at > start), default=len(text))
-        excepted = any(not _in_quotation(text, m.start())
-                       for m in _EXCEPTION_RE.finditer(text, start, until))
         if ("section" not in above or _in_quotation(text, start) or '"' in text[since:start]
-                or not _CLAUSE_LEAD_RE.fullmatch(_sentence_before(text, start)) or excepted):
+                or _has_exception(text, headings, start)):
             continue
-        ends = [at for at, name, _ in headings
+        ends = [at for at, name in headings
                 if at > start and name in _ENDS.get(level, "").split()]
         ends += [at for at in other_clauses if at > start]
         settled.append((clause.end(), min(ends, default=len(text))))
@@ -906,7 +947,7 @@ def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]
     for order in (sorted(range(len(headers)), key=starts.__getitem__), range(len(headers))):
         in_text, before, last = not isinstance(order, range), 0, None
         for i in order:
-            if " USC " not in blocks[i].target and i not in notes and i not in clause_reviews:
+            if " USC " not in blocks[i].target and i not in notes:
                 continue
             if i not in notes and _resolve_target(texts[i], headers[i][1]) is None:
                 if not _CHAIN_REF_RE.search(texts[i]):
@@ -1552,7 +1593,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
     headers = list(_gather_headers(bill_text))
-    clauses = _other_law_clauses(bill_text)
+    clauses = _law_clauses(bill_text)
     clause_reviews = {}
     for i, (m, sect) in enumerate(headers):
         header = m.group("header")
@@ -1565,9 +1606,9 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
                 parse_warnings=[],
             ))
             continue
-        laws = [law for start, end, law in clauses if start <= m.start() < end]
+        laws = _other_laws_at(clauses, m.start())
         if laws and _is_bare(m):
-            target = f"unresolved:{sect}"
+            target = f"unscoped:{sect}"
             clause_reviews[i] = (
                 "the bill assigns bare section references to the " + " and the ".join(laws))
         else:
