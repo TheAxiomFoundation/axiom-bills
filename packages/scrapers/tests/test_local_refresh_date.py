@@ -51,7 +51,7 @@ def run(tmp_path):
 
 
 def test_two_overlapping_runs_give_no_date(run) -> None:
-    """Each stored its bill while the other ran, so either could have stored both."""
+    """The second run starts and finishes while the first is still running."""
     run(OLD, "15:00", "15:30")
     run(NEW, "15:10", "15:20")
     assert (run.start(OLD), run.start(NEW)) == (None, None)
