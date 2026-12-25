@@ -385,8 +385,8 @@ def workflow(tmp_path, monkeypatch, capsys):
     ({119: BEFORE, 120: AFTER}, {"congress": "119"}, 119, 2),
     ({120: BEFORE, 119: AFTER}, {"congress": "119"}, 119, 0),
     # What a person asks for goes before the stored bills.
-    ({120: BEFORE}, {"since": "2027-01-02"}, 120, 0),
-    ({}, {"since": "2027-01-02", "congress": "118"}, 118, 0),
+    ({120: BEFORE}, {"since": "2027-01-02T02:00"}, 120, 0),
+    ({}, {"since": "2027-01-02T02:00", "congress": "118"}, 118, 0),
     ({120: AFTER}, {"since": "2026-12-30"}, 120, 2),
     ({120: AFTER}, {"full_refresh": "true"}, 120, 2),
 ])

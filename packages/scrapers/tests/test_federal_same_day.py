@@ -229,7 +229,7 @@ def test_list_stops_only_beyond_the_extra_day(congress, last, pages):  # noqa: F
 
 
 def test_out_of_order_page_does_not_hide_a_newer_bill(congress):  # noqa: F811
-    congress.listed = ["hr/1", "hr/2", "hr/3"]
+    congress.listed = ["hr/1"] * 249 + ["hr/2", "hr/3"]
     congress.updated = {"hr/1": "2026-12-31", "hr/2": "2027-01-03", "hr/3": "2027-01-03T14:00"}
     assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2", "H.R.3"], "")
 
@@ -279,3 +279,9 @@ def test_save_only_relisted_waiting_bills_in_order(congress, monkeypatch, waitin
     scraper.save_misses = saved.extend
     assert [b.number for b in scraper.bills_iter()] == ["H.R.5"]
     assert saved == ["hr/4", *waiting]
+
+
+def test_plain_day_on_next_page_after_eastern_offset(congress):  # noqa: F811
+    congress.listed = ["hr/1"] * 250 + ["hr/2"]
+    congress.updated = {"hr/1": "2027-01-03T01:00+14:00", "hr/2": "2027-01-03"}
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2"], "")

@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import UTC, datetime, time as day_time, timedelta
+from datetime import UTC, datetime, time as day_time, timedelta, timezone
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -269,13 +269,11 @@ class FederalScraper(BillScraper):
                 if cursor and updated:
                     earliest, latest = _parse_update_date(updated)
                     age = cursor - latest
-                    # Allow a plain day below a timestamp. Written times can also
-                    # descend from +14 to -12, up to 26 hours apart as instants.
-                    margin = max(timedelta(days=1), latest.utcoffset() + timedelta(hours=12))
-                    if age > LIST_OVERLAP + margin:
-                        past_window = True
-                        continue
                     if age > LIST_OVERLAP:
+                        if _past_list_window(cursor, latest):
+                            past_window = True
+                        elif past_window:
+                            out_of_order = True
                         continue
                     uncertain = earliest <= cursor
                 if past_window:
@@ -425,6 +423,17 @@ def _url_slug(bill_type: str) -> str:
         "hres": "house-resolution",
         "sres": "senate-resolution",
     }.get(bill_type, bill_type)
+
+
+def _past_list_window(cursor: datetime, latest: datetime) -> bool:
+    """Leave a day of slack, even if the list mixes times and plain days."""
+    if cursor - latest <= LIST_OVERLAP + timedelta(days=1):
+        return False
+    # A lower written time can have a -12 offset, or be a whole Washington day.
+    # Either can still qualify after an early +14 timestamp.
+    west = latest.replace(tzinfo=timezone(timedelta(hours=-12)))
+    day_end = datetime.combine(latest.date(), day_time.max, tzinfo=ET)
+    return cursor - max(west, day_end) > LIST_OVERLAP
 
 
 def _parse_update_date(s: str) -> tuple[datetime, datetime]:
