@@ -152,7 +152,7 @@ def _actions(rows: list[dict], number: str) -> list[BillAction]:
             continue
         text = _clean_text(_strip_tags(_get(row, "Action")))
         occurred_at = _parse_datetime(_get(row, "Date"))
-        if not text or occurred_at is None:
+        if not text or occurred_at is None or occurred_at.year == 1:
             continue
         actions.append(BillAction(
             occurred_at=occurred_at,
@@ -200,6 +200,8 @@ def _filed_at(detail: dict, summary: dict, number: str) -> datetime | None:
         primary = _get(row, "PrimarySponsor")
         raw = _clean_text(_get(primary, "ResponseDate")) if isinstance(primary, dict) else None
         if (response_date := _parse_datetime(raw)) is not None:
+            if response_date.year == 1:
+                continue
             return response_date
         if raw:
             unread.append(repr(raw))

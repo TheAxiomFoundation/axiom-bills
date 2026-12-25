@@ -532,3 +532,34 @@ def test_one_unreadable_delaware_date_stops_every_bill_and_names_the_item(item, 
     good = {"Title": "HB 1", "IntroducedDate": "2026-01-05"}
     with pytest.raises(ValueError, match=f"Delaware gives {name}: ActionDate '6 March'"):
         delaware("HousePassedLegislation", good, {**item, "ActionDate": "6 March"}, limit=1)
+
+
+@pytest.mark.parametrize("empty", ["0001-01-01T00:00:00Z", "0001-07-12", "0001-12-31T23:00:00-05:00"])
+def test_delaware_skips_year_one_before_converting_zones(empty) -> None:
+    item = {"Title": "HB 1", "IntroducedDate": empty}
+    [missing, dated] = delaware("IntroducedLegislation", item, {**item, "Title": "HB 2", "Date": GOOD})
+    assert missing.actions[0].undated
+    assert not dated.actions[0].undated
+    assert dated.actions[0].occurred_at.date() == date(2025, 1, 16)
+    with pytest.raises(ValueError, match="Delaware gives HB 1: Date '16/01/2025'"):
+        delaware("IntroducedLegislation", {**item, "Date": BAD})
+
+
+@pytest.mark.parametrize("empty", ["0001-01-01T00:00:00Z", "0001-07-12", "0001-12-31T23:00:00-05:00"])
+def test_massachusetts_skips_year_one_in_either_filing_date(empty) -> None:
+    assert filed(sponsor(empty), sponsor(empty)) == (datetime(2025, 1, 1), True)
+    assert filed(sponsor(empty), sponsor(GOOD)) == (datetime.fromisoformat(GOOD), False)
+    with pytest.raises(ValueError, match="Massachusetts gives H1: '16/01/2025'"):
+        filed(sponsor(BAD), sponsor(empty))
+
+
+def test_a_bad_date_still_allows_a_real_fallback_after_year_one() -> None:
+    item = {"Title": "HB 1", "IntroducedDate": BAD, "ActionDate": "0001-02-01", "Date": GOOD}
+    [scraped] = delaware("IntroducedLegislation", item)
+    assert scraped.actions[0].occurred_at.date() == date(2025, 1, 16)
+
+
+def test_massachusetts_skips_year_one_in_history() -> None:
+    history = [{"Action": "Read", "Date": "0001-01-01T00:00:00Z"}]
+    [action] = parse_massachusetts(sponsor(GOOD), history, summary={}, session=Session(name="194th")).actions
+    assert (action.action_text, action.occurred_at) == ("Filed", datetime.fromisoformat(GOOD))

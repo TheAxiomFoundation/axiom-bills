@@ -191,8 +191,8 @@ and `Date` wins, on every feed. For a Massachusetts bill with no history, the
 filing takes the date in the bill's detail, then the one in the summary. If a
 source gives dates for one of these and none can be read, the whole refresh of
 that state stops, stores nothing and names the bill, even if Delaware's item is
-one the scraper would drop, such as one with no link. A Maryland date in year 1
-is an empty date and gives no action.
+one the scraper would drop, such as one with no link. Delaware, Massachusetts and
+Maryland all treat a date in year 1 as empty.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.
