@@ -237,8 +237,8 @@ def test_out_of_order_page_does_not_hide_a_newer_bill(congress):  # noqa: F811
 def test_extreme_offsets_across_pages(congress):  # noqa: F811
     # The written times descend, but the instants are almost 26 hours apart.
     congress.listed = ["hr/1"] * 250 + ["hr/2"]
-    congress.updated = {"hr/1": "2027-01-03T04:01+14:00", "hr/2": "2027-01-03T04:00-12:00"}
-    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2"], "")
+    congress.updated = {"hr/1": "2027-01-02T22:01+14:00", "hr/2": "2027-01-02T22:00-12:00"}
+    assert collect(since=datetime(2027, 1, 3, 7)) == (["H.R.2"], "")
 
 
 @pytest.mark.parametrize("cursor", [
