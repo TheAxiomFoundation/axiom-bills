@@ -172,9 +172,9 @@ status, for example), and writes only new or changed actions.
 - A stored action never changes its chamber, date or text. When a source corrects
   one of these, both versions stay, because nothing tells a correction from a
   second action.
-- An undated action keeps the first date stored, and a bill whose status comes
-  from it shows that date too. If a status comes back later in the same words,
-  it adds no second row.
+- For an undated status, the bill shows the earliest dated action with the
+  same text and chamber. Without one it keeps the first stand-in. A status
+  that returns in the same words still shows its first date.
 - An undated action adds and updates nothing when a dated row of its chamber has
   the same text. Earlier refreshes stored such statuses as dated rows, so a
   corrected status or URL doesn't reach those.

@@ -356,7 +356,7 @@ def _action_rows(
 
     An undated action is left out, and updates nothing, when a dated row of its
     chamber has its text: that row may be an old copy or a real event. Its date
-    is that of its own stored row, or else of the earliest such dated row.
+    is the earliest such date, falling back to its own stored stand-in.
     """
     actions: dict[tuple[str, str], dict] = {}
     dated_texts: dict[tuple[str, str | None, str], datetime] = {}
@@ -406,12 +406,11 @@ def _action_rows(
         if fp.startswith(UNDATED_ACTION):
             # Earlier syncs stored these under the time of each scrape.
             dated = dated_texts.get((bill_id, action["chamber"], action["action_text"]))
+            if dated is not None:
+                undated_since[key] = dated.isoformat()
+                continue
             if stored is not None:
                 undated_since[key] = stored["occurred_at"]
-            elif dated is not None:
-                undated_since[key] = dated.isoformat()
-            if dated is not None:
-                continue
         elif stored is None:
             stored = by_fingerprint.get(
                 (bill_id, event_fingerprint(action["occurred_at"], action["action_text"])))

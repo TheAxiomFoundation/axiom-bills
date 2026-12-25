@@ -563,3 +563,23 @@ def test_massachusetts_skips_year_one_in_history() -> None:
     history = [{"Action": "Read", "Date": "0001-01-01T00:00:00Z"}]
     [action] = parse_massachusetts(sponsor(GOOD), history, summary={}, session=Session(name="194th")).actions
     assert (action.action_text, action.occurred_at) == ("Filed", datetime.fromisoformat(GOOD))
+
+
+@pytest.mark.parametrize("days", [(0, 3, 5), (5, 3, 0), (None, 3, 5), (3, 3, 5)])
+def test_an_undated_refresh_keeps_the_known_status_date(remote, days) -> None:
+    first, real, last = days
+    if first is not None:
+        remote.refresh(bill(signed(first, undated=True)))
+    remote.refresh(bill(signed(real)))
+    before = remote.actions()
+    remote.refresh(bill(signed(last, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(real).occurred_at.isoformat()
+    assert remote.actions() == before
+
+
+def test_the_earliest_dated_copy_can_be_in_the_middle(remote) -> None:
+    remote.refresh(bill(signed(4), signed(1), signed(2)))
+    remote.refresh(bill(signed(9, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(1).occurred_at.isoformat()
