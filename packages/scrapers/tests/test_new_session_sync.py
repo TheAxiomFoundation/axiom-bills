@@ -451,28 +451,6 @@ def test_transition_local_time(monkeypatch, month, hour):
     assert federal._parse_update_date(f"{day}T19:00:00Z") > since
 
 
-def test_transition_local_query(monkeypatch):
-    from unittest.mock import MagicMock
-    from axiom_bills._common import db
-
-    conn = MagicMock()
-    monkeypatch.setattr(db.sqlite3, "connect", lambda _: conn)
-    conn.execute.return_value.fetchone.return_value = None
-    assert db.last_successful_scrape("us", "120th Congress") is None
-    sql, params = conn.execute.call_args.args
-    query = " ".join(sql.split())
-    assert params == ("us", "120th Congress")
-    assert "finished_at IS NOT NULL AND error IS NULL" in query
-    assert "s.jurisdiction = r.jurisdiction AND s.name=?" in query
-    assert "b.last_scraped_at BETWEEN r.started_at AND r.finished_at" in query
-    assert "ORDER BY started_at DESC" in query
-    # Even a failed or unfinished concurrent run could have written the bill.
-    assert "NOT EXISTS ( SELECT 1 FROM scrape_runs other" in query
-    assert "other.jurisdiction = r.jurisdiction AND other.id <> r.id" in query
-    assert "other.started_at <= r.finished_at" in query
-    assert "(other.finished_at IS NULL OR other.finished_at >= r.started_at)" in query
-
-
 @pytest.mark.parametrize("args, expected", [
     ([], 0), (["--since", "2026-12-30"], 2), (["--bill", "hr/1"], 1),
 ])

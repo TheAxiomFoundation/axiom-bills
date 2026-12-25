@@ -189,7 +189,9 @@ def last_successful_scrape(jurisdiction: str, session_name: str,
                            db_path: str = DEFAULT_DB) -> datetime | None:
     """Return the started_at of the most-recent finished scrape that stored a
     bill of this session, if any. Ignore overlapping runs because the bill's
-    timestamp alone cannot identify which run wrote it.
+    timestamp alone cannot identify which run wrote it. One that never finished
+    counts as running for a day, so that an interrupted run doesn't hide every
+    later one.
 
     Used as the since-cursor by the federal scraper so we stop paginating
     once Congress.gov returns bills older than our last touch.
@@ -209,7 +211,8 @@ def last_successful_scrape(jurisdiction: str, session_name: str,
                    SELECT 1 FROM scrape_runs other
                     WHERE other.jurisdiction = r.jurisdiction AND other.id <> r.id
                       AND other.started_at <= r.finished_at
-                      AND (other.finished_at IS NULL OR other.finished_at >= r.started_at))
+                      AND coalesce(other.finished_at, datetime(other.started_at, '+1 day'))
+                          >= r.started_at)
              ORDER BY started_at DESC LIMIT 1
             """,
             (jurisdiction, session_name),
