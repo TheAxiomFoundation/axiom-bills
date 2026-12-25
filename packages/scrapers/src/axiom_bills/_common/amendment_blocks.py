@@ -42,7 +42,6 @@ Design choices:
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
 from dataclasses import dataclass, field
 
 
@@ -337,12 +336,9 @@ def _normalize_subscripts(raw: str) -> str:
     return re.sub(r"\s*\(\s*", "(", re.sub(r"\s*\)\s*", ")", raw))
 
 
-# A U.S.C. parenthetical supplies a title but does not name a Code.
-_NAMED_CODE_RE = re.compile(
-    r"\b(?:Internal\s+Revenue\s+Code|title\s+(?P<title>\d{1,2})"
-    r"(?:\s*,\s*|\s+of\s+the\s+)United\s+States\s+Code)\b",
-    re.IGNORECASE,
-)
+# The Code that "such Code" means. A title of the United States Code doesn't count:
+# tax amendments often name one in passing or in the text they insert.
+_NAMED_CODE_RE = re.compile(r"\bInternal\s+Revenue\s+Code\b", re.IGNORECASE)
 _SUCH_CODE_RE = re.compile(r"\bof\s+such\s+Code\b", re.IGNORECASE)
 _CHAIN_REF_RE = re.compile(
     r"of\s+such\s+(?:title|Code)",
@@ -411,7 +407,8 @@ def _resolve_target(header_text: str, section_with_subs: str,
          leaves the target unresolved: its section numbers are not
          its Code section numbers.
       4. "of such title" uses the previous block title. "Of such Code"
-         prefers the last named Code and falls back to that same title.
+         uses title 26 once the bill has named the Internal Revenue Code,
+         and that same previous title before then.
       5. A bill-level `context_title` (e.g. "Amendment of 1986 Code"
          establishes IRC for the whole bill), for headers that name
          no act.
@@ -1615,9 +1612,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         return []
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
-    # Prefixed headers are parsed first, so look up names by source position.
-    codes = [(m.end(), m["title"] or ACT_TO_TITLE["internal revenue code"])
-             for m in _NAMED_CODE_RE.finditer(bill_text)]
+    named_code = _NAMED_CODE_RE.search(bill_text)
     headers = list(_gather_headers(bill_text))
     clauses = _law_clauses(bill_text)
     clause_reviews = {}
@@ -1635,10 +1630,9 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
         laws = _other_laws_at(clauses, m.start())
         context_title = _scan_context_title(bill_text[:m.start()], bill_text)
         reference_title = chain_title
-        if _SUCH_CODE_RE.search(header):
-            pos = bisect_right(codes, m.start(), key=lambda code: code[0])
-            if pos:
-                reference_title = codes[pos - 1][1]
+        if (named_code and named_code.end() <= m.start()
+                and _SUCH_CODE_RE.search(header)):
+            reference_title = ACT_TO_TITLE["internal revenue code"]
         from_mention = (
             _resolve_target(header, sect, context_title, reference_title)
             and not _resolve_target(header, sect, None, reference_title)
