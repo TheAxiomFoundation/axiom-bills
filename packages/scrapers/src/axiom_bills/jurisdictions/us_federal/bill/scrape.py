@@ -177,6 +177,8 @@ class FederalScraper(BillScraper):
 
         relisted: list[str] = []
         if self.pending:
+            # Both Congress spellings can supply the same miss. Keep its oldest place.
+            self.pending = list(dict.fromkeys(self.pending))
             # Missed bills come last. Those that have changed go first. One that may not have
             # is listed all day, so it waits its turn.
             listed = dict.fromkeys(b for b in bill_ids if b in self.pending)

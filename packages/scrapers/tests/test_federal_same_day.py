@@ -256,3 +256,26 @@ def test_offsets_at_the_overlap_edges(congress, cursor):  # noqa: F811
     congress.listed = sorted(congress.updated, key=congress.updated.get, reverse=True)
     scraper = federal.FederalScraper(since=since)
     assert set(scraper._list_bill_ids()) == {f"hr/{n}" for n in range(1, 55, 2)}
+
+
+def test_five_minutes_after_a_slow_list(congress, monkeypatch):  # noqa: F811
+    clock = iter([0, 1800, 2099, 2100])
+    monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    congress.listed = ["s/1"]
+    scraper = federal.FederalScraper(since=datetime(2027, 1, 3, 13))
+    scraper.pending = ["hr/1", "hr/2", "hr/3"]
+    assert [b.number for b in scraper.bills_iter()] == ["S.1", "H.R.1", "H.R.2"]
+
+
+@pytest.mark.parametrize("waiting", [["hr/2", "hr/3"], ["hr/3", "hr/2"]])
+def test_save_only_relisted_waiting_bills_in_order(congress, monkeypatch, waiting):  # noqa: F811
+    monkeypatch.setattr(federal, "MAX_RETRIES", 1)
+    congress.listed = ["hr/5", "hr/4", "hr/3", "hr/2"]
+    congress.updated = {"hr/5": "2027-01-05", "hr/4": "2027-01-04",
+                        "hr/3": "2027-01-03", "hr/2": "2027-01-03"}
+    scraper = federal.FederalScraper(since=datetime(2027, 1, 3, 13))
+    scraper.pending = ["s/1", *waiting, "hr/4", "hr/5"]
+    saved = []
+    scraper.save_misses = saved.extend
+    assert [b.number for b in scraper.bills_iter()] == ["H.R.5"]
+    assert saved == ["hr/4", *waiting]
