@@ -344,11 +344,12 @@ def _remote_child_ids(
 
 def _action_rows(
     client: httpx.Client, local: sqlite3.Connection, bill_id_map: dict[str, str],
-) -> tuple[list[dict], dict[tuple[str, str], str]]:
-    """The rows to write, and the stored date of each undated action.
+) -> tuple[list[dict], dict[tuple[str, str], tuple[str, bool]]]:
+    """The rows to write, and the known date of each undated action.
 
     The rows are actions not stored yet, and stored ones whose status or source
-    URL changed. The dates go by remote bill id and fingerprint.
+    URL changed. The dates go by remote bill id and fingerprint, each with whether
+    the source gave it.
 
     A stored row matches only an action of its own chamber. When a scrape gives
     another chamber, nothing here tells a correction from a second action, so
@@ -409,10 +410,10 @@ def _action_rows(
             # Earlier syncs stored these under the time of each scrape.
             dated = dated_texts.get((bill_id, action["chamber"], action["action_text"]))
             if dated is not None:
-                undated_since[key] = dated.isoformat()
+                undated_since[key] = dated.isoformat(), True
                 continue
             if stored is not None:
-                undated_since[key] = stored["occurred_at"]
+                undated_since[key] = stored["occurred_at"], False
         elif stored is None:
             stored = by_fingerprint.get(
                 (bill_id, event_fingerprint(action["occurred_at"], action["action_text"])))
@@ -428,9 +429,9 @@ def _action_rows(
     return rows, undated_since
 
 
-def _status_actions(local: sqlite3.Connection) -> dict[str, str]:
-    """The fingerprint of the action that gave each local bill its status."""
-    found: dict[str, str] = {}
+def _status_actions(local: sqlite3.Connection) -> dict[str, list[str]]:
+    """The fingerprints of the actions that can have given each local bill its status."""
+    found: dict[str, list[str]] = {}
     for bill_id, fingerprint in local.execute("""
         SELECT b.id, a.fingerprint
           FROM bills b
@@ -439,8 +440,27 @@ def _status_actions(local: sqlite3.Connection) -> dict[str, str]:
                              AND a.occurred_at = b.current_status_at
          ORDER BY a.rowid
     """):
-        found.setdefault(bill_id, fingerprint)
+        found.setdefault(bill_id, []).append(fingerprint)
     return found
+
+
+def _status_date(
+    keys: list[tuple[str, str]], undated_since: dict[tuple[str, str], tuple[str, bool]],
+    scraped: str,
+) -> str:
+    """The date of a bill's status, from every action that can have given it.
+
+    Undated actions of one refresh share one stand-in date, so several can match.
+    The earliest date that the source gave to any of them counts. Without one, it
+    is the stored stand-in of the first.
+    """
+    known = [undated_since[key] for key in keys if key in undated_since]
+    given = [date for date, from_source in known if from_source]
+    if any(not fingerprint.startswith(UNDATED_ACTION) for _, fingerprint in keys):
+        given.append(scraped)
+    if given:
+        return min(given, key=action_instant)
+    return undated_since.get(keys[0], (scraped, False))[0] if keys else scraped
 
 
 def _stored_diffs_by_bill(
@@ -599,13 +619,11 @@ def sync(db_path: str) -> dict[str, int]:
         stored_ids = {bill["id"] for bill in remote_bills}
         stored_bills, new_bills, scraped_at = [], [], []
         for row in bills_rows:
-            status_action = status_actions.get(row["id"])
+            fingerprints = status_actions.get(row["id"], [])
             row["id"] = bill_id_map[row["id"]]
-            # An undated action gives the status the date of the earliest dated
-            # row with its chamber and text, even if it has a stored row of its
-            # own. Without a dated row, it gives the date of its own stored row.
-            row["current_status_at"] = undated_since.get(
-                (row["id"], status_action), row["current_status_at"])
+            row["current_status_at"] = _status_date(
+                [(row["id"], fp) for fp in fingerprints], undated_since,
+                row["current_status_at"])
             scraped_at.append({column: row[column] for column in (
                 "id", *BILL_KEY, "source_url", "last_scraped_at")})
             if row["id"] not in stored_ids:

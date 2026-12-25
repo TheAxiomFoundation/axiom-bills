@@ -647,6 +647,23 @@ def test_an_undated_refresh_keeps_the_known_status_date(remote, days) -> None:
     assert remote.actions() == before
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_second_undated_row_of_the_status_can_hold_the_real_date(remote, order) -> None:
+    remote.refresh(massachusetts(COMMITTEE))
+    undated = [("Referred to the committee on Ways and Means", None), (COMMITTEE[0], None)]
+    for _ in range(2):
+        remote.refresh(massachusetts(*undated[::order]))
+        [row] = remote.tables["bills"].values()
+        assert (row["current_status"], row["current_status_at"][:10]) == ("in_committee", "2025-02-27")
+
+
+def test_a_new_undated_filing_keeps_the_real_date_of_an_undated_row(remote) -> None:
+    remote.refresh(massachusetts(("Bill filed", "2025-02-01T10:00:00")))
+    remote.refresh(massachusetts(("Bill filed", None), detail=sponsor(None)))
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("introduced", "2025-02-01")
+
+
 def test_the_earliest_dated_copy_can_be_in_the_middle(remote) -> None:
     remote.refresh(bill(signed(4), signed(1), signed(2)))
     remote.refresh(bill(signed(9, undated=True)))
