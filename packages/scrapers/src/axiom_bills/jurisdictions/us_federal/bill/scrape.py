@@ -135,7 +135,10 @@ class FederalScraper(BillScraper):
         self.fetched: list[str] = []
 
     def session(self) -> Session:
-        return Session(name=f"{self.congress}th Congress", is_current=True)
+        return Session(
+            name=f"{_ordinal(self.congress)} Congress",
+            is_current=self.congress == _current_congress(),
+        )
 
     def scrape(self) -> ScrapeResult:
         """Bulk-mode entrypoint (used by tests and one-shot backfills).
@@ -289,14 +292,14 @@ class FederalScraper(BillScraper):
         title = body.get("title")
         return Bill(
             jurisdiction=self.jurisdiction,
-            session_name=f"{self.congress}th Congress",
+            session_name=f"{_ordinal(self.congress)} Congress",
             chamber=chamber,
             number=f"{TYPE_DISPLAY[bill_type]}{number}",
             title=title,
             summary=_first_summary(body),
             subjects=_subjects(body),
             sponsors=sponsors,
-            source_url=f"https://www.congress.gov/bill/{self.congress}th-congress/"
+            source_url=f"https://www.congress.gov/bill/{_ordinal(self.congress)}-congress/"
                        f"{_url_slug(bill_type)}/{number}",
             actions=actions,
             versions=versions,
@@ -413,10 +416,16 @@ def _parse_update_date(s: str) -> datetime:
 
 
 def _current_congress() -> int:
-    """Congress numbering: 119th Congress runs 2025-01-03 → 2027-01-03."""
-    year = datetime.now().year
-    # Congresses are biennial starting 1789. Each spans two years; the
-    # Nth Congress begins Jan 3 of the odd year 1789 + 2*(N-1).
-    base = 1789
-    # Bias so a year like 2026 (mid-119th) returns 119.
-    return ((year - base) // 2) + 1
+    """The Congress sitting now.
+
+    Congresses are biennial starting 1789. The Nth begins at noon in Washington
+    on January 3 of 1789 + 2*(N-1): the 119th runs 2025-01-03 → 2027-01-03.
+    """
+    now = datetime.now(ET)
+    year = now.year - ((now.month, now.day, now.hour) < (1, 3, 12))
+    return (year - 1789) // 2 + 1
+
+
+def _ordinal(value: int) -> str:
+    suffix = "th" if 10 <= value % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
+    return f"{value}{suffix}"

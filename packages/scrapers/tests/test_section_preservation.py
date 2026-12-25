@@ -545,16 +545,11 @@ def _patch_remote(monkeypatch, stored: dict[str, dict]) -> list:
     monkeypatch.setattr(supabase_sync, "_client", lambda: _FakeClientCM())
     monkeypatch.setattr(
         supabase_sync, "_remote_session_ids",
-        lambda client, rows: (
-            {r["id"]: f"remote-{r['id']}" for r in rows},
-            {f"remote-{r['id']}" for r in rows},
-        ),
+        lambda client, rows: {r["id"]: f"remote-{r['id']}" for r in rows},
     )
     monkeypatch.setattr(
         supabase_sync, "_remote_bill_ids",
-        lambda client, rows, known_remote_sessions: {
-            r["id"]: f"remote-{r['id']}" for r in rows
-        },
+        lambda client, rows: {r["id"]: f"remote-{r['id']}" for r in rows},
     )
 
     def fake_stored(client, remote_bill_ids):

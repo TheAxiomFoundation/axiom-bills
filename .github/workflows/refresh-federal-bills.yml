@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       since:
-        description: "Optional ISO timestamp cursor. Defaults to Supabase max last_scraped_at."
+        description: "Optional ISO timestamp cursor. Defaults to the newest last_scraped_at in Supabase for that Congress."
         required: false
         type: string
       limit:
@@ -108,37 +108,18 @@ jobs:
             exit 0
           fi
 
-          since="$(
-            uv run --project packages/scrapers python - <<'PY'
+          # Start from the newest stored bill of the Congress this run is for. The
+          # scrape gets that Congress too, in case the next one begins in between.
+          uv run --project packages/scrapers python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
-          import sys
-          import httpx
-          from axiom_bills._common.supabase_headers import project_headers, redact_key
+          from axiom_bills._common.supabase_sync import newest_federal_scrape
+          from axiom_bills.jurisdictions.us_federal.bill.scrape import FederalScraper
 
-          url = os.environ["SUPABASE_URL"].rstrip("/")
-          key = os.environ["SUPABASE_SERVICE_KEY"]
-          headers = {**project_headers(key), "Accept-Profile": "bills"}
-          params = {
-              "select": "last_scraped_at",
-              "jurisdiction": "eq.us",
-              "order": "last_scraped_at.desc",
-              "limit": "1",
-          }
-          response = httpx.get(
-              f"{url}/rest/v1/bills",
-              params=params,
-              headers=headers,
-              timeout=30,
-          )
-          if response.status_code >= 300:
-              print(redact_key(response.text, key)[:500], file=sys.stderr)
-              response.raise_for_status()
-          rows = response.json()
-          if rows:
-              print(rows[0]["last_scraped_at"])
+          congress = os.environ["REQUESTED_CONGRESS"]
+          scraper = FederalScraper(congress=int(congress) if congress else None)
+          since = newest_federal_scrape(scraper.session().name)
+          print(f"since={since or ''}\ncongress={scraper.congress}")
           PY
-          )"
-          printf 'since=%s\n' "$since" >> "$GITHUB_OUTPUT"
 
       - name: Refresh federal bills
         if: steps.cursor.outputs.skip != 'true'
@@ -159,8 +140,9 @@ jobs:
           if [[ -n "$REQUESTED_LIMIT" ]]; then
             scrape_args+=(--limit "$REQUESTED_LIMIT")
           fi
-          if [[ -n "$REQUESTED_CONGRESS" ]]; then
-            scrape_args+=(--congress "$REQUESTED_CONGRESS")
+          congress="${REQUESTED_CONGRESS:-${{ steps.cursor.outputs.congress }}}"
+          if [[ -n "$congress" ]]; then
+            scrape_args+=(--congress "$congress")
           fi
 
           echo "Starting federal refresh at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

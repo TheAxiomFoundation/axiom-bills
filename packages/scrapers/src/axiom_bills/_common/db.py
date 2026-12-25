@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
@@ -184,9 +185,11 @@ def write_streaming(jurisdiction: str, session: Session, bills_iter: Iterator[Bi
     return counts
 
 
-def last_successful_scrape(jurisdiction: str,
+def last_successful_scrape(jurisdiction: str, session_name: str,
                            db_path: str = DEFAULT_DB) -> datetime | None:
-    """Return the started_at of the most-recent finished scrape, if any.
+    """Return the started_at of the most-recent finished scrape that stored a
+    bill of this session, if any. Ignore overlapping runs because the bill's
+    timestamp alone cannot identify which run wrote it.
 
     Used as the since-cursor by the federal scraper so we stop paginating
     once Congress.gov returns bills older than our last touch.
@@ -196,17 +199,28 @@ def last_successful_scrape(jurisdiction: str,
     try:
         row = conn.execute(
             """
-            SELECT started_at FROM scrape_runs
+            SELECT started_at FROM scrape_runs r
              WHERE jurisdiction=? AND finished_at IS NOT NULL AND error IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM bills b JOIN sessions s ON s.id = b.session_id
+                    WHERE s.jurisdiction = r.jurisdiction AND s.name=?
+                      AND b.last_scraped_at BETWEEN r.started_at AND r.finished_at)
+               AND NOT EXISTS (
+                   SELECT 1 FROM scrape_runs other
+                    WHERE other.jurisdiction = r.jurisdiction AND other.id <> r.id
+                      AND other.started_at <= r.finished_at
+                      AND (other.finished_at IS NULL OR other.finished_at >= r.started_at))
              ORDER BY started_at DESC LIMIT 1
             """,
-            (jurisdiction,),
+            (jurisdiction, session_name),
         ).fetchone()
     finally:
         conn.close()
     if not row:
         return None
-    return datetime.fromisoformat(row["started_at"])
+    # SQLite datetime('now') is UTC. The scraper compares Eastern wall times.
+    started = datetime.fromisoformat(row["started_at"]).replace(tzinfo=UTC)
+    return started.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
 
 
 def write(result: ScrapeResult, db_path: str = DEFAULT_DB) -> dict[str, int]:
