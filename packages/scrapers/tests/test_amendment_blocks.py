@@ -221,3 +221,81 @@ def test_replace_trailing_targets_the_final_occurrence():
 def test_replace_trailing_declines_when_not_at_the_end():
     _, ok = _replace_trailing("ends with a comma,", ".", "!")
     assert not ok
+
+
+_EDIT = " is amended by striking ``old text'' and inserting ``new text''.\n"
+_TAX = "The Internal Revenue Code of 1986.\nTITLE I--BENEFITS\nSEC. 101. RULES.\n"
+
+
+def _references(level, law):
+    return (f"Whenever in this {level} an amendment is expressed in terms of an amendment "
+            f"to a section, the reference shall be considered to be made to a section of the {law}.\n")
+
+
+def test_food_for_peace_subsection():
+    # H.R. 11270, enrolled. Use a simple edit to exercise the two headers.
+    text = (_TAX + "(a) References.--" + _references(
+        "subsection", "Food for Peace Act (7 U.S.C. 1691 et seq.)")
+        + "(1) Section 202" + _EDIT + "(2) Section 303" + _EDIT
+        + "(b) Section 24" + _EDIT)
+    inline = text.replace("\n(b)", " (b)")
+    assert parse_bill_amendments(inline)[-1].target == "26 USC 24"
+    first, second, after = parse_bill_amendments(text)
+    for block in (first, second):
+        assert block.target.startswith("unresolved:")
+        assert "Food for Peace Act" in block.operations[0].scope_review
+    assert after.target == "26 USC 24"
+    assert not after.operations[0].scope_review
+
+
+def test_social_security_clause_blocks_the_patch_even_without_a_note():
+    from axiom_bills._common.amendment_blocks import apply_op
+
+    clause = _references("title", "Social Security Act")
+    for intro in (_TAX, ""):
+        block, = parse_bill_amendments(intro + clause + "Section 223" + _EDIT)
+        assert block.target == "unresolved:223"
+        op, = block.operations
+        assert op.target == block.target
+        assert "Social Security Act" in op.scope_review
+        assert apply_op(op, "old text", block.target) == ("old text", False, op.scope_review)
+
+
+def test_only_covering_clauses_count():
+    text = (_TAX + _references("title", "Social Security Act")
+            + "Section 223 of the Internal Revenue Code of 1986" + _EDIT
+            + _references("section", "Internal Revenue Code of 1986")
+            + "Section 223" + _EDIT + "TITLE II--TAX\nSEC. 201. TAX.\n"
+            + _references("title", "1986 Code") + "Section 24" + _EDIT)
+    explicit, overlap, after = parse_bill_amendments(text)
+    assert explicit.target == "26 USC 223"
+    assert overlap.target == "unresolved:223"
+    assert "Social Security Act" in overlap.operations[0].scope_review
+    assert after.target == "26 USC 24"
+    assert not after.operations[0].scope_review
+
+
+def test_act_clause_crosses_titles_but_quoted_clause_does_not_count():
+    clause = _references("Act", "Social Security Act")
+    header = "TITLE II--MORE\nSEC. 201. MORE.\nSection 223" + _EDIT
+    quoted, = parse_bill_amendments(_TAX + "``" + clause + "''\n" + header)
+    assert quoted.target == "26 USC 223"
+    held, = parse_bill_amendments("SEC. 1. RULES.\n" + clause + _TAX + header)
+    assert held.target == "unresolved:223"
+
+
+def test_a_quoted_example_is_not_the_bills_rule():
+    example = '"' + _references("title", "Social Security Act").strip() + '"\n'
+    block, = parse_bill_amendments(_TAX + example + "Section 24" + _EDIT)
+    assert block.target == "26 USC 24"
+
+
+def test_subsection_ends_at_the_next_section_and_keeps_a_note_warning():
+    text = (_TAX + "Section 5 of the Foo Act (42 U.S.C. 1395 note)" + _EDIT
+            + "(a) " + _references("subsection", "Food for Peace Act")
+            + "Section 202" + _EDIT + "SEC. 102. TAX.\nSection 24" + _EDIT)
+    _, held, after = parse_bill_amendments(text)
+    assert held.target == "unresolved:202"
+    assert any("Food for Peace Act" in warning for warning in held.parse_warnings)
+    assert held.operations[0].scope_review
+    assert after.target == "26 USC 24"

@@ -729,11 +729,16 @@ def _has_malformed_label(header: str, lead: str = "") -> bool:
 # provision of the Internal Revenue Code of 1986." It isn't read when it has an
 # exception, other than "as otherwise expressly provided", in its own words or
 # later in its section.
-_CLAUSE_RE = re.compile(
+_CLAUSE_START = (
     r"\bwhenever\s+in\s+this\s+(?P<level>[a-z]+),?\s+an\s+amendment\b[^.;()]{0,120}?"
     r"\ba\s+section\b[^.;()]{0,40}?\bthe\s+reference\s+shall\s+be\s+considered\s+to\s+be"
-    r"\s+made\s+to\s+a\s+section(?:\s+or\s+other\s+provision)?\s+of\s+the\s+Internal"
-    r"\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
+    r"\s+made\s+to\s+a\s+section(?:\s+or\s+other\s+provision)?\s+of\s+the\s+")
+_CLAUSE_RE = re.compile(
+    _CLAUSE_START + r"Internal\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
+_NAMED_CLAUSE_RE = re.compile(
+    _CLAUSE_START + r"(?P<law>[^.;()]{1,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
+    r"(?:\s*\([^()]*\))?\.", re.IGNORECASE)
+_SUBSECTION_RE = re.compile(r"(?:^[ \t]*|(?<=\.)[ \t]+)\([a-z]{1,2}\)\s+", re.MULTILINE)
 _CLAUSE_LEAD_RE = re.compile(
     r"\s*(?:(?:except\s+as|unless)\s+otherwise\s+(?:(?:expressly|specifically)\s+)?"
     r"(?:provided|stated|specified)(?:\s+in\s+this\s+[a-z]+)?,\s*)?", re.IGNORECASE)
@@ -781,6 +786,33 @@ def _names_only_the_code(text: str, at: int) -> bool:
     sentence = _sentence_before(text, at) + text[at:at + (end.start() if end else 700)]
     sentence = re.sub(r"\s+", " ", sentence)
     return "internal revenue code" in sentence.lower() and not _OTHER_LAW_RE.search(sentence)
+
+
+def _other_law_clauses(bill_text: str) -> list[tuple[int, int, str]]:
+    """Keep independent ranges so a later Code clause cannot erase a conflict."""
+    text = _mask(bill_text, _MARGIN_RE)
+    ranges = []
+    for clause in _NAMED_CLAUSE_RE.finditer(text):
+        law = _norm_ws(clause["law"])
+        if law.lower() in ("internal revenue code", "internal revenue code of 1986", "1986 code"):
+            continue
+        if _in_quotation(text, clause.start()) or text.count('"', 0, clause.start()) % 2:
+            continue
+        level = clause["level"].lower()
+        if level == "act":
+            end = len(text)
+        else:
+            ends = _ENDS.get("section" if level == "subsection" else level)
+            if not ends:
+                continue
+            end = next((m.start() for m in _HEADING_RE.finditer(text, clause.end())
+                        if (m["level"] or "section").lower() in ends.split()
+                        and not _in_quotation(text, m.start())), len(text))
+            if level == "subsection":
+                end = next((m.start() for m in _SUBSECTION_RE.finditer(text, clause.end(), end)
+                            if not _in_quotation(text, m.start())), end)
+        ranges.append((clause.end(), end, law))
+    return ranges
 
 
 def _settled_by_clause(bill_text: str) -> list[tuple[int, int]]:
@@ -844,7 +876,8 @@ def _is_bare(header: re.Match) -> bool:
     return _BARE_RE.fullmatch(_without_descriptions(_mask(rest, _MARGIN_RE))) is not None
 
 
-def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]) -> None:
+def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock],
+                     clause_reviews: dict[int, str]) -> None:
     """Mark every op of a block whose header leaves its target in doubt.
 
     Marks only: each op keeps its target, verb, payload and place (#120).
@@ -873,7 +906,7 @@ def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]
     for order in (sorted(range(len(headers)), key=starts.__getitem__), range(len(headers))):
         in_text, before, last = not isinstance(order, range), 0, None
         for i in order:
-            if " USC " not in blocks[i].target and i not in notes:
+            if " USC " not in blocks[i].target and i not in notes and i not in clause_reviews:
                 continue
             if i not in notes and _resolve_target(texts[i], headers[i][1]) is None:
                 if not _CHAIN_REF_RE.search(texts[i]):
@@ -888,7 +921,11 @@ def _mark_for_review(bill_text: str, headers: list, blocks: list[AmendmentBlock]
             before, last = starts[i], i
 
     for i, block in enumerate(blocks):
+        # Keep the law visible even without parsed ops or with a prior note hold.
+        if i in clause_reviews:
+            block.parse_warnings.append(clause_reviews[i])
         reason = (NOTE_REVIEW if i in notes else CONTEXT_REVIEW if i in doubtful
+                  else clause_reviews[i] if i in clause_reviews
                   else LABEL_REVIEW if _has_malformed_label(texts[i], leads[i]) else "")
         for op in block.operations:
             op.scope_review = reason
@@ -1515,7 +1552,9 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
     blocks: list[AmendmentBlock] = []
     chain_title: str | None = None
     headers = list(_gather_headers(bill_text))
-    for m, sect in headers:
+    clauses = _other_law_clauses(bill_text)
+    clause_reviews = {}
+    for i, (m, sect) in enumerate(headers):
         header = m.group("header")
         # Whole-act blocks short-circuit target resolution: they don't
         # touch a specific section, so there's no corpus row to look up.
@@ -1526,16 +1565,20 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
                 parse_warnings=[],
             ))
             continue
-        context_title = _scan_context_title(bill_text[:m.start()], bill_text)
-        target = _resolve_target(header, sect,
-                                 context_title=context_title,
-                                 chain_title=chain_title)
-        if target and not target.startswith("unresolved"):
-            mt = re.match(r"(\d+)\s+USC\b", target)
-            if mt:
-                chain_title = mt.group(1)
+        laws = [law for start, end, law in clauses if start <= m.start() < end]
+        if laws and _is_bare(m):
+            target = f"unresolved:{sect}"
+            clause_reviews[i] = (
+                "the bill assigns bare section references to the " + " and the ".join(laws))
         else:
-            target = _classify_non_usc(header, sect) or target
+            context_title = _scan_context_title(bill_text[:m.start()], bill_text)
+            target = _resolve_target(header, sect, context_title, chain_title)
+            if target and not target.startswith("unresolved"):
+                mt = re.match(r"(\d+)\s+USC\b", target)
+                if mt:
+                    chain_title = mt.group(1)
+            else:
+                target = _classify_non_usc(header, sect) or target
         if target is None:
             # Couldn't resolve the citation. Record as a fully-unparsed block.
             blocks.append(AmendmentBlock(
@@ -1588,7 +1631,7 @@ def parse_bill_amendments(bill_text: str) -> list[AmendmentBlock]:
             raw=bill_text[m.start():end],
             parse_warnings=warnings,
         ))
-    _mark_for_review(bill_text, headers, blocks)
+    _mark_for_review(bill_text, headers, blocks, clause_reviews)
     return blocks
 
 
