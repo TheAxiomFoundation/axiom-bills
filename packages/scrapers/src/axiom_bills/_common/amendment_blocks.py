@@ -736,8 +736,7 @@ _CLAUSE_START = (
 _CLAUSE_RE = re.compile(
     _CLAUSE_START + r"Internal\s+Revenue\s+Code(?:\s+of\s+1986)?\.", re.IGNORECASE)
 _NAMED_CLAUSE_RE = re.compile(
-    _CLAUSE_START + r"(?P<law>title\s+\d+,\s+United\s+States\s+Code"
-    r"|[^.;()]{0,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
+    _CLAUSE_START + r"(?P<law>[^.;()]{0,150}?\b(?:Act|Code)(?:\s+of\s+\d{4})?)"
     r"(?:\s*\([^()]*\))?\.", re.IGNORECASE)
 _TAX_CODE_NAMES = {
     "internal revenue code", "internal revenue code of 1954", "internal revenue code of 1986",
