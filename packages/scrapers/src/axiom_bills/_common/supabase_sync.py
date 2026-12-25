@@ -356,7 +356,7 @@ def _action_rows(
 
     An undated action is left out, and updates nothing, when a dated row of its
     chamber has its text: that row may be an old copy or a real event. Its date
-    is the earliest such date, falling back to its own stored stand-in.
+    is the earliest such date outside year 1, or else its own stored stand-in.
     """
     actions: dict[tuple[str, str], dict] = {}
     dated_texts: dict[tuple[str, str | None, str], datetime] = {}
@@ -364,6 +364,8 @@ def _action_rows(
     def add_dated(row: dict) -> None:
         text = (row["bill_id"], row["chamber"], row["action_text"])
         when = action_instant(row["occurred_at"])
+        if when.year == 1:  # An empty date that an earlier refresh stored as a real one.
+            return
         dated_texts[text] = min(when, dated_texts.get(text, when))
 
     for row in local.execute("""
@@ -599,8 +601,9 @@ def sync(db_path: str) -> dict[str, int]:
         for row in bills_rows:
             status_action = status_actions.get(row["id"])
             row["id"] = bill_id_map[row["id"]]
-            # An undated action gives the status the date of its stored row, so
-            # that the bill and its history show the same one.
+            # An undated action gives the status the date of the earliest dated
+            # row with its chamber and text, even if it has a stored row of its
+            # own. Without a dated row, it gives the date of its own stored row.
             row["current_status_at"] = undated_since.get(
                 (row["id"], status_action), row["current_status_at"])
             scraped_at.append({column: row[column] for column in (

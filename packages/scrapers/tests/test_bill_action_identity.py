@@ -572,17 +572,73 @@ def test_a_bad_date_still_allows_a_real_fallback_after_year_one() -> None:
     assert scraped.actions[0].occurred_at.date() == date(2025, 1, 16)
 
 
-def test_massachusetts_skips_year_one_in_history() -> None:
-    history = [{"Action": "Read", "Date": "0001-01-01T00:00:00Z"}]
-    [action] = parse_massachusetts(sponsor(GOOD), history, summary={}, session=Session(name="194th")).actions
-    assert (action.action_text, action.occurred_at) == ("Filed", datetime.fromisoformat(GOOD))
+def massachusetts(*history: tuple[str, str | None], detail: dict = NAMED) -> Bill:
+    rows = [{"Action": text, "Date": raw} for text, raw in history]
+    session = Session(name="194th", start_date=date(2025, 1, 1))
+    return parse_massachusetts(detail, rows, summary={}, session=session)
 
 
-@pytest.mark.parametrize("days", [(0, 3, 5), (5, 3, 0), (None, 3, 5), (3, 3, 5)])
+COMMITTEE = ("Referred to the committee on Education", "2025-02-27T10:00:00")
+EMPTY = pytest.mark.parametrize("empty", [None, "", " ", "0001-01-01T00:00:00", "0001-01-01T00:00:00Z"])
+
+
+@EMPTY
+def test_massachusetts_keeps_a_history_row_with_an_empty_date(remote, empty) -> None:
+    scraped = massachusetts(("Signed by the Governor", empty), COMMITTEE)
+    assert [(a.action_text, a.occurred_at, a.undated) for a in scraped.actions] == [
+        (COMMITTEE[0], datetime(2025, 2, 27, 10), False), ("Signed by the Governor", datetime(2025, 1, 1), True)]
+    remote.refresh(scraped)
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("signed", "2025-01-01")
+
+
+@EMPTY
+def test_a_massachusetts_status_with_a_date_goes_before_one_without(remote, empty) -> None:
+    remote.refresh(massachusetts(("Rules suspended", empty), COMMITTEE))
+    [row] = remote.tables["bills"].values()
+    assert (row["current_status"], row["current_status_at"][:10]) == ("in_committee", "2025-02-27")
+
+
+@EMPTY
+def test_a_massachusetts_history_with_no_date_still_has_its_filing(empty) -> None:
+    scraped = massachusetts(("Read", empty), detail=sponsor(GOOD))
+    assert [(a.action_text, a.occurred_at, a.undated) for a in scraped.actions] == [
+        ("Filed", datetime.fromisoformat(GOOD), False), ("Read", datetime(2025, 1, 1), True)]
+
+
+def test_massachusetts_still_leaves_out_a_history_row_whose_date_cannot_be_read() -> None:
+    assert [a.action_text for a in massachusetts(("Read", BAD), COMMITTEE).actions] == [COMMITTEE[0]]
+
+
+YEAR_ONE = datetime(1, 1, 1, tzinfo=UTC)
+
+
+def test_a_stored_year_one_row_does_not_date_a_status(remote) -> None:
+    old = signed(0).model_copy(update={"occurred_at": YEAR_ONE})
+    remote.refresh(bill(signed(0, undated=True)))
+    remote.refresh(bill(old))
+    assert len(remote.actions()) == 2
+    remote.refresh(bill(signed(5, undated=True)))
+    [row] = remote.tables["bills"].values()
+    assert row["current_status_at"] == signed(0).occurred_at.isoformat()
+
+
+def test_a_stored_year_one_filing_gives_way_to_the_stand_in(remote) -> None:
+    scraped = massachusetts(detail=sponsor("0001-01-01T00:00:00"))
+    [filing] = scraped.actions
+    old = filing.model_copy(update={"occurred_at": YEAR_ONE, "undated": False})
+    remote.refresh(scraped.model_copy(update={"actions": [old]}))
+    for _ in range(2):
+        remote.refresh(scraped)
+        [row] = remote.tables["bills"].values()
+        assert row["current_status_at"][:10] == "2025-01-01"
+        assert len(remote.actions()) == 2
+
+
+@pytest.mark.parametrize("days", [(0, 3, 5), (5, 3, 0)])
 def test_an_undated_refresh_keeps_the_known_status_date(remote, days) -> None:
     first, real, last = days
-    if first is not None:
-        remote.refresh(bill(signed(first, undated=True)))
+    remote.refresh(bill(signed(first, undated=True)))
     remote.refresh(bill(signed(real)))
     before = remote.actions()
     remote.refresh(bill(signed(last, undated=True)))

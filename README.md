@@ -174,7 +174,9 @@ status, for example), and writes only new or changed actions.
   second action.
 - For an undated status, the bill shows the earliest dated action with the
   same text and chamber. Without one it keeps the first stand-in. A status
-  that returns in the same words still shows its first date.
+  that returns in the same words shows the earliest date that the source gave,
+  even if a refresh saw the status before it. A stored date in year 1 doesn't
+  count.
 - An undated action adds and updates nothing when a dated row of its chamber has
   the same text. Earlier refreshes stored such statuses as dated rows, so a
   corrected status or URL doesn't reach those.
@@ -191,8 +193,14 @@ and `Date` wins, on every feed. For a Massachusetts bill with no history, the
 filing takes the date in the bill's detail, then the one in the summary. If a
 source gives dates for one of these and none can be read, the whole refresh of
 that state stops, stores nothing and names the bill, even if Delaware's item is
-one the scraper would drop, such as one with no link. Delaware, Massachusetts and
-Maryland all treat a date in year 1 as empty.
+one the scraper would drop, such as one with no link.
+
+Delaware, Massachusetts and Maryland all treat a date in year 1 as empty. An
+action with an empty date is kept as undated, except in Maryland, whose status
+comes from a field of its own. In Massachusetts the session's start stands in for
+the date, in the history as in the filing, and a bill whose history has no date
+at all also gets its filing. A Massachusetts history row whose date is given but
+can't be read is left out.
 
 The FastAPI service in `packages/api/` is kept for local development
 convenience (the dev proxy was removed). Production no longer runs it.

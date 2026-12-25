@@ -88,13 +88,14 @@ def parse_bill(detail: dict, action_rows: list[dict], *, summary: dict, session:
     if not number:
         return None
     title = _clean_text(_get(detail, "Title") or _get(summary, "Title")) or number
-    actions = _actions(action_rows, number)
-    if not actions:
+    # The session's start stands in for a date the source doesn't give.
+    session_start = session.start_date and datetime.combine(session.start_date, time.min)
+    stand_in = session_start or datetime.now()
+    actions = _actions(action_rows, number, stand_in)
+    if all(action.undated for action in actions):
         filed_at = _filed_at(detail, summary, number)
-        # The session's start stands in for a date the source doesn't give.
-        session_start = session.start_date and datetime.combine(session.start_date, time.min)
-        actions.append(BillAction(
-            occurred_at=filed_at or session_start or datetime.now(),
+        actions.insert(0, BillAction(
+            occurred_at=filed_at or stand_in,
             chamber=_chamber_for_number(number),
             action_text="Filed",
             normalized_status=match_first("Filed", PATTERNS),
@@ -144,24 +145,33 @@ def _sponsor_role(sponsor: dict, *, primary: bool) -> str:
     return "primary sponsor" if primary else "cosponsor"
 
 
-def _actions(rows: list[dict], number: str) -> list[BillAction]:
+def _actions(rows: list[dict], number: str, stand_in: datetime) -> list[BillAction]:
+    """The dated actions in order, then the undated ones.
+
+    The first of two equal statuses gives a bill its date, so a dated one must
+    come first. A row whose date can't be read is left out.
+    """
     actions: list[BillAction] = []
     fallback_chamber = _chamber_for_number(number)
     for row in rows:
         if _get(row, "IsStricken"):
             continue
         text = _clean_text(_strip_tags(_get(row, "Action")))
-        occurred_at = _parse_datetime(_get(row, "Date"))
-        if not text or occurred_at is None or occurred_at.year == 1:
+        raw = _clean_text(_get(row, "Date"))
+        occurred_at = _parse_datetime(raw)
+        undated = raw is None or (occurred_at is not None and occurred_at.year == 1)
+        if not text or (occurred_at is None and not undated):
             continue
         actions.append(BillAction(
-            occurred_at=occurred_at,
+            occurred_at=stand_in if undated else occurred_at,
             chamber=_chamber(_get(row, "Branch")) or fallback_chamber,
             action_text=text,
             normalized_status=match_first(text, PATTERNS),
+            undated=undated,
         ))
-    actions.sort(key=lambda action: action.occurred_at)
-    return actions
+    dated = [action for action in actions if not action.undated]
+    dated.sort(key=lambda action: action.occurred_at)
+    return dated + [action for action in actions if action.undated]
 
 
 def _versions(detail: dict, number: str) -> list[BillVersion]:
