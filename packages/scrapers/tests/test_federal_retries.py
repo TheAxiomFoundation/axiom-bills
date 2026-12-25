@@ -155,7 +155,7 @@ def test_a_retry_does_not_move_the_date(congress, remote, refresh, monkeypatch) 
 
 
 @pytest.mark.parametrize(("args", "codes", "advances", "misses"), [
-    (("--bill", "hr/2"), (0, 0), False, []), (("--bill", "s/3"), (1, 0), False, ["119/hr/2"]),
+    (("--bill", "hr/2"), (0, 0), False, []), (("--bill", "s/3"), (1, 3), False, ["119/hr/2"]),
     (("--limit", "1"), (0, 3), False, ["119/hr/2"]), ((), (0, 3), True, ["119/s/3"]),
     (("--since", "2020-01-01"), (0, 3), True, ["119/s/3"]),
 ])
@@ -175,7 +175,7 @@ def test_a_failed_fetch_removes_nothing(congress, remote, refresh, machine, args
     date, run = remote.date, machine()
     remote.fail = [("POST", "federal_misses")]
     assert run(*args) == 1  # so the workflow doesn't sync, but someone might
-    assert run("sync") == 0
+    assert run("sync") == 3
     assert (remote.misses, remote.date) == (["119/hr/2"], date)
 
 
@@ -206,7 +206,7 @@ def test_scrapes_add_up_until_a_sync(congress, remote, machine) -> None:
     began, congress.broken = remote.now, {"s/3": NOT_FOUND}
     assert (run(), run("--bill", "hr/1"), run("sync")) == (0, 0, 3)
     assert remote.misses == ["119/s/3"] and remote.date > began
-    assert run("sync") == 0  # reported once
+    assert run("sync") == 3  # still waiting, even without new fetches
 
 
 def test_other_sessions_misses_are_reported_and_left_alone(congress, remote, machine) -> None:
@@ -427,10 +427,11 @@ def test_the_date_of_the_121st_congress_has_its_name(congress, remote, refresh) 
 
 
 @pytest.fixture
-def retry_service(monkeypatch):
+def retry_service(monkeypatch, congress):  # noqa: F811
     from unittest.mock import MagicMock
 
     client = MagicMock()
+    client.congress = congress
     client.__enter__.return_value = client
     monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test")
     monkeypatch.setattr(supabase_sync, "_client", lambda: client)
@@ -439,14 +440,14 @@ def retry_service(monkeypatch):
     monkeypatch.setattr(cli, "_store_federal_dates", client.store)
     monkeypatch.setattr(cli, "_federal_fetches", client.fetches)
     monkeypatch.setattr(cli, "connect", client.connect)
-    monkeypatch.setattr(supabase_sync, "sync", lambda _: {})
+    monkeypatch.setattr(supabase_sync, "sync", lambda _: {"sessions": 1})
     client.newest.return_value = None
     client.fetches.return_value = []
     return client
 
 
-def test_transition_read_retries(congress, retry_service):
-    congress.listed = []
+def test_transition_read_retries(retry_service):
+    retry_service.congress.listed = []
     rows = [{"session_name": name + " Congress", "bill_id": f"hr/{i}"}
             for i, name in enumerate(["102nd", "102th", "102st", "103th"], 1)]
 
@@ -476,14 +477,14 @@ def test_transition_settle_retries(retry_service):
 @pytest.mark.parametrize("limited, newest, stops", [
     (True, None, True), (False, None, False), (True, BEFORE, False),
 ])
-def test_transition_missing_table(congress, retry_service, limited, newest, stops):
+def test_transition_missing_table(retry_service, limited, newest, stops):
     retry_service.select.side_effect = RuntimeError("PGRST205")
     retry_service.newest.return_value = newest
     scraper = federal.FederalScraper(limit=1 if limited else None)
     if stops:
         with pytest.raises(cli.click.ClickException, match="--limit"):
             cli._take_up_federal_misses(scraper)
-        assert congress.requested == []
+        assert retry_service.congress.requested == []
     else:
         assert cli._take_up_federal_misses(scraper) is None
 
@@ -492,7 +493,7 @@ def test_transition_missing_table(congress, retry_service, limited, newest, stop
     (None, None, BEGINNING), (EARLIER, None, EARLIER),
     (EARLIER, BEFORE, EARLIER), (BEFORE, EARLIER, EARLIER),
 ])
-def test_transition_initial_dates(congress, retry_service, since, newest, expected):
+def test_transition_initial_dates(retry_service, since, newest, expected):
     retry_service.select.side_effect = [[], [], [{"began_at": BEFORE}]]
     retry_service.newest.side_effect = lambda name: newest if name == "118th Congress" else BEFORE
     scraper = federal.FederalScraper(congress=118, since=cli._parse_since_cursor(since) if since else None)
@@ -520,3 +521,18 @@ def test_transition_sync_before_migration(retry_service):
     retry_service.select.side_effect = RuntimeError("PGRST205")
     assert CliRunner().invoke(cli.main, ["sync-supabase"]).exit_code == 0
     retry_service.select.assert_called_once()
+
+
+def test_transition_local_only_sync(monkeypatch, retry_service):
+    monkeypatch.setattr(supabase_sync, "sync", lambda _: {})
+    retry_service.select.side_effect = AssertionError("no remote configured")
+    assert CliRunner().invoke(cli.main, ["sync-supabase"]).exit_code == 0
+    retry_service.select.assert_not_called()
+
+
+def test_transition_marker_does_not_rename_session(retry_service):
+    retry_service.fetches.return_value = [
+        {"session_name": "102nd Congress", "bill_id": "", "began_at": BEFORE}]
+    retry_service.select.return_value = []
+    assert cli._settle_federal_misses() == []
+    retry_service.store.assert_called_once_with(retry_service, {"102nd Congress": BEFORE})

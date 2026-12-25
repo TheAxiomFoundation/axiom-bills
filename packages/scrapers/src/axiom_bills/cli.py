@@ -1197,6 +1197,8 @@ def sync_supabase() -> None:
     counts = sync(DEFAULT_DB)
     for table, n in counts.items():
         click.echo(f"  {table:<22} {n}")
+    if not counts.get("sessions"):
+        return
     # Even an empty federal scrape writes its session. State-only jobs
     # must not fail on another workflow's federal retries.
     with connect(DEFAULT_DB) as conn:
