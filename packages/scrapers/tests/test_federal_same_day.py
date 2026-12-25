@@ -1,7 +1,7 @@
 """Bills that reach the list on the day of an earlier refresh."""
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -189,3 +189,70 @@ def test_a_long_day_still_leaves_time_for_retries(congress, monkeypatch, minutes
         numbers.append(bill.number)
         now[0] += minutes_a_bill * 60
     assert numbers == ["S.1", *(f"H.R.{number}" for number in range(1, retried + 1))]
+
+
+@pytest.mark.parametrize(("cursor", "updated", "read", "uncertain"), [
+    ("2027-01-03T00:05", "2027-01-02T23:55:00-08:00", True, False),
+    ("2027-01-03T00:05", "2027-01-02T23:55:00-05:00", True, True),
+    ("2027-01-03T00:05", "2027-01-02", True, True),
+    ("2027-01-03T02:00", "2027-01-02", False, False),
+    ("2027-03-14T03:56", "2027-03-14T01:55:00-05:00", True, True),
+    ("2027-03-14T03:56", "2027-03-14T00:56", True, True),
+    ("2027-03-14T03:56", "2027-03-14T00:55:59", False, False),
+    ("2027-11-07T01:30-05:00", "2027-11-07T01:15-05:00", True, False),
+    ("2027-11-07T02:30", "2027-11-07T01:29:59-04:00", False, False),
+    ("0001-01-01", "2027-01-03T13:00Z", True, False),
+    ("2027-01-03T13:00", "2027-01-03T11:00", True, True),
+    ("2027-01-03T13:00", "2027-01-03T10:59:59", False, False),
+    ("2027-01-03T13:00", "2027-01-03T13:00", True, True),
+    ("2027-01-03T00:00", "2027-01-03T00:00Z", True, True),
+    ("2027-01-03T13:00", "2027-01-03T00:00:00.001", False, False),
+    ("2027-12-31T00:00", "2027-12-30T22:00", True, True),
+])
+def test_refresh_window(congress, cursor, updated, read, uncertain):  # noqa: F811
+    congress.listed = ["hr/1"]
+    congress.updated = {"hr/1": updated}
+    scraper = federal.FederalScraper(since=cli._parse_since_cursor(cursor))
+    assert list(scraper._list_bill_ids()) == (["hr/1"] if read else [])
+    assert scraper.maybe_unchanged == ({"hr/1"} if uncertain else set())
+
+
+@pytest.mark.parametrize(("last", "pages"), [
+    ("2027-01-02T11:00", 2),
+    ("2027-01-02T10:59:59", 1),
+])
+def test_list_stops_only_beyond_the_extra_day(congress, last, pages):  # noqa: F811
+    congress.listed = ["hr/1"]
+    congress.updated = {"hr/1": last}
+    assert collect(since=datetime(2027, 1, 3, 13)) == ([], "")
+    assert congress.requested == ["119/"] * pages
+
+
+def test_out_of_order_page_does_not_hide_a_newer_bill(congress):  # noqa: F811
+    congress.listed = ["hr/1", "hr/2", "hr/3"]
+    congress.updated = {"hr/1": "2026-12-31", "hr/2": "2027-01-03", "hr/3": "2027-01-03T14:00"}
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2", "H.R.3"], "")
+
+
+def test_extreme_offsets_across_pages(congress):  # noqa: F811
+    # The written times descend, but the instants are almost 26 hours apart.
+    congress.listed = ["hr/1"] * 250 + ["hr/2"]
+    congress.updated = {"hr/1": "2027-01-03T04:01+14:00", "hr/2": "2027-01-03T04:00-12:00"}
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2"], "")
+
+
+@pytest.mark.parametrize("cursor", [
+    "2027-01-03T11:59", "2027-01-03T12:01", "2027-03-14T03:56",
+    "2027-11-07T01:30", "2027-12-31T00:00",
+])
+def test_offsets_at_the_overlap_edges(congress, cursor):  # noqa: F811
+    since = datetime.fromisoformat(cursor)
+    edge = since.replace(tzinfo=NEW_YORK).astimezone(UTC) - timedelta(hours=2)
+    congress.updated = {
+        f"hr/{number}": (edge - timedelta(seconds=second)).astimezone(timezone(timedelta(hours=offset))).isoformat()
+        for offset in range(-12, 15)
+        for second, number in enumerate((2 * offset + 25, 2 * offset + 26))
+    }
+    congress.listed = sorted(congress.updated, key=congress.updated.get, reverse=True)
+    scraper = federal.FederalScraper(since=since)
+    assert set(scraper._list_bill_ids()) == {f"hr/{n}" for n in range(1, 55, 2)}

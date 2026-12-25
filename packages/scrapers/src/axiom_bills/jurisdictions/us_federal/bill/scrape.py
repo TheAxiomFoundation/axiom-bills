@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import UTC, datetime, time as day_time, timedelta
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -130,9 +130,6 @@ class FederalScraper(BillScraper):
         # "hr/7024". Useful for targeted backfills like pulling a known
         # tax bill into the index.
         self.bill_ids = bill_ids
-        # When set, stop paginating once Congress.gov returns a bill whose
-        # updateDate is before the day of this cursor. Skips the bulk of the
-        # 6500+-bill Congress on routine refresh runs.
         self.since = since
         # Bills whose listed date doesn't show that they changed after the cursor. An
         # earlier run may have read them as they are now.
@@ -238,29 +235,19 @@ class FederalScraper(BillScraper):
         return payload if isinstance(payload, dict) else {}
 
     def _list_bill_ids(self) -> Iterator[str]:
-        for place, stub in self._list_bills():
+        for place, stub, uncertain in self._list_bills():
             if not (isinstance(stub, dict) and stub.get("type") and stub.get("number")):
                 raise ScrapeFailed(f"The bill list has no bill type or number at {place}")
             bill_id = f"{stub['type']}/{stub['number']}".lower()
-            updated = stub.get("updateDate")
-            if self.since is not None and updated:
-                at = _parse_update_date(updated)
-                if _has_time(updated) and at < self.since - LIST_OVERLAP:
-                    continue
-                if at < self.since:
-                    self.maybe_unchanged.add(bill_id)
+            if uncertain:
+                self.maybe_unchanged.add(bill_id)
             yield bill_id
 
     def _list_bills(self):
-        """Paginate the recent-bills endpoint for the active Congress.
-
-        Sorted by updateDate desc. If a `since` cursor is set, stop the
-        moment we see a bill from before its day — that's the rest of the
-        Congress, unchanged since our last successful refresh, and not
-        worth touching. The cursor's own day is listed again in full: the list
-        may give only a day, which doesn't tell a bill the last refresh read
-        from one that came after it.
-        """
+        """Filter each page by elapsed time before deciding whether to request another."""
+        cursor = self.since.replace(tzinfo=ET, fold=0).astimezone(UTC) if self.since else None
+        past_window = False
+        out_of_order = False
         offset = 0
         page_size = 250
         while True:
@@ -275,11 +262,26 @@ class FederalScraper(BillScraper):
             if not stubs:
                 return
             for position, stub in enumerate(stubs, start=1):
-                if self.since is not None and isinstance(stub, dict):
-                    upd = stub.get("updateDate")
-                    if upd and _update_day(upd) < self.since.date():
-                        return
-                yield f"page {offset // page_size + 1}, position {position}", stub
+                updated = stub.get("updateDate") if isinstance(stub, dict) else None
+                uncertain = False
+                if cursor and updated:
+                    earliest, latest = _parse_update_date(updated)
+                    age = cursor - latest
+                    # Allow a plain day below a timestamp. Written times can also
+                    # descend from +14 to -12, up to 26 hours apart as instants.
+                    margin = max(timedelta(days=1), latest.utcoffset() + timedelta(hours=12))
+                    if age > LIST_OVERLAP + margin:
+                        past_window = True
+                        continue
+                    if age > LIST_OVERLAP:
+                        continue
+                    uncertain = earliest <= cursor
+                if past_window:
+                    # A newer entry followed the cutoff. Don't trust later pages to be sorted.
+                    out_of_order = True
+                yield f"page {offset // page_size + 1}, position {position}", stub, uncertain
+            if past_window and not out_of_order:
+                return
             offset += page_size
             if self.limit is not None and offset >= self.limit:
                 return
@@ -423,35 +425,14 @@ def _url_slug(bill_type: str) -> str:
     }.get(bill_type, bill_type)
 
 
-def _parse_update_date(s: str) -> datetime:
-    """Congress.gov's updateDate is sometimes 'YYYY-MM-DD', sometimes ISO.
-
-    Returns a naive datetime in local time so it can be compared directly
-    against the naive `started_at` we read out of SQLite (those rows are
-    written by datetime('now') and stored without tz).
-    """
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        dt = datetime.fromisoformat(s + "T00:00:00")
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(ET).replace(tzinfo=None)
-    return dt
-
-
-def _update_day(s: str) -> date:
-    """The day of an updateDate, as written.
-
-    2027-01-03T02:00:00Z is still January 2 in Washington, but the list can have
-    a plain 2027-01-03 after it.
-    """
-    return datetime.fromisoformat(s).date()
-
-
-def _has_time(s: str) -> bool:
-    """Whether an updateDate says more than the day. Midnight may only stand for one."""
+def _parse_update_date(s: str) -> tuple[datetime, datetime]:
+    """Earliest and latest possible instants. Midnight may stand for a whole Washington day."""
     written = datetime.fromisoformat(s)
-    return (written.hour, written.minute, written.second) != (0, 0, 0)
+    if written.time() == day_time.min:
+        start = written.replace(tzinfo=ET)
+        return start, datetime.combine(start.date(), day_time.max, tzinfo=ET)
+    at = written if written.tzinfo else written.replace(tzinfo=ET)
+    return at, at
 
 
 def _current_congress() -> int:

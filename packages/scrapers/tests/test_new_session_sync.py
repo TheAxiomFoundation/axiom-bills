@@ -447,19 +447,20 @@ def test_transition_local_time(monkeypatch, month, hour):
     conn.execute.return_value.fetchone.return_value = {"started_at": f"{day} 18:00:00"}
     since = db.last_successful_scrape("us", "120th Congress")
     assert since == datetime(2027, month, 3, hour)
-    assert federal._parse_update_date(f"{day}T17:59:59Z") < since
-    assert federal._parse_update_date(f"{day}T19:00:00Z") > since
+    cursor = since.replace(tzinfo=NEW_YORK)
+    assert federal._parse_update_date(f"{day}T17:59:59Z")[1] < cursor
+    assert federal._parse_update_date(f"{day}T19:00:00Z")[0] > cursor
 
 
-@pytest.mark.parametrize("args, expected", [
-    ([], 0), (["--since", "2026-12-30"], 2), (["--bill", "hr/1"], 1),
+@pytest.mark.parametrize("args, hour, expected", [
+    ([], 0, 2), ([], 2, 0), (["--since", "2026-12-30"], 2, 2), (["--bill", "hr/1"], 2, 1),
 ])
-def test_transition_cli_cursor(monkeypatch, args, expected):
+def test_transition_cli_cursor(monkeypatch, args, hour, expected):
     from unittest.mock import Mock
 
     _on(monkeypatch, datetime(2027, 1, 3, 12, tzinfo=NEW_YORK))
     monkeypatch.setattr(base, "RateLimitedClient", lambda **_: FakeHttp())
-    lookup = Mock(return_value=datetime(2027, 1, 2))
+    lookup = Mock(return_value=datetime(2027, 1, 2, hour))
     monkeypatch.setattr(cli, "last_successful_scrape", lookup)
     result = CliRunner().invoke(cli.main, ["scrape", "-j", "us", "--dry-run", *args])
     assert result.exit_code == 0, result.output
