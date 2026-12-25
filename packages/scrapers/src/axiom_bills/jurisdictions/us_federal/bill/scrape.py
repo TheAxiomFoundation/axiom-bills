@@ -15,8 +15,9 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from datetime import datetime
-from typing import Iterator
+from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -61,6 +62,10 @@ TYPE_DISPLAY: dict[str, str] = {
 }
 
 ET = ZoneInfo("America/New_York")
+# How many missed bills an ordinary run retries, and until when, to stay inside the
+# job's hour. A full refresh has five hours and tries them all.
+MAX_RETRIES = 200
+RETRY_MINUTES = 20
 BILL_ID = re.compile(rf"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]{{0,4}}")
 
 
@@ -124,6 +129,10 @@ class FederalScraper(BillScraper):
         # updateDate is older than this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
+        self.pending: list[str] = []  # bills earlier runs missed, longest wait first
+        # Remembers the bills this run misses. Without it, the first one ends the run.
+        self.save_misses: Callable[[list[str]], None] | None = None
+        self.fetched: list[str] = []
 
     def session(self) -> Session:
         return Session(
@@ -149,9 +158,10 @@ class FederalScraper(BillScraper):
         Internal pagination breaks early on the since-cursor so refresh
         runs don't traverse the entire Congress every time.
 
-        Raises ScrapeFailed at the first bill it can't read: going on would move
-        the cursor past that bill.
+        Raises ScrapeFailed at the first bill it can't read, unless save_misses is
+        set: going on would move the cursor past that bill.
         """
+        started = time.monotonic()
         if self.bill_ids:
             bill_ids = [bill_id.strip().lower() for bill_id in self.bill_ids]
         else:
@@ -160,22 +170,43 @@ class FederalScraper(BillScraper):
                 # Read it all first: saving only the newest would move the cursor past the rest.
                 bill_ids = list(bill_ids)
 
-        count, seen = 0, set()
+        relisted: list[str] = []
+        if self.pending:
+            # Missed bills come last. Those the list has again have changed, so they go first.
+            relisted = list(dict.fromkeys(b for b in bill_ids if b in self.pending))
+            bill_ids = [b for b in bill_ids if b not in self.pending] + relisted + self.pending
+
+        count, retries, seen, missed = 0, 0, set(), []
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
+            if self.since is not None and bill_id in self.pending:
+                if retries >= MAX_RETRIES or time.monotonic() - started >= RETRY_MINUTES * 60:
+                    break
+                retries += 1
             seen.add(bill_id)
-            if not BILL_ID.fullmatch(bill_id):
-                raise ScrapeFailed(f"Couldn't read {bill_id!r}: not an id like hr/7024")
+            problem = None if BILL_ID.fullmatch(bill_id) else f"{bill_id!r}: not an id like hr/7024"
             try:
-                full = self._fetch_bill(bill_id)
+                full = None if problem else self._fetch_bill(bill_id)
             except Exception as error:
-                raise ScrapeFailed(f"Couldn't read {bill_id}: {_reason(error)}") from None
+                problem = f"{bill_id}: {_reason(error)}"
+            if problem:
+                if self.save_misses is None:
+                    raise ScrapeFailed(f"Couldn't read {problem}")
+                print(f"  missed {problem}", file=sys.stderr, flush=True)
+                missed.append(bill_id)
+                continue
+            self.fetched.append(bill_id)
             count += 1
             print(f"  [{count}] {full.number}", file=sys.stderr, flush=True)
             yield full
             if self.limit is not None and not self.bill_ids and count >= self.limit:
                 return
+
+        if self.save_misses:
+            # A bill listed again but not tried has a new update to miss. In this order,
+            # those that failed again are retried last.
+            self.save_misses([*(b for b in relisted if b not in seen), *missed])
 
     def _get(self, url: str, **params) -> dict:
         """One JSON reply. A failure's message has its status and never the API key."""
