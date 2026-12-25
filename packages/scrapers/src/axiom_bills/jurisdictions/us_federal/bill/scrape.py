@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
@@ -66,6 +66,11 @@ ET = ZoneInfo("America/New_York")
 # job's hour. A full refresh has five hours and tries them all.
 MAX_RETRIES = 200
 RETRY_MINUTES = 20
+# After a long list they get this long all the same, or a busy day would stop them.
+LEAST_RETRY_MINUTES = 5
+# How far before the cursor to read bills listed with a time. Some reach the list late,
+# and when the clocks go back, an update after the cursor can show an hour before it.
+LIST_OVERLAP = timedelta(hours=2)
 BILL_ID = re.compile(rf"({'|'.join(TYPE_CHAMBER)})/[1-9][0-9]{{0,4}}")
 
 
@@ -129,8 +134,8 @@ class FederalScraper(BillScraper):
         # updateDate is before the day of this cursor. Skips the bulk of the
         # 6500+-bill Congress on routine refresh runs.
         self.since = since
-        # Bills listed with a time before the cursor, or only its day. An earlier
-        # run may have read them as they are now.
+        # Bills whose listed date doesn't show that they changed after the cursor. An
+        # earlier run may have read them as they are now.
         self.maybe_unchanged: set[str] = set()
         self.pending: list[str] = []  # bills earlier runs missed, longest wait first
         # Remembers the bills this run misses. Without it, the first one ends the run.
@@ -182,12 +187,15 @@ class FederalScraper(BillScraper):
             bill_ids = [b for b in bill_ids if b not in self.pending] + changed + self.pending
             relisted = changed + [b for b in self.pending if b in listed and b not in changed]
 
-        count, retries, seen, missed = 0, 0, set(), []
+        count, retries, seen, missed, retry_until = 0, 0, set(), [], 0.0
         for bill_id in bill_ids:
             if bill_id in seen:
                 continue
             if self.since is not None and bill_id in self.pending:
-                if retries >= MAX_RETRIES or time.monotonic() - started >= RETRY_MINUTES * 60:
+                now = time.monotonic()
+                if not retries:
+                    retry_until = max(started + RETRY_MINUTES * 60, now + LEAST_RETRY_MINUTES * 60)
+                if retries >= MAX_RETRIES or now >= retry_until:
                     break
                 retries += 1
             seen.add(bill_id)
@@ -235,8 +243,12 @@ class FederalScraper(BillScraper):
                 raise ScrapeFailed(f"The bill list has no bill type or number at {place}")
             bill_id = f"{stub['type']}/{stub['number']}".lower()
             updated = stub.get("updateDate")
-            if self.since is not None and updated and _parse_update_date(updated) < self.since:
-                self.maybe_unchanged.add(bill_id)
+            if self.since is not None and updated:
+                at = _parse_update_date(updated)
+                if _has_time(updated) and at < self.since - LIST_OVERLAP:
+                    continue
+                if at < self.since:
+                    self.maybe_unchanged.add(bill_id)
             yield bill_id
 
     def _list_bills(self):
@@ -245,7 +257,7 @@ class FederalScraper(BillScraper):
         Sorted by updateDate desc. If a `since` cursor is set, stop the
         moment we see a bill from before its day — that's the rest of the
         Congress, unchanged since our last successful refresh, and not
-        worth touching. The cursor's own day is read again in full: the list
+        worth touching. The cursor's own day is listed again in full: the list
         may give only a day, which doesn't tell a bill the last refresh read
         from one that came after it.
         """
@@ -434,6 +446,12 @@ def _update_day(s: str) -> date:
     a plain 2027-01-03 after it.
     """
     return datetime.fromisoformat(s).date()
+
+
+def _has_time(s: str) -> bool:
+    """Whether an updateDate says more than the day. Midnight may only stand for one."""
+    written = datetime.fromisoformat(s)
+    return (written.hour, written.minute, written.second) != (0, 0, 0)
 
 
 def _current_congress() -> int:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,12 +100,20 @@ def test_a_bill_listed_some_minutes_after_its_time_is_read(congress, form) -> No
 
 
 @pytest.mark.parametrize("form", [_day, _utc_day, _time, _local_time])
-def test_an_earlier_day_still_ends_the_list(congress, form) -> None:  # noqa: F811
-    """At 16:00 from 13:00: the day's two bills, and not the one from noon the day before."""
+def test_only_a_plain_day_is_read_again_in_full(congress, form) -> None:  # noqa: F811
+    """At 16:00 from 13:00: never the bill from noon the day before, and the one from
+    9:00 only if the list doesn't give its time."""
     updates = [_at("2027-01-02", "12:00"), _at("2027-01-03", "09:00"), _at("2027-01-03", "15:00")]
     _list(congress, updates, _at("2027-01-03", "16:00"), form)
 
-    assert sorted(collect(since=datetime(2027, 1, 3, 13))[0]) == ["H.R.2", "H.R.3"]
+    assert sorted(collect(since=datetime(2027, 1, 3, 13))[0]) == (
+        ["H.R.2", "H.R.3"] if form in (_day, _utc_day) else ["H.R.3"])
+
+
+@pytest.mark.parametrize("date", ["2027-01-03T00:00:00Z", "2027-01-03T00:00:00-05:00", "2027-01-03T00:00:00"])
+def test_midnight_is_taken_for_a_plain_day(congress, date) -> None:  # noqa: F811
+    congress.listed, congress.updated = ["hr/1"], {"hr/1": date}
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.1"], "")
 
 
 def test_a_time_from_the_evening_before_does_not_hide_a_plain_day(congress) -> None:  # noqa: F811
@@ -112,7 +121,7 @@ def test_a_time_from_the_evening_before_does_not_hide_a_plain_day(congress) -> N
     congress.listed = ["hr/1", "hr/2", "hr/3"]
     congress.updated = {"hr/1": "2027-01-03T02:00:00Z", "hr/2": "2027-01-03", "hr/3": "2027-01-02T23:00:00Z"}
 
-    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.1", "H.R.2"], "")
+    assert collect(since=datetime(2027, 1, 3, 13)) == (["H.R.2"], "")
 
 
 def test_the_new_congress_keeps_the_bills_of_its_first_day(congress, monkeypatch) -> None:  # noqa: F811
@@ -154,7 +163,8 @@ def test_bills_read_again_do_not_keep_others_from_a_retry(congress, monkeypatch)
 
 @pytest.mark.parametrize("form", [_day, _time, _mixed])
 def test_what_a_day_of_refreshes_reads(congress, form) -> None:  # noqa: F811
-    """A refresh each hour with ten updates before each: 10 bills at first, 240 at last."""
+    """A refresh each hour with ten updates before each. Plain days are read again all
+    day, and times only for two hours."""
     runs = [_at("2027-01-12", "00:30") + timedelta(hours=hour) for hour in range(25)]
     updates = [run + 6 * MINUTE * n - MINUTE for run in runs for n in range(1, 11)]
     read = []
@@ -162,4 +172,20 @@ def test_what_a_day_of_refreshes_reads(congress, form) -> None:  # noqa: F811
         _list(congress, updates, now, form)
         read.append(len(collect(since=cli._parse_since_cursor(earlier.isoformat()))[0]))
 
-    assert read == [10 * hour for hour in range(1, 25)]
+    plain, times = [10 * hour for hour in range(1, 25)], [10, 20, *[30] * 22]
+    assert read == {_day: plain, _time: times, _mixed: [(p + t) // 2 for p, t in zip(plain, times)]}[form]
+
+
+@pytest.mark.parametrize(("minutes_a_bill", "retried"), [(1, 9), (30, 1)])
+def test_a_long_day_still_leaves_time_for_retries(congress, monkeypatch, minutes_a_bill, retried) -> None:  # noqa: F811
+    """After more than 20 minutes on the list, waiting bills still get five."""
+    now = [0.0]
+    monkeypatch.setattr(federal, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    congress.listed = ["s/1"]
+    scraper = federal.FederalScraper(since=datetime(2027, 1, 3, 13))
+    scraper.pending = [f"hr/{number}" for number in range(1, 10)]
+    numbers = []
+    for bill in scraper.bills_iter():
+        numbers.append(bill.number)
+        now[0] += minutes_a_bill * 60
+    assert numbers == ["S.1", *(f"H.R.{number}" for number in range(1, retried + 1))]
