@@ -424,3 +424,50 @@ def test_the_date_of_the_121st_congress_has_its_name(congress, remote, refresh) 
     assert refresh("--congress", "120") == (0, 0)
     assert {row["word"] for row in remote.rows(
         "select session_name as word from bills.refresh_state")} == {"120th Congress", "121st Congress"}
+
+
+@pytest.fixture
+def retry_service(monkeypatch):
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client.__enter__.return_value = client
+    monkeypatch.setattr(supabase_sync, "SUPABASE_KEY", "test")
+    monkeypatch.setattr(supabase_sync, "_client", lambda: client)
+    monkeypatch.setattr(supabase_sync, "_select_all", client.select)
+    monkeypatch.setattr(supabase_sync, "newest_federal_scrape", client.newest)
+    monkeypatch.setattr(cli, "_store_federal_dates", client.store)
+    monkeypatch.setattr(cli, "_federal_fetches", client.fetches)
+    monkeypatch.setattr(cli, "connect", client.connect)
+    monkeypatch.setattr(supabase_sync, "sync", lambda _: {})
+    client.newest.return_value = None
+    client.fetches.return_value = []
+    return client
+
+
+def test_transition_read_retries(congress, retry_service):
+    congress.listed = []
+    rows = [{"session_name": name + " Congress", "bill_id": f"hr/{i}"}
+            for i, name in enumerate(["102nd", "102th", "102st", "103th"], 1)]
+
+    def select(client, table, query):
+        if table == "federal_misses":
+            return [r for r in rows if r["session_name"] in query["session_name"]]
+        return [{"began_at": BEFORE}] if table == "rpc/federal_clock" else []
+
+    retry_service.select.side_effect = select
+    scraper = federal.FederalScraper(congress=102)
+    cli._take_up_federal_misses(scraper)
+    assert [b.number for b in scraper.bills_iter()] == ["H.R.1", "H.R.2"]
+
+
+def test_transition_settle_retries(retry_service):
+    retry_service.fetches.return_value = [
+        {"session_name": "102nd Congress", "bill_id": "hr/2", "began_at": BEFORE}]
+    rows = [{"session_name": name + " Congress", "bill_id": "hr/2"}
+            for name in ("102nd", "102th", "102st", "103th")]
+    retry_service.select.side_effect = [rows, rows[2:]]
+    assert cli._settle_federal_misses() == ["hr/2 (102st Congress)", "hr/2 (103th Congress)"]
+    assert [call.kwargs["params"] for call in retry_service.delete.call_args_list] == [
+        {"session_name": f"eq.{name} Congress", "bill_id": "eq.hr/2", "failed_at": f"lt.{BEFORE}"}
+        for name in ("102nd", "102th")]

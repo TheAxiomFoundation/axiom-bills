@@ -587,6 +587,19 @@ def scrape(jurisdiction: str, limit: int | None, congress: int | None,
     _echo_scrape_counts(counts)
 
 
+def _retry_names(name: str) -> tuple[str, ...]:
+    """Only retry keys may also use the old blanket 'th' suffix."""
+    from .jurisdictions.us_federal.bill.scrape import _ordinal
+
+    match = re.fullmatch(r"([1-9][0-9]*)(?:st|nd|rd|th) Congress", name)
+    if match:
+        number = int(match[1])
+        current, legacy = f"{_ordinal(number)} Congress", f"{number}th Congress"
+        if current != legacy and name in (current, legacy):
+            return current, legacy
+    return (name,)
+
+
 def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
     """Give the scraper the bills to retry, the date to read on from and a place for
     its own misses. Returns the time in Supabase, or None if it can't hold misses."""
@@ -599,8 +612,10 @@ def _take_up_federal_misses(scraper: FederalScraper) -> str | None:
     for last_try in (False, True):
         try:
             with remote._client() as client:
+                names = _retry_names(name)
                 misses = remote._select_all(client, "federal_misses", {
-                    "select": "bill_id", "session_name": f"eq.{name}",
+                    "select": "bill_id",
+                    "session_name": f"in.({','.join(names)})" if len(names) > 1 else f"eq.{name}",
                     "order": "failed_at.asc,bill_id.asc"})
                 dates = {row["session_name"]: row["feed_cursor"] for row in remote._select_all(
                     client, "refresh_state", {
@@ -667,7 +682,13 @@ def _settle_federal_misses() -> list[str]:
     """Once the fetched bills are synced, take them off the list of misses and store
     the date to read on from. Returns the bills still on the list."""
     from ._common import supabase_sync as remote
-    began = {(row["session_name"], row["bill_id"]): row["began_at"] for row in _federal_fetches()}
+    began = {}
+    for row in _federal_fetches():
+        # Whole-list markers advance only the original session's date.
+        names = _retry_names(row["session_name"]) if row["bill_id"] else (row["session_name"],)
+        for name in names:
+            key = (name, row["bill_id"])
+            began[key] = max(began.get(key, ""), row["began_at"])
     if not began:
         return []
     query = {"select": "session_name,bill_id", "order": "session_name.asc,failed_at.asc,bill_id.asc"}
