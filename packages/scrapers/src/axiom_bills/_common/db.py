@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 from axiom_bills.jurisdictions.us_dc.bill import documents as dc_documents
 
@@ -211,7 +212,9 @@ def last_successful_scrape(jurisdiction: str, session_name: str,
         conn.close()
     if not row:
         return None
-    return datetime.fromisoformat(row["started_at"])
+    # SQLite datetime('now') is UTC. The scraper compares Eastern wall times.
+    started = datetime.fromisoformat(row["started_at"]).replace(tzinfo=UTC)
+    return started.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None)
 
 
 def write(result: ScrapeResult, db_path: str = DEFAULT_DB) -> dict[str, int]:

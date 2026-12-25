@@ -434,3 +434,18 @@ def test_the_local_cursor_is_kept_to_the_congress(tmp_path, refresh, stored, fet
         _store(db, *scrape)
 
     assert refresh(db) == fetched
+
+
+@pytest.mark.parametrize("month, hour", [(1, 13), (7, 14)])
+def test_transition_local_time(monkeypatch, month, hour):
+    from unittest.mock import MagicMock
+    from axiom_bills._common import db
+
+    conn = MagicMock()
+    monkeypatch.setattr(db.sqlite3, "connect", lambda _: conn)
+    day = f"2027-{month:02}-03"
+    conn.execute.return_value.fetchone.return_value = {"started_at": f"{day} 18:00:00"}
+    since = db.last_successful_scrape("us", "120th Congress")
+    assert since == datetime(2027, month, 3, hour)
+    assert federal._parse_update_date(f"{day}T17:59:59Z") < since
+    assert federal._parse_update_date(f"{day}T19:00:00Z") > since
