@@ -476,3 +476,41 @@ def test_such_code_after_a_held_header_is_not_an_earlier_title(words):
     text = (_TAX + _references("title", _SSA) + "Section 223(d) (42 U.S.C. 423(d))" + _EDIT
             + "Section 1862(a)" + words + _EDIT + "Section 24(h) of such Code" + _EDIT)
     assert _targets(text) == [("42 USC 423(d)", ""), ("unscoped:1862(a)", _NOT_TAX), ("26 USC 24(h)", "")]
+
+
+@pytest.mark.parametrize("section", ["106", "4973", "4975", "56(g)(4)(B)"])
+def test_such_code_skips_an_intervening_usc_citation(section):
+    # Public Law 108-173, title XII, in miniature.
+    text = (_TAX + "Section 10 (21 U.S.C. 10)" + _EDIT
+            + f"Section {section} of such Code" + _EDIT)
+    assert _targets(text) == [("21 USC 10", ""), (f"26 USC {section}", "")]
+
+
+def test_such_code_uses_the_last_full_name_in_text_order():
+    text = ("Section 10 of title 38, United States Code" + _EDIT
+            + "Section 11 (21 U.S.C. 11)" + _EDIT
+            + "Section 12 of such Code" + _EDIT
+            + "Section 13 of the Internal Revenue\nCode" + _EDIT
+            + "Section 14 (21 U.S.C. 14)" + _EDIT
+            + "Section 24(h) of SUCH CODE" + _EDIT)
+    assert _targets(text) == [
+        ("38 USC 10", ""), ("21 USC 11", ""), ("38 USC 12", ""),
+        ("26 USC 13", ""), ("21 USC 14", ""), _FREE,
+    ]
+
+
+def test_such_code_keeps_the_chain_until_a_code_is_named():
+    text = ("Section 10 (21 U.S.C. 10)" + _EDIT + "Section 11 of such Code" + _EDIT
+            + _TAX + "Section 12 of such title" + _EDIT
+            + "Section 13 of such Code (38 U.S.C. 13)" + _EDIT
+            + "Section 14 of such Act" + _EDIT)
+    assert [b.target for b in parse_bill_amendments(text)] == [
+        "21 USC 10", "21 USC 11", "21 USC 12", "38 USC 13", "unscoped:14",
+    ]
+
+
+def test_prefixed_such_code_uses_only_earlier_text():
+    text = ("Section 10 of title 38, United States Code" + _EDIT
+            + "The following rules apply.\n" * 15
+            + "Subsection (a) of section 12 of such Code" + _EDIT + _TAX)
+    assert _targets(text) == [("38 USC 12(a)", ""), ("38 USC 10", "")]
